@@ -131,6 +131,8 @@ pub enum Signal {
     Result(String, String, u32),
     /// The prompt was closed (`Closed`).
     Closed,
+    /// The Agent the prompt was opened with left the bus (`NameOwnerChanged` from the bus).
+    AgentLeft,
 }
 
 /// The Agent as the flow uses it, so that the flow can be tested without a bus.
@@ -185,6 +187,9 @@ impl BusAgent {
     /// Connects to the bus at `path` and finds the Agent's connection.
     fn connect(path: &Path, limits: &Limits) -> Result<Self, Fault> {
         let mut bus = Bus::connect(path, limits.connect)?;
+        // Before the owner is looked up, so that a change after the lookup is never missed. A bus
+        // that refuses the rule only costs the early end: the wait still has its deadlines.
+        let _ = bus.watch_owner(AGENT_BUS_NAME, Instant::now() + limits.call);
         let reply = bus.call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -243,6 +248,18 @@ impl Agent for BusAgent {
             let Some(message) = self.bus.next_signal(deadline)? else {
                 return Ok(None);
             };
+            if message.sender.as_deref() == Some(bus::BUS_NAME) {
+                // The Agent the prompt was opened with has left the bus (it stopped, crashed or is
+                // restarting); a new Agent knows nothing of this prompt, so no answer will come.
+                if let [Value::Str(name), Value::Str(old), Value::Str(_new)] =
+                    message.body.as_slice()
+                {
+                    if name == AGENT_BUS_NAME && *old == self.owner {
+                        return Ok(Some(Signal::AgentLeft));
+                    }
+                }
+                continue;
+            }
             if message.sender.as_deref() != Some(self.owner.as_str())
                 || message.interface.as_deref() != Some(AGENT_INTERFACE)
             {
@@ -560,8 +577,14 @@ fn steps(
             Signal::Result(result, reason, seconds) => {
                 return Ok(outcome(&result, &reason, seconds, pin_sent, conversation))
             }
-            Signal::Closed if pin_refused => return Ok(refused(conversation)),
+            Signal::Closed | Signal::AgentLeft if pin_refused => return Ok(refused(conversation)),
             Signal::Closed => return Ok(Code::Unavailable),
+            // ADR-0023: when the Agent is not there the module answers unavailable, so that the
+            // stack goes on to the account password (`the_agent_leaving_mid_attempt_is_unavailable`).
+            Signal::AgentLeft => {
+                conversation.info(UNAVAILABLE_LINE);
+                return Ok(Code::Unavailable);
+            }
             Signal::Active(methods) => {
                 if pin_sent && !methods.iter().any(|m| m == "pin") {
                     pin_refused = true;

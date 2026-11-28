@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use super::wire::{self, Arg, Kind, Message, Value};
 
 /// The bus daemon's own name, path and interface.
-const BUS_NAME: &str = "org.freedesktop.DBus";
+pub const BUS_NAME: &str = "org.freedesktop.DBus";
 /// The bus daemon's object path.
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 
@@ -139,6 +139,8 @@ pub struct Bus {
     /// The only sender whose signals are read. Until it is known no signal is read at all: the
     /// module has subscribed to nothing yet, so any signal that arrives is from someone else.
     trusted: Option<String>,
+    /// Whether the bus's own `NameOwnerChanged` signal is read too, after [`Bus::watch_owner`].
+    owner_changes: bool,
 }
 
 impl Bus {
@@ -155,6 +157,7 @@ impl Bus {
             serial: 0,
             queue: VecDeque::new(),
             trusted: None,
+            owner_changes: false,
         };
         bus.authenticate(deadline)?;
         bus.call(BUS_NAME, BUS_PATH, BUS_NAME, "Hello", &[], deadline)?;
@@ -167,17 +170,46 @@ impl Bus {
     /// cannot fill the queue and crowd out what the Agent says later
     /// (`signals_before_the_agent_is_known_are_dropped`, R-03).
     pub fn trust_signals_from(&mut self, name: String) {
-        self.queue
-            .retain(|m| m.sender.as_deref() == Some(name.as_str()));
+        self.queue.retain(|m| {
+            m.sender.as_deref() == Some(name.as_str()) || m.sender.as_deref() == Some(BUS_NAME)
+        });
         self.trusted = Some(name);
     }
 
-    /// The message of `raw` as a signal this connection may read: from the trusted sender, with a
-    /// body the codec can read. `None` otherwise, and always before a sender is trusted (the signal
-    /// is skipped, not an error).
+    /// Asks the bus to send its `NameOwnerChanged` signal for `name`, and reads that signal from
+    /// then on besides the trusted sender's. The bus sends it only for `name` (the match rule's
+    /// `arg0`), so nobody can flood the queue with it. This is how the module learns that the Agent
+    /// has left the bus in the middle of an attempt (`the_agent_leaving_ends_the_wait_at_once`).
+    ///
+    /// # Errors
+    ///
+    /// [`BusError`] when the bus refuses the match rule or does not answer before `deadline`.
+    pub fn watch_owner(&mut self, name: &str, deadline: Instant) -> Result<(), BusError> {
+        let rule = format!(
+            "type='signal',sender='{BUS_NAME}',interface='{BUS_NAME}',member='NameOwnerChanged',arg0='{name}'"
+        );
+        self.call(
+            BUS_NAME,
+            BUS_PATH,
+            BUS_NAME,
+            "AddMatch",
+            &[Arg::Str(&rule)],
+            deadline,
+        )?;
+        self.owner_changes = true;
+        Ok(())
+    }
+
+    /// The message of `raw` as a signal this connection may read: from the trusted sender (or the
+    /// bus's `NameOwnerChanged`, once watched), with a body the codec can read. `None` otherwise,
+    /// and always before a sender is trusted (the signal is skipped, not an error).
     fn usable(&self, raw: Raw) -> Option<Message> {
         let trusted = self.trusted.as_deref()?;
-        if raw.parts.message.sender.as_deref() != Some(trusted) {
+        let message = &raw.parts.message;
+        let owner_change = self.owner_changes
+            && message.sender.as_deref() == Some(BUS_NAME)
+            && message.member.as_deref() == Some("NameOwnerChanged");
+        if message.sender.as_deref() != Some(trusted) && !owner_change {
             return None;
         }
         let body = raw.parts.body(&raw.bytes).ok()?;
