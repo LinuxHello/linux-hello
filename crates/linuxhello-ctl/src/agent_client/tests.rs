@@ -75,6 +75,16 @@ impl PinEnrolment for Memory {
     }
 }
 
+impl linuxhello_agent::methods::pin::KeyProbe for Memory {
+    fn key_loads(&self, _uid: u32) -> Option<bool> {
+        None
+    }
+
+    fn pin_changed_at(&self, uid: u32) -> Option<u64> {
+        self.has_pin(uid).then_some(1)
+    }
+}
+
 /// PINs read from a list, in order.
 struct Script(Vec<&'static [u8]>);
 
@@ -96,6 +106,11 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(false)
+}
+
+/// An Agent that answers `GetPinState` (`probe`) or cannot.
+fn world_with(probe: bool) -> World {
     futures_lite::future::block_on(async {
         let daemon = Daemon::start();
         let dir = crate::private_tempdir();
@@ -126,6 +141,9 @@ fn world() -> World {
                 pin_change: Some(PinChange {
                     inbox,
                     enrolment: Arc::clone(&memory) as Arc<dyn PinEnrolment>,
+                }),
+                key_probe: probe.then(|| {
+                    Arc::clone(&memory) as Arc<dyn linuxhello_agent::methods::pin::KeyProbe>
                 }),
                 ..Extras::default()
             },
@@ -166,11 +184,11 @@ fn command(w: &World, change: bool, pins: Vec<&'static [u8]>) -> (u8, String) {
 fn pin_set_then_pin_change_work_end_to_end() {
     let w = world();
     let (code, said) = command(&w, false, vec![b"123456", b"123456"]);
-    assert_eq!((code, said.as_str()), (0, "Done.\n"));
+    assert_eq!((code, said.lines().last()), (0, Some("Done.")));
     assert_eq!(w.memory.0.lock().unwrap()[&w.uid], b"123456");
 
     let (code, said) = command(&w, true, vec![b"123456", b"654321", b"654321"]);
-    assert_eq!((code, said.as_str()), (0, "Done.\n"));
+    assert_eq!((code, said.lines().last()), (0, Some("Done.")));
     assert_eq!(w.memory.0.lock().unwrap()[&w.uid], b"654321");
 }
 
@@ -194,13 +212,128 @@ fn two_different_new_pins_send_nothing() {
 }
 
 #[test]
-fn a_set_for_a_user_who_has_a_pin_is_refused_in_words() {
-    let w = world();
-    w.memory.set(w.uid, b"123456").unwrap();
-    let (code, said) = command(&w, false, vec![b"654321", b"654321"]);
+fn a_set_for_a_user_who_has_a_pin_says_to_use_pin_change() {
+    // With GetPinState (nothing is asked), and without it (the Agent's refusal is put in words).
+    for probe in [true, false] {
+        let w = world_with(probe);
+        w.memory.set(w.uid, b"123456").unwrap();
+        let mut pins = vec![&b"654321"[..], &b"654321"[..]];
+        if probe {
+            pins.clear();
+        }
+        let (code, said) = command(&w, false, pins);
+        assert_eq!(code, 1);
+        assert!(said.contains("already has a PIN"), "{probe}: {said}");
+        assert!(
+            said.contains("linuxhello-ctl pin change"),
+            "{probe}: {said}"
+        );
+        assert!(!said.contains("InvalidArgument"), "{probe}: {said}");
+        assert_eq!(w.memory.0.lock().unwrap()[&w.uid], b"123456");
+    }
+}
+
+#[test]
+fn a_change_without_a_pin_says_to_use_pin_set() {
+    let w = world_with(true);
+    let (code, said) = command(&w, true, vec![]);
     assert_eq!(code, 1);
-    assert!(said.contains("refused"), "{said}");
-    assert_eq!(w.memory.0.lock().unwrap()[&w.uid], b"123456");
+    assert!(said.contains("no PIN yet"), "{said}");
+    assert!(said.contains("linuxhello-ctl pin set"), "{said}");
+}
+
+#[test]
+fn the_rules_are_shown_before_the_first_pin() {
+    let w = world();
+    let (_, said) = command(&w, false, vec![]);
+    assert_eq!(
+        said.lines().next(),
+        Some("A PIN has 6 to 127 characters, with at least a digit."),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_pin_that_breaks_a_rule_is_refused_by_name_and_not_sent() {
+    let w = world();
+    let (code, said) = command(&w, false, vec![b"12345", b"12345"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("too short: it needs at least 6"), "{said}");
+    let (code, said) = command(&w, false, vec![b"abcdefg", b"abcdefg"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("needs a digit"), "{said}");
+    assert!(!w.memory.has_pin(w.uid));
+}
+
+#[test]
+fn the_rule_check_agrees_with_the_agent() {
+    use linuxhello_agent::methods::pin::enrol::rules_ok;
+    use linuxhello_agent::policy::view::PinRules;
+    let kinds = ["digits", "lowercase", "uppercase", "special"];
+    let settings = ["required", "allowed", "disallowed"];
+    let samples: [&[u8]; 8] = [
+        b"123456",
+        b"12345",
+        b"abcdef1",
+        b"ABCDEF1",
+        b"a b c 1",
+        b"\xc3\xa9t\xc3\xa91234",
+        b"1234567890123",
+        b"Aa1!xyz",
+    ];
+    for setting in settings {
+        for kind in kinds {
+            let agent = PinRules {
+                min_length: 6,
+                max_length: 12,
+                digits: if kind == "digits" { setting } else { "allowed" }.into(),
+                lowercase: if kind == "lowercase" {
+                    setting
+                } else {
+                    "allowed"
+                }
+                .into(),
+                uppercase: if kind == "uppercase" {
+                    setting
+                } else {
+                    "allowed"
+                }
+                .into(),
+                special: if kind == "special" {
+                    setting
+                } else {
+                    "allowed"
+                }
+                .into(),
+                history: 0,
+                expiry_days: None,
+                lockout_attempts: 5,
+                lockout_minutes: 1,
+            };
+            let ours = Rules {
+                min_length: 6,
+                max_length: 12,
+                required: if setting == "required" {
+                    vec![kind.into()]
+                } else {
+                    vec![]
+                },
+                disallowed: if setting == "disallowed" {
+                    vec![kind.into()]
+                } else {
+                    vec![]
+                },
+            };
+            for pin in samples {
+                assert_eq!(
+                    broken_rule(pin, &ours).is_none(),
+                    rules_ok(pin, &agent),
+                    "{kind} {setting} {:?}",
+                    String::from_utf8_lossy(pin)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -213,10 +346,14 @@ fn a_pin_that_cannot_be_read_is_said_and_nothing_is_started() {
 
 #[test]
 fn every_outcome_is_said_in_words_and_only_success_exits_zero() {
-    assert_eq!(describe("success", "", 0), ("Done.".to_string(), 0));
-    assert_eq!(describe("locked-out", "", 600).1, 1);
-    assert!(describe("locked-out", "", 600).0.contains("10 minutes"));
-    assert!(describe("failure", "not-recognised", 0).0.contains("wrong"));
-    assert_eq!(describe("failure", "", 0).1, 1);
-    assert_eq!(describe("something new", "", 0).1, 1);
+    assert_eq!(describe("success", "", 0, false), ("Done.".to_string(), 0));
+    assert_eq!(describe("locked-out", "", 600, false).1, 1);
+    assert!(describe("locked-out", "", 600, false)
+        .0
+        .contains("10 minutes"));
+    assert!(describe("failure", "not-recognised", 0, false)
+        .0
+        .contains("wrong"));
+    assert_eq!(describe("failure", "", 0, false).1, 1);
+    assert_eq!(describe("something new", "", 0, false).1, 1);
 }
