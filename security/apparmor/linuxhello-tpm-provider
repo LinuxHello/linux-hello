@@ -39,6 +39,11 @@ profile linuxhello-tpm-provider /usr/libexec/linuxhello/linuxhello-tpm-provider 
   # The Agent's account, to find the one user it serves.
   /etc/passwd r,
 
+  # Its own confinement, which the provider checks when it starts (P-24). Without this rule the check
+  # cannot read the label, so the provider always refuses to start. The files belong to root, not to
+  # the provider's user, so the rule cannot be an owner rule.
+  @{PROC}/@{pid}/attr/{,apparmor/}current r,
+
   # No tracing of or by the provider, and no reading of other processes' memory.
   deny ptrace,
   deny @{PROC}/*/mem rw,
