@@ -7,7 +7,7 @@ owner: "@atterdag"
 concepts: [prototype, pam, pin, tpm, fingerprint, install]
 tags: [guide, prototype]
 sources: ["../scripts/prototype/install.sh", "../scripts/prototype/uninstall.sh", "https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0023-pam-module-and-login-failure.md"]
-date: 2026-11-21
+date: 2026-11-29
 ---
 
 # Trying the first prototype
@@ -25,7 +25,7 @@ The prototype has these parts, all built and tested in a virtual machine:
 - **`linuxhello-ctl`**, a command to set and change your PIN and to see what Linux Hello thinks of your account.
 - **The PAM module**, `pam_linuxhello.so`. PAM (Pluggable Authentication Modules) is the library that `sudo`, the login screen and the lock screen use to ask "is this the user?". The module asks the Agent and passes its answer on.
 
-What it does **not** do yet: passkeys in the browser (the virtual security key exists only as an experiment), the login screen and the system settings page of Plasma, a reminder that your PIN has expired, and resetting a forgotten PIN (for now, uninstall with `--purge` and set a new one).
+What it does **not** do yet: passkeys in the browser (the virtual security key exists only as an experiment), the system settings page of Plasma, and resetting a forgotten PIN (for now, uninstall with `--purge` and set a new one). A login screen of Linux Hello's own exists as an option (`--greeter`, below).
 
 ## What happens at `sudo`
 
@@ -92,15 +92,15 @@ To log in to the desktop with Linux Hello, add `--greeter`. It installs the Linu
 
 This section is for a computer that has a fingerprint reader and a camera for face recognition, and it tests all three ways of signing in: the PIN, the fingerprint and the face. Linux Hello does not read the sensor or the camera itself. It asks fprintd (the Linux service that reads fingerprint readers) and Howdy (a face-recognition program for Linux), so both must work on their own before Linux Hello can use them.
 
-What to expect today:
+This is what to expect today. The first run on real hardware was in an Ubuntu 26.04 desktop test machine (a virtual machine), with a USB fingerprint reader and an infrared webcam passed through to it:
 
 | Method | State in the prototype |
 | :-- | :-- |
-| PIN | Built, and tested on a software TPM in the test machines |
-| Fingerprint | Built, and tested against a stand-in for fprintd; it has not yet run against a real reader |
-| Face | Built, and tested against a stand-in for Howdy; it has not yet run against a real camera, and it needs `--face` when you install |
+| PIN | Built, and tested on a software TPM in the test machines. In the hardware run it signed in at the Linux Hello login screen. |
+| Fingerprint | Built, and tested against a stand-in for fprintd. In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; the fix is in review (#421). |
+| Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service as shipped kills Howdy before it can look (#420, fix in review). It needs `--face` when you install. |
 
-Your test is the first run of the fingerprint and the face on real hardware, so a failure there is a finding, not a mistake on your part.
+Each run on another computer can still find something the test machine did not, so a failure is a finding, not a mistake on your part.
 
 ### 1. Build tools
 
@@ -125,14 +125,22 @@ Ubuntu's package `libpam-fprintd` may also add fprintd's own PAM module to every
 
 ### 3. The face, on its own
 
-Howdy is not in Ubuntu's archive. Install it the way its project describes (at the time of writing, a package archive of the Howdy project); that is your decision, because it is software from outside Ubuntu. Then add your face and check it:
+Howdy is not in Ubuntu's archive. Version 3 (3.0.2 at the time of writing) is released as a `.deb` package on the releases page of the Howdy project on GitHub; installing it is your decision, because it is software from outside Ubuntu. These are the steps that worked in the test machine:
+
+1. Install the package with `sudo apt install ./howdy_<version>.deb`.
+2. Fetch the face-recognition model files (dlib's data) if the package did not: `cd /etc/howdy/dlib-data && sudo ./install.sh`.
+3. Tell Howdy which camera to use. After installing, `device_path` in `/etc/howdy/config.ini` is `none`. Set it to the camera's infrared stream: `v4l2-ctl --list-devices` lists the cameras (package `v4l-utils`), and `v4l2-ctl -d /dev/videoN --list-formats-ext` shows the infrared one as an 8-bit grey format (`GREY`).
+
+Then add your face and check it:
 
 ```sh
 sudo howdy add
 sudo howdy test
 ```
 
-Howdy also puts its own line into the PAM files when it is installed. Remove that line, as for fprintd: `grep -rn howdy /etc/pam.d/` shows where it is. Linux Hello runs Howdy's own compare script, `/lib/security/howdy/compare.py`, and needs nothing else of Howdy's.
+Howdy also adds its own module to PAM when it is installed. Howdy 3 puts it into `/etc/pam.d/common-auth`, which every service includes, not into each service's file. Remove that line, as for fprintd, so that what you see is Linux Hello and not Howdy asking a second time: `grep -rn howdy /etc/pam.d/` shows where it is.
+
+Linux Hello runs Howdy's own compare script, `/lib/security/howdy/compare.py`, and needs nothing else of Howdy's. Howdy 3 keeps it there, but keeps the face models (what Howdy learned from `howdy add`) in `/etc/howdy/models`.
 
 A camera with an infrared light is what Howdy is made for. The policy setting `methods.face_requires_ir` (default: true) is not checked by the prototype yet, so an ordinary camera will also be tried; Howdy itself refuses frames that are too dark.
 
@@ -145,7 +153,18 @@ scripts/prototype/install.sh --lock-screen --console --face
 linuxhello-ctl pin set
 ```
 
-`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` lets Howdy use the camera from inside the Agent. In detail, `--face` makes two changes. A file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` lets the Agent's service open video devices and gives it the `video` group. And if the Agent's user cannot read Howdy's face models in `/lib/security/howdy/models`, an access-control entry lets it. Both are for this prototype only: later, Howdy gets a helper service with its own rights (#272), and the Agent keeps no camera access.
+`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` lets Howdy use the camera from inside the Agent. In detail, `--face` makes two changes. A file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` lets the Agent's service open video devices and gives it the `video` group. And if the Agent's user cannot read Howdy's face models (in `/etc/howdy/models` for Howdy 3, `/lib/security/howdy/models` for older versions), an access-control entry lets it; with Howdy 3 in the test machine the models were readable already. Both are for this prototype only: later, Howdy gets a helper service with its own rights (the plan for a Howdy helper unit, #272), and the Agent keeps no camera access.
+
+Two things about Ubuntu 26.04:
+
+- **The face needs a fix that is still in review.** The Agent's service forbids a group of system calls (the requests a program makes to the Linux kernel), and on 26.04 the libraries under Howdy's Python make one of them (`mbind`, which places memory) while they load. The kernel then stops Howdy, and the face is never checked. Until the fix (#420) is in `main`, add the three calls yourself with a second drop-in file (a small file that adds settings to a systemd service without editing it), then restart the Agent:
+
+  ```sh
+  printf '[Service]\nSystemCallFilter=mbind get_mempolicy set_mempolicy\n' | sudo tee /etc/systemd/system/linuxhello-agent.service.d/60-numa.conf
+  sudo systemctl daemon-reload && sudo systemctl restart linuxhello-agent
+  ```
+
+- **`--lock-screen` stops with "/etc/pam.d/kde not found".** On 26.04 Plasma keeps the lock screen's PAM file in `/usr/lib/pam.d/kde`, and the installer looks only in `/etc/pam.d/`. Teaching the installer the new place is part of the lock-screen work (#327). Until then, copy the file first: `sudo cp /usr/lib/pam.d/kde /etc/pam.d/kde` (a file in `/etc/pam.d/` takes the place of the one in `/usr/lib/pam.d/`).
 
 ### 5. Which method each sign-in offers
 
@@ -187,11 +206,25 @@ journalctl -u linuxhello-agent -u linuxhello-tpm-provider -b --no-pager > lh-jou
 sudo journalctl -k -b --no-pager | grep 'apparmor="DENIED"' | grep linuxhello > lh-denials.txt
 ```
 
-The first shows what Linux Hello says about your account. The two files hold the services' log and every denial by the AppArmor profiles since the computer started. A denial is the most likely finding: the profile rules for fprintd and Howdy were written without a real reader and camera. The log files name your computer and your user name, so share them privately, not in a public issue.
+The first shows what Linux Hello says about your account. The two files hold the services' log and every denial by the AppArmor profiles since the computer started.
+
+With the change for #426 (in review), the Agent's log says for every attempt which methods ran and how each one ended, and for a method that could not run, what fprintd or Howdy answered. For example:
+
+```text
+linuxhello-agent: attempt: methods [Face, Fingerprint, Pin] can run, 1 needed
+linuxhello-agent: face: the compare script ended with exit status: 11
+linuxhello-agent: method Face ended Failure(NotRecognised) after 5118 ms
+linuxhello-agent: method Fingerprint ended Success after 14272 ms
+linuxhello-agent: attempt ended Success (reason None, retry after 0 s)
+```
+
+Exit status 11 is Howdy's "no face matched in time"; a line that says `signal` instead of `exit status` means Howdy was stopped, for example by the system call filter above. A denial is the most likely finding: the profile rules for fprintd and Howdy were written without a real reader and camera. The log files name your computer and your user name, so share them privately, not in a public issue.
 
 ## When something goes wrong
 
 - **The question does not name the fingerprint or the camera.** The method is not available: `fprintd-verify` or `sudo howdy test` fails on its own, `--face` was not given, or the policy does not offer it there (section 5 above). The Agent's log says which.
+- **The face never works, though `sudo howdy test` does.** On Ubuntu 26.04 this is the system call filter of section 4. `sudo journalctl -k -b | grep 'syscall=237'` shows the kernel stopping Howdy's Python for `mbind`.
+- **The fingerprint worked once and then is never offered again.** That is the reader left taken after a finger that did not match (#421). `sudo systemctl restart linuxhello-agent` frees it until the fix is in.
 - **`sudo` asks only for the password.** Linux Hello was unavailable. On the text console and the lock screen the module says so first: "Linux Hello is not available. Use your account password." (`sudo` hides the module's messages.) `systemctl status linuxhello-agent linuxhello-tpm-provider` shows whether the services run; `journalctl -u linuxhello-agent -b` shows why not. No PIN set is also a reason.
 - **The Agent does not start.** Its unit checks that its AppArmor profile is in enforce mode: `sudo grep linuxhello /sys/kernel/security/apparmor/profiles`. Denials are in `sudo journalctl -k | grep DENIED`.
 - **Anything else.** Write down the command, what you saw, and the last lines of `journalctl -u linuxhello-agent -u linuxhello-tpm-provider -b`, and open an issue. Leave your PIN out of it.

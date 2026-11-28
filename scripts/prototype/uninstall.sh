@@ -53,9 +53,11 @@ sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider >/dev/null
 # What install.sh --face added: the unit's drop-in and the ACL on Howdy's models.
 sudo rm -f /etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf
 sudo rmdir /etc/systemd/system/linuxhello-agent.service.d 2>/dev/null || true
-if [[ -d /lib/security/howdy/models ]] && command -v setfacl >/dev/null; then
-  sudo setfacl -R -x u:linuxhello /lib/security/howdy/models 2>/dev/null || true
-fi
+for models in /lib/security/howdy/models /etc/howdy/models; do
+  if [[ -d $models ]] && command -v setfacl >/dev/null; then
+    sudo setfacl -R -x u:linuxhello "$models" 2>/dev/null || true
+  fi
+done
 sudo apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider 2>/dev/null || true
 sudo rm -f /usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so \
   /usr/libexec/linuxhello/linuxhello-agent /usr/libexec/linuxhello/linuxhello-tpm-provider \
