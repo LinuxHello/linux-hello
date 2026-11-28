@@ -99,6 +99,19 @@ function linuxHelloAsks(s) {
     return s.phase === "asking" && placeholder(s) === "PIN";
 }
 
+// How long after an attempt starts its face check is over, in milliseconds: Howdy looks for a face
+// for as long as its own `timeout` (in /etc/howdy/config.ini, 4 seconds by default), and the Agent
+// runs face once per attempt. The margin covers the camera's start.
+var FACE_WINDOW_MS = 6000;
+
+// Whether to offer "Look at the camera again": Linux Hello's question names the camera, so face
+// runs in this attempt; its check is over (`faceOver`), so a person who sat down later can no
+// longer be recognised in it; and nothing is typed, so no answer is thrown away. Pressing it starts
+// a new attempt, in which the camera looks again (#424).
+function offerLookAgain(s, faceOver, typed) {
+    return s.phase === "asking" && (s.question || "").indexOf("camera") >= 0 && faceOver && !typed;
+}
+
 // The initial of a name, for the picture.
 function initial(name) {
     return name ? name.charAt(0).toUpperCase() : "?";

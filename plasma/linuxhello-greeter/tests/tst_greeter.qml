@@ -157,6 +157,43 @@ TestCase {
         compare(screen.greetd.calls, ["begin alex"]);
     }
 
+    // A screen whose face check is over after 100 ms, asking Linux Hello's question `question`.
+    function askingWithFace(question) {
+        var fake = createTemporaryObject(fakeGreetd, test, {
+            state: { phase: "asking", question: question, lines: [] }
+        });
+        return createTemporaryObject(greeterScreen, test, { greetd: fake, faceWindow: 100 });
+    }
+
+    function test_look_again_is_offered_once_the_face_check_is_over() {
+        var screen = askingWithFace("PIN (or use the fingerprint sensor or the camera, then press Enter): ");
+        screen.begin();
+        verify(!findChild(screen, "lookAgain").visible);
+        tryVerify(function () { return findChild(screen, "lookAgain").visible; }, 2000);
+    }
+
+    function test_look_again_starts_a_new_attempt() {
+        var screen = askingWithFace("PIN (or look at the camera and press Enter): ");
+        screen.begin();
+        tryVerify(function () { return findChild(screen, "lookAgain").visible; }, 2000);
+        mouseClick(findChild(screen, "lookAgain"));
+        compare(screen.greetd.calls, ["begin alex", "cancel", "begin alex"]);
+        // The new attempt has its own face check, so the button goes until that one is over.
+        verify(!findChild(screen, "lookAgain").visible);
+    }
+
+    function test_look_again_is_not_offered_without_the_camera_or_while_typing() {
+        var screen = askingWithFace("PIN (or touch the fingerprint sensor and press Enter): ");
+        screen.begin();
+        wait(300);
+        verify(!findChild(screen, "lookAgain").visible);
+        var typing = askingWithFace("PIN (or look at the camera and press Enter): ");
+        typing.begin();
+        findChild(typing, "field").text = "12";
+        wait(300);
+        verify(!findChild(typing, "lookAgain").visible);
+    }
+
     function test_signed_in_starts_the_chosen_desktop() {
         var screen = screenIn(0);
         screen.desktop = 1;
