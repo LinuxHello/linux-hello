@@ -79,6 +79,26 @@ function next(phase, answered) {
     return "";
 }
 
+// The line pam_linuxhello sends when it cannot reach the Agent, or when the Agent left in the middle
+// of the attempt (UNAVAILABLE_LINE in crates/pam-linuxhello/src/client.rs). PAM then goes on to the
+// account password for the rest of that attempt.
+var MODULE_UNAVAILABLE = "Linux Hello is not available. Use your account password.";
+
+// Whether to start one new attempt because Linux Hello was not there for this one: the Agent may
+// have restarted (an update, a crash, its watchdog), and a new attempt reaches the new Agent, so
+// the face and the fingerprint work again without restarting the greeter. Not when the person has
+// answered or typed something, and only once (`retried`) until Linux Hello asks for a PIN again, so
+// an Agent that stays away cannot make the screen start attempts in a loop.
+function retry(s, answered, typed, retried) {
+    if (answered || typed || retried) return false;
+    return (s.lines || []).some(function (l) { return l.text === MODULE_UNAVAILABLE; });
+}
+
+// Whether PAM's question is Linux Hello's own (it asks for the PIN): the Agent answered.
+function linuxHelloAsks(s) {
+    return s.phase === "asking" && placeholder(s) === "PIN";
+}
+
 // The initial of a name, for the picture.
 function initial(name) {
     return name ? name.charAt(0).toUpperCase() : "?";
