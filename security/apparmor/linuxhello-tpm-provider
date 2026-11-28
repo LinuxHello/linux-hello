@@ -31,7 +31,8 @@ profile linuxhello-tpm-provider /usr/libexec/linuxhello/linuxhello-tpm-provider 
   /run/systemd/notify w,
 
   # Found in the test VM: something in the TSS2 stack's start-up reads the process's own cgroup.
-  owner @{PROC}/@{pid}/cgroup r,
+  # The file belongs to root, not to the provider's user, so an owner rule never matched it.
+  @{PROC}/@{pid}/cgroup r,
   # And Rust's standard library asks the cgroup how many CPUs it may use.
   /sys/fs/cgroup/ r,
   /sys/fs/cgroup/**/cpu.max r,
