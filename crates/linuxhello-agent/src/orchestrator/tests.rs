@@ -119,19 +119,27 @@ impl Method for Fake {
     }
 }
 
-/// A reporter that keeps every update.
+/// A reporter that keeps every update and every journal line.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<Update>>>);
+struct Recorder(Arc<Mutex<Vec<Update>>>, Arc<Mutex<Vec<String>>>);
 
 impl Recorder {
     fn updates(&self) -> Vec<Update> {
         self.0.lock().unwrap().clone()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.1.lock().unwrap().clone()
     }
 }
 
 impl Reporter for Recorder {
     fn report(&mut self, update: Update) {
         self.0.lock().unwrap().push(update);
+    }
+
+    fn note(&mut self, line: &str) {
+        self.1.lock().unwrap().push(line.to_string());
     }
 }
 
@@ -601,4 +609,83 @@ fn a_locked_out_method_gives_a_locked_out_result_with_the_seconds() {
     let (outcome, _) = go(&rule(), vec![pin, finger], 5_000);
     assert_eq!(outcome.result, PromptResult::Success);
     assert_eq!(outcome.retry_after, 0);
+}
+
+/// Runs the methods under the default rule and returns the journal lines.
+fn notes_of(methods: Vec<Box<dyn Method>>) -> Vec<String> {
+    let recorder = Recorder::default();
+    let mut reporter = recorder.clone();
+    Orchestrator::run(
+        &rule(),
+        methods,
+        &mut reporter,
+        Duration::from_millis(5_000),
+        &Cancel::default(),
+    );
+    recorder.notes()
+}
+
+#[test]
+fn the_journal_says_how_each_method_ended() {
+    let (face, _, _) = fake(
+        AuthMethod::Face,
+        Script::FailAfter(10, PromptReason::NotRecognised),
+    );
+    let (finger, _, _) = fake(AuthMethod::Fingerprint, Script::SucceedAfter(80));
+    let (pin, _, _) = fake(AuthMethod::Pin, Script::UntilCancelled);
+    let notes = notes_of(vec![face, finger, pin]);
+    let has = |start: &str| notes.iter().any(|n| n.starts_with(start));
+    assert!(
+        has("attempt: methods [Face, Fingerprint, Pin] can run, 1 needed"),
+        "{notes:?}"
+    );
+    assert!(
+        has("method Face ended Failure(NotRecognised) after "),
+        "{notes:?}"
+    );
+    assert!(has("method Fingerprint ended Success after "), "{notes:?}");
+    assert!(has("method Pin ended Cancelled after "), "{notes:?}");
+    assert_eq!(
+        notes.last().map(String::as_str),
+        Some("attempt ended Success (reason None, retry after 0 s)")
+    );
+}
+
+#[test]
+fn a_method_that_does_not_stop_is_named_in_the_journal() {
+    let (finger, _, _) = fake(AuthMethod::Fingerprint, Script::SucceedAfter(20));
+    let (face, _, _) = fake(AuthMethod::Face, Script::IgnoreCancelFor(3_000));
+    let notes = notes_of(vec![finger, face]);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "method Face did not stop within 1000 ms of being cancelled"),
+        "{notes:?}"
+    );
+    assert!(!notes.iter().any(|n| n.starts_with("method Face ended")));
+}
+
+#[test]
+fn an_attempt_that_cannot_start_says_why_in_the_journal() {
+    let (pin, _, _) = fake(AuthMethod::Pin, Script::UntilCancelled);
+    let recorder = Recorder::default();
+    let mut reporter = recorder.clone();
+    let mut unsatisfiable = rule();
+    unsatisfiable.unsatisfiable = true;
+    Orchestrator::run(
+        &unsatisfiable,
+        vec![pin],
+        &mut reporter,
+        Duration::from_millis(500),
+        &Cancel::default(),
+    );
+    let notes = recorder.notes();
+    assert!(
+        notes[0].ends_with("; the policy rule cannot be met"),
+        "{notes:?}"
+    );
+    assert_eq!(
+        notes.last().map(String::as_str),
+        Some("attempt ended Failure (reason None, retry after 0 s)")
+    );
 }
