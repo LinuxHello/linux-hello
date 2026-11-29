@@ -502,6 +502,9 @@ fn fake_agent(
         let mut peer = Peer::new(stream);
         peer.accept_auth();
         peer.hello();
+        let watch = peer.read();
+        assert_eq!(watch.member.as_deref(), Some("AddMatch"));
+        peer.reply(&watch, vec![]);
         let owner = peer.read();
         assert_eq!(owner.member.as_deref(), Some("GetNameOwner"));
         peer.reply(&owner, vec![Value::Str(":1.5".into())]);
@@ -998,4 +1001,130 @@ fn a_pin_typed_too_late_to_read_the_answer_is_not_sent() {
     );
     assert_eq!(code, Code::Unavailable);
     assert!(socket.sent.is_empty(), "the PIN must not be sent");
+}
+
+/// Limits whose waits are long, so that only an early end can make a test fast.
+const PATIENT: Limits = Limits {
+    connect: Duration::from_millis(200),
+    call: Duration::from_millis(200),
+    wait: Duration::from_secs(10),
+    total: Duration::from_secs(20),
+};
+
+/// Answers the four calls that start an attempt (OpenPrompt, GetPromptStatus, Subscribe,
+/// Authenticate) and reports the fingerprint reader running.
+fn start_attempt(peer: &mut Peer) {
+    for _ in 0..4 {
+        let call = peer.read();
+        let body = if call.member.as_deref() == Some("GetPromptStatus") {
+            vec![Value::Triples(vec![])]
+        } else {
+            vec![]
+        };
+        peer.reply(&call, body);
+    }
+    peer.send(&signal(
+        "ActiveMethods",
+        ":1.5",
+        vec![
+            Value::Str("PROMPT".into()),
+            Value::Strs(vec!["fingerprint".into()]),
+        ],
+    ));
+}
+
+/// The bus's `NameOwnerChanged` for the Agent's name.
+fn owner_changed(old: &str, new: &str) -> super::wire::Message {
+    let mut message = signal(
+        "NameOwnerChanged",
+        "org.freedesktop.DBus",
+        vec![
+            Value::Str(AGENT_BUS_NAME.into()),
+            Value::Str(old.into()),
+            Value::Str(new.into()),
+        ],
+    );
+    message.interface = Some("org.freedesktop.DBus".into());
+    message
+}
+
+/// Runs the flow for "PROMPT" against the fake on `path` and returns the code, what the person was
+/// shown and how long it took.
+fn run_patiently(dir: &tempfile::TempDir, path: &Path) -> (Code, Person, Duration) {
+    let mut agent = BusAgent::connect(path, &PATIENT).unwrap();
+    let mut person = Person::default();
+    let started = Instant::now();
+    let code = run(
+        &mut agent,
+        &mut SocketPin(&dir.path().join("pin")),
+        &mut person,
+        "PROMPT",
+        1000,
+        "sudo",
+        &PATIENT,
+        Instant::now(),
+    );
+    (code, person, started.elapsed())
+}
+
+#[test]
+fn the_agent_leaving_mid_attempt_is_unavailable() {
+    let (dir, path, listener) = listen();
+    let server = fake_agent(listener, |peer| {
+        start_attempt(peer);
+        // The Agent restarts: its connection gives the name up, and nothing more comes from it.
+        peer.send(&owner_changed(":1.5", ""));
+        let close = peer.read();
+        assert_eq!(close.member.as_deref(), Some("ClosePrompt"));
+        peer.reply(&close, vec![]);
+    });
+    let (code, person, took) = run_patiently(&dir, &path);
+    assert_eq!(code, Code::Unavailable);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(
+        person.shown.last().map(String::as_str),
+        Some(format!("info: {UNAVAILABLE_LINE}").as_str())
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn the_agent_leaving_ends_the_wait_at_once() {
+    let (dir, path, listener) = listen();
+    let server = fake_agent(listener, |peer| {
+        start_attempt(peer);
+        // A new Agent that takes the name over at once is not the one that knows the prompt.
+        peer.send(&owner_changed(":1.5", ":1.9"));
+        let close = peer.read();
+        peer.reply(&close, vec![]);
+    });
+    let (code, _person, took) = run_patiently(&dir, &path);
+    assert_eq!(code, Code::Unavailable);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    server.join().unwrap();
+}
+
+#[test]
+fn another_owner_change_does_not_end_the_attempt() {
+    let (dir, path, listener) = listen();
+    let server = fake_agent(listener, |peer| {
+        start_attempt(peer);
+        // A change that is not the Agent of this prompt leaving: it is read and passed over.
+        peer.send(&owner_changed(":1.7", ":1.8"));
+        peer.send(&signal(
+            "Result",
+            ":1.5",
+            vec![
+                Value::Str("PROMPT".into()),
+                Value::Str("failure".into()),
+                Value::Str("not-recognised".into()),
+                Value::U32(0),
+            ],
+        ));
+        let close = peer.read();
+        peer.reply(&close, vec![]);
+    });
+    let (code, _person, _took) = run_patiently(&dir, &path);
+    assert_eq!(code, Code::Denied);
+    server.join().unwrap();
 }

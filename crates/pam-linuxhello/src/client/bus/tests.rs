@@ -459,3 +459,73 @@ fn connect_within_says_unreachable_for_a_path_nobody_listens_on() {
     );
     assert!(matches!(stream, Err(BusError::Unreachable)));
 }
+
+#[test]
+fn a_real_bus_reports_that_the_watched_name_lost_its_owner() {
+    // Against the real dbus-daemon, when it is installed: the match rule is accepted, and the bus's
+    // own NameOwnerChanged reaches the module although the module trusts only one other sender.
+    if !Path::new("/usr/bin/dbus-daemon").exists() || !Path::new("/usr/bin/dbus-send").exists() {
+        eprintln!("dbus-daemon or dbus-send is not installed; skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("bus");
+    let config = dir.path().join("bus.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "<busconfig><type>session</type><listen>unix:path={}</listen>\
+             <auth>EXTERNAL</auth><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    let mut daemon = std::process::Command::new("/usr/bin/dbus-daemon")
+        .arg(format!("--config-file={}", config.display()))
+        .arg("--nofork")
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let limit = Duration::from_secs(2);
+    let mut watcher = Bus::connect(&socket, limit).unwrap();
+    watcher
+        .watch_owner("io.example.Watched", Instant::now() + limit)
+        .unwrap();
+    watcher.trust_signals_from(":1.999".into());
+    // dbus-send takes the name and leaves the bus at once, which gives it up again.
+    let sent = std::process::Command::new("dbus-send")
+        .arg(format!("--bus=unix:path={}", socket.display()))
+        .args([
+            "--print-reply",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.RequestName",
+            "string:io.example.Watched",
+            "uint32:0",
+        ])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    let mut seen = Vec::new();
+    while let Some(message) = watcher.next_signal(Instant::now() + limit).unwrap() {
+        if let [Value::Str(name), Value::Str(old), Value::Str(new)] = message.body.as_slice() {
+            seen.push((name.clone(), old.is_empty(), new.is_empty()));
+            if !old.is_empty() && new.is_empty() {
+                break;
+            }
+        }
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(
+        seen,
+        [
+            ("io.example.Watched".to_string(), true, false),
+            ("io.example.Watched".to_string(), false, true)
+        ]
+    );
+}
