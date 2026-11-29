@@ -3,6 +3,8 @@
 # shellcheck disable=SC2016,SC2034,SC2059,SC2329
 # The PAM module inside real sudo: the prototype installed by scripts/prototype/install.sh, then
 # sudo driven with -S (answers read from standard input) by a throwaway user with a password. The
+# module offers Linux Hello to sudo only in a session at this machine, and the VMs are driven over
+# SSH, so the attempts run in a console login of that user (scripts/ci/console-session.sh, #434). The
 # checks state ADR-0023: the right PIN unlocks sudo; a wrong PIN fails the attempt and never falls
 # through to the password; an empty answer, a user without a PIN and a stopped Agent fall through
 # to the password, the last within the module's deadline. Prints PASS or FAIL per check and exits
@@ -12,10 +14,12 @@
 #                              workstation repository)
 #
 # It changes the machine it runs on (the installer's changes, a user lhpam with a password and a
-# sudoers rule), so it refuses to run anywhere but a throwaway VM (LH_CONFINEMENT_INSTALL=yes).
+# sudoers rule, and an automatic login of lhpam on tty5 while it runs), so it refuses to run anywhere but a throwaway VM (LH_CONFINEMENT_INSTALL=yes).
 # Needs what scripts/prototype/install.sh --no-build needs, already built under target/.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
+# shellcheck source=scripts/ci/console-session.sh
+source scripts/ci/console-session.sh
 
 if [[ "${LH_CONFINEMENT_INSTALL:-}" != yes ]]; then
   echo "refusing to change this machine: this script is for a throwaway VM (LH_CONFINEMENT_INSTALL=yes)." >&2
@@ -32,6 +36,7 @@ printf '%s:%s\n' "$user" "$pass" | sudo chpasswd
 printf '%s ALL=(ALL) ALL\n' "$user" | sudo tee /etc/sudoers.d/lhpam >/dev/null
 sudo chmod 440 /etc/sudoers.d/lhpam
 uid=$(id -u "$user")
+console_start "$user"
 
 # A clean state: no PIN record or lockout of an earlier run, a software TPM that allows many tries.
 sudo tpm2_dictionarylockout --clear-lockout >/dev/null 2>&1
@@ -52,8 +57,13 @@ check() { # name, command that succeeds when the property holds
 # "[sudo: PASSWORD:] PIN: ..." and its own password question as "PASSWORD:", so the number of
 # "PASSWORD:" in the output is the number of questions asked. sudo calls PAM with PAM_SILENT (its
 # pam_silent default), so the module's messages ("Wrong PIN.") do not appear.
-attempt() { printf "$1" "${@:2}" | sudo -u "$user" -H timeout 90 sudo -S -k -p 'PASSWORD:' true 2>&1; }
+# The attempt runs in the user's console login, which is where sudo looks for the session.
+attempt() { printf "$1" "${@:2}" | console_run "timeout 90 sudo -S -k -p PASSWORD: true"; }
 asked() { grep -o "PASSWORD:" <<<"$1" | wc -l; }
+
+# Without this, the checks that expect the password would pass with the module removed, and the
+# PIN checks would fail for a reason that has nothing to do with the module (#434).
+check "the_attempts_run_in_a_session_at_this_machine" 'console_at_this_machine'
 
 check "a_user_without_a_pin_gets_the_password" \
   'out=$(attempt "%s\n" "$pass") && ! grep -q "PIN" <<<"$out"'
@@ -77,7 +87,7 @@ check "the_right_pin_still_works_after_wrong_ones" \
 
 sudo systemctl stop linuxhello-agent
 check "a_stopped_agent_falls_through_to_the_password_within_its_deadline" \
-  'start=$(date +%s%N); out=$(attempt "%s\n" "$pass"); code=$?; took=$(( ($(date +%s%N) - start) / 1000000 )); echo "took ${took} ms"; [ $code -eq 0 ] && ! grep -q "PIN" <<<"$out" && [ $took -lt 3000 ]'
+  'out=$(attempt "%s\n" "$pass"); code=$?; took=$(sed -n "s/^took \([0-9]*\) ms$/\1/p" <<<"$out"); echo "took ${took} ms"; [ $code -eq 0 ] && ! grep -q "PIN" <<<"$out" && [ -n "$took" ] && [ "$took" -lt 3000 ]'
 sudo systemctl start linuxhello-agent
 
 check "no_confinement_denial_in_the_log" \
