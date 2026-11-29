@@ -57,6 +57,8 @@ enum FprintError {
     ZBus(zbus::Error),
     /// The user has no finger enrolled.
     NoEnrolledPrints(String),
+    /// The reader is claimed already.
+    AlreadyInUse(String),
 }
 
 /// The fake reader: it answers a scan with a script of `VerifyStatus` results.
@@ -64,6 +66,24 @@ struct Device {
     log: Log,
     enrolled: Vec<String>,
     script: Vec<(String, bool)>,
+    /// The calls the fake never answers, as a reader whose driver hangs.
+    hang: Vec<&'static str>,
+    /// Whether a verification was started and not yet stopped. Like the real `fprintd`, the fake
+    /// counts a scan as in progress until `VerifyStop`, also after a result with `done`, and does
+    /// not answer a `Release` before it.
+    verifying: Arc<Mutex<bool>>,
+    /// Whether the reader is claimed; a `Release` that is not answered leaves it claimed, as the
+    /// real `fprintd` did in the hardware test.
+    claimed: Arc<Mutex<bool>>,
+}
+
+impl Device {
+    /// Waits for ever when `call` is one the fake does not answer.
+    async fn maybe_hang(&self, call: &str) {
+        if self.hang.contains(&call) {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[interface(name = "net.reactivated.Fprint.Device")]
@@ -88,13 +108,26 @@ impl Device {
         }
     }
 
-    async fn claim(&self, username: String) -> fdo::Result<()> {
+    async fn claim(&self, username: String) -> Result<(), FprintError> {
         self.log.push(format!("Claim {username}"));
+        self.maybe_hang("Claim").await;
+        let mut claimed = self.claimed.lock().unwrap();
+        if *claimed {
+            return Err(FprintError::AlreadyInUse(
+                "Device was already claimed".into(),
+            ));
+        }
+        *claimed = true;
         Ok(())
     }
 
     async fn release(&self) -> fdo::Result<()> {
         self.log.push("Release");
+        self.maybe_hang("Release").await;
+        if *self.verifying.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        *self.claimed.lock().unwrap() = false;
         Ok(())
     }
 
@@ -104,6 +137,8 @@ impl Device {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         self.log.push(format!("VerifyStart {finger}"));
+        self.maybe_hang("VerifyStart").await;
+        *self.verifying.lock().unwrap() = true;
         for (result, done) in &self.script {
             async_io::Timer::after(Duration::from_millis(20)).await;
             Self::verify_status(&emitter, result.clone(), *done)
@@ -115,6 +150,8 @@ impl Device {
 
     async fn verify_stop(&self) -> fdo::Result<()> {
         self.log.push("VerifyStop");
+        self.maybe_hang("VerifyStop").await;
+        *self.verifying.lock().unwrap() = false;
         Ok(())
     }
 
@@ -158,6 +195,7 @@ struct Setup {
     has_reader: bool,
     enrolled: Vec<&'static str>,
     script: Vec<(&'static str, bool)>,
+    hang: Vec<&'static str>,
 }
 
 impl Setup {
@@ -167,6 +205,7 @@ impl Setup {
             has_reader: true,
             enrolled: vec!["right-index-finger"],
             script,
+            hang: Vec::new(),
         }
     }
 }
@@ -182,6 +221,9 @@ async fn fake_fprintd(daemon: &Daemon, setup: Setup) -> (zbus::Connection, Log) 
             .iter()
             .map(|(r, d)| ((*r).to_string(), *d))
             .collect(),
+        hang: setup.hang,
+        verifying: Arc::default(),
+        claimed: Arc::default(),
     };
     let connection = Builder::address(daemon.address.as_str())
         .name("net.reactivated.Fprint")
@@ -221,6 +263,7 @@ fn a_matching_finger_is_a_success() {
                 "ListEnrolledFingers anna",
                 "Claim anna",
                 "VerifyStart any",
+                "VerifyStop",
                 "Release"
             ]
         );
@@ -606,5 +649,94 @@ fn enrolment_without_a_pin_set_is_refused_before_fprintd_is_asked() {
             "fprintd was not asked: {:?}",
             log.lines()
         );
+    });
+}
+
+/// Cancels a scan of a fake whose `hang` calls never answer, and returns how long the method took
+/// to end after the cancel and the calls the fake saw.
+fn cancel_with_hanging(hang: Vec<&'static str>) -> (Duration, MethodEnd, Vec<String>) {
+    let daemon = Daemon::start();
+    run(async {
+        let setup = Setup {
+            hang,
+            ..Setup::with(vec![])
+        };
+        let (_fprintd, log) = fake_fprintd(&daemon, setup).await;
+        let cancel = Cancel::default();
+        let mut method = FingerprintMethod::new("anna").on_bus(daemon.address.clone());
+        let flag = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(method.run(&flag));
+        });
+        async_io::Timer::after(Duration::from_millis(400)).await;
+        cancel.cancel();
+        let cancelled = std::time::Instant::now();
+        let end = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the method ended within 30 s of the cancel");
+        (cancelled.elapsed(), end, log.lines())
+    })
+}
+
+#[test]
+fn a_cancelled_scan_ends_when_fprintd_does_not_answer_verify_stop() {
+    let (took, end, lines) = cancel_with_hanging(vec!["VerifyStop"]);
+    assert_eq!(end, MethodEnd::Cancelled, "{lines:?}");
+    assert!(took < Duration::from_secs(12), "took {took:?}");
+    assert!(lines.contains(&"Release".to_string()), "{lines:?}");
+}
+
+#[test]
+fn a_cancelled_scan_ends_when_fprintd_does_not_answer_verify_start() {
+    let (took, end, lines) = cancel_with_hanging(vec!["VerifyStart"]);
+    assert_ne!(end, MethodEnd::Success, "{lines:?}");
+    assert!(took < Duration::from_secs(12), "took {took:?}");
+}
+
+#[test]
+fn a_cancelled_scan_ends_when_fprintd_answers_nothing_after_the_claim() {
+    let (took, _end, lines) = cancel_with_hanging(vec!["VerifyStart", "VerifyStop", "Release"]);
+    assert!(took < Duration::from_secs(17), "took {took:?} {lines:?}");
+}
+
+#[test]
+fn a_finished_scan_is_stopped_before_the_reader_is_given_back() {
+    for result in ["verify-match", "verify-no-match", "verify-disconnected"] {
+        let daemon = Daemon::start();
+        run(async {
+            let (_fprintd, log) = fake_fprintd(&daemon, Setup::with(vec![(result, true)])).await;
+            let started = std::time::Instant::now();
+            run_method(&daemon, &Cancel::default());
+            // A Release that fprintd does not answer would take the five seconds of the call limit.
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{result}: {:?}",
+                started.elapsed()
+            );
+            let lines = log.lines();
+            assert_eq!(
+                &lines[lines.len() - 2..],
+                ["VerifyStop", "Release"],
+                "{result}: {lines:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn the_reader_can_be_claimed_again_after_a_scan_that_did_not_match() {
+    let daemon = Daemon::start();
+    run(async {
+        let (_fprintd, log) =
+            fake_fprintd(&daemon, Setup::with(vec![("verify-no-match", true)])).await;
+        for _ in 0..2 {
+            assert_eq!(
+                run_method(&daemon, &Cancel::default()),
+                MethodEnd::Failure(PromptReason::NotRecognised)
+            );
+        }
+        let claims = log.lines().iter().filter(|l| *l == "Claim anna").count();
+        assert_eq!(claims, 2, "{:?}", log.lines());
     });
 }

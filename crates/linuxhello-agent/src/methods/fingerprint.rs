@@ -354,6 +354,12 @@ impl FingerprintMethod {
     }
 
     /// Claims the reader, scans, and always stops the scan and releases the reader.
+    ///
+    /// `VerifyStop` is sent after every scan that started, also after a result that ends it
+    /// (`verify-match`, `verify-no-match`): `fprintd` counts a verification as in progress until it
+    /// is stopped, and a `Release` before that leaves the reader claimed, so that every later
+    /// `Claim` is refused as `AlreadyInUse`
+    /// (`a_finished_scan_is_stopped_before_the_reader_is_given_back`).
     async fn verify(&self, cancel: &Cancel) -> MethodEnd {
         let Some(connection) = self.connect().await else {
             return MethodEnd::Unavailable;
@@ -371,8 +377,8 @@ impl FingerprintMethod {
             eprintln!("linuxhello-agent: fingerprint: Claim refused: {claimed:?}");
             return MethodEnd::Unavailable;
         }
-        let (end, scanning) = self.scan(&device, cancel).await;
-        if scanning {
+        let (end, started) = self.scan(&device, cancel).await;
+        if started {
             let _ = within(device.call::<_, _, ()>("VerifyStop", &())).await;
         }
         let _ = within(device.call::<_, _, ()>("Release", &())).await;
@@ -380,7 +386,7 @@ impl FingerprintMethod {
     }
 
     /// Starts a scan on the claimed reader and waits for its end. Returns how it ended and whether
-    /// `fprintd` still has a scan running (it has not after a result that ends it).
+    /// `VerifyStart` was accepted, so that the scan must be stopped.
     async fn scan(&self, device: &Proxy<'_>, cancel: &Cancel) -> (MethodEnd, bool) {
         let Ok(mut statuses) = device.receive_signal("VerifyStatus").await else {
             return (MethodEnd::Unavailable, false);
@@ -411,15 +417,15 @@ impl FingerprintMethod {
             // For the journal: every VerifyStatus fprintd sends.
             eprintln!("linuxhello-agent: fingerprint: VerifyStatus {result} (done: {done})");
             match result.as_str() {
-                "verify-match" => return (MethodEnd::Success, false),
+                "verify-match" => return (MethodEnd::Success, true),
                 "verify-no-match" => {
-                    return (MethodEnd::Failure(PromptReason::NotRecognised), false)
+                    return (MethodEnd::Failure(PromptReason::NotRecognised), true)
                 }
                 "verify-retry-scan"
                 | "verify-swipe-too-short"
                 | "verify-finger-not-centered"
                 | "verify-remove-and-retry" => {}
-                _ if done => return (MethodEnd::Unavailable, false),
+                _ if done => return (MethodEnd::Unavailable, true),
                 _ => {}
             }
         }
