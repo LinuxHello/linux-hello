@@ -8,18 +8,22 @@
 # standard input. The checks state ADR-0023: the right PIN signs in without the password; a wrong
 # PIN fails the attempt and never falls through to the password; an empty answer, a stopped Agent
 # and an Agent that hangs fall through to the password, the last two within the module's deadline.
-# Prints PASS or FAIL per check and exits non-zero if any failed.
+# Prints PASS or FAIL per check and exits non-zero if any failed. The module offers Linux Hello to
+# sudo only in a session at this machine, and the VMs are driven over SSH, so pamtester runs in a
+# console login of root (scripts/ci/console-session.sh, #434).
 #
 #   scripts/ci/pam-contexts.sh   run in a throwaway VM with /dev/tpmrm0 (make vm-test-pam-contexts in
 #                                the workstation repository)
 #
 # It changes the machine it runs on (the installer's changes with --lock-screen and --console,
-# pamtester, a user lhpam with a password, and a stand-in /etc/pam.d/kde where Plasma is not
+# pamtester, a user lhpam with a password, an automatic login of root on tty5 while it runs, and a stand-in /etc/pam.d/kde where Plasma is not
 # installed), so it refuses to run anywhere but a throwaway VM (LH_CONFINEMENT_INSTALL=yes). Needs
 # what scripts/prototype/install.sh --no-build needs, already built under target/. Not covered: the
 # graphical login screen (SDDM) itself, and a person typing at a real console.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
+# shellcheck source=scripts/ci/console-session.sh
+source scripts/ci/console-session.sh
 
 if [[ "${LH_CONFINEMENT_INSTALL:-}" != yes ]]; then
   echo "refusing to change this machine: this script is for a throwaway VM (LH_CONFINEMENT_INSTALL=yes)." >&2
@@ -41,6 +45,7 @@ pass=$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)
 id "$user" >/dev/null 2>&1 || sudo useradd --create-home --shell /bin/bash "$user"
 printf '%s:%s\n' "$user" "$pass" | sudo chpasswd
 uid=$(id -u "$user")
+console_start root
 
 # A clean state: no PIN record or lockout of an earlier run, a software TPM that allows many tries.
 sudo tpm2_dictionarylockout --clear-lockout >/dev/null 2>&1
@@ -59,10 +64,12 @@ check() { # name, command that succeeds when the property holds
 # Runs PAM service $1 for the user with the answers printf "${@:3}" on standard input; prints what
 # was asked and said, and returns pamtester's exit code. pam_unix asks "Password: "; the module
 # asks a question with "PIN" in it. pamtester does not set PAM_SILENT, so the module's messages show.
-attempt() { local service=$1; shift; printf "$@" | sudo timeout 90 pamtester "$service" "$user" authenticate 2>&1; }
+# pamtester runs in root's console login, which is where the module looks for the session; the
+# last line is the time it took ("took N ms").
+attempt() { local service=$1; shift; printf "$@" | console_run "timeout 90 pamtester $service $user authenticate"; }
 passwords() { grep -o "Password:" <<<"$1" | wc -l; }
-# Like attempt, and prints the time it took in milliseconds on the last line.
-timed() { local start out code; start=$(date +%s%N); out=$(attempt "$@"); code=$?; printf '%s\n%s\n' "$out" "$(( ($(date +%s%N) - start) / 1000000 ))"; return "$code"; }
+# Like attempt, and prints the time pamtester took in milliseconds on the last line.
+timed() { local out code; out=$(attempt "$@"); code=$?; printf '%s\n%s\n' "$out" "$(sed -n 's/^took \([0-9]*\) ms$/\1/p' <<<"$out")"; return "$code"; }
 
 services="login kde sudo"
 
@@ -70,6 +77,9 @@ for s in $services; do
   check "${s}_a_user_without_a_pin_gets_the_password" \
     'out=$(attempt '"$s"' "%s\n" "$pass") && ! grep -q "PIN" <<<"$out" && [ "$(passwords "$out")" -eq 1 ]'
 done
+
+# Without this, the sudo checks would not reach Linux Hello at all (#434).
+check "the_attempts_run_in_a_session_at_this_machine" 'console_at_this_machine'
 
 check "pin_set_for_the_user" \
   'printf "%s\n%s\n" "$pin" "$pin" | sudo -u "$user" /usr/bin/linuxhello-ctl pin set 2>&1 | grep -q "Done\.$"'
