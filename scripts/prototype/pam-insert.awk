@@ -7,8 +7,17 @@
 # (pam_nologin) and set the delay after a failure (pam_faildelay) before it, and a Linux Hello line
 # in front of them would skip both (#359). A file without that include gets the line before its first
 # `auth` line. A file with neither is an error (exit status 3).
+#
+# A file that already loads pam_linuxhello.so from a line without `mark` is refused (exit status 4)
+# and left as it is: that line was written by someone else, such as the linuxhello packages, and with
+# a second line the module would run twice, asking for the PIN twice and waiting out two deadlines
+# when the Agent does not answer (#445).
 { lines[NR] = $0 }
 END {
+  for (i = 1; i <= NR; i++) {
+    if (index(lines[i], mark) || lines[i] ~ /^[ \t]*#/) continue
+    if (lines[i] ~ /pam_linuxhello\.so/) exit 4
+  }
   anchor = 0
   for (i = 1; i <= NR; i++) {
     if (index(lines[i], mark)) continue

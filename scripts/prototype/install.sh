@@ -57,6 +57,15 @@ MARK="# linux-hello prototype"
 source "$root/scripts/prototype/lock-screen-pam.sh"
 pam_line() { printf 'auth [success=done authinfo_unavail=ignore module_unknown=ignore default=die] pam_linuxhello.so context=%s %s\n' "$1" "$MARK"; }
 
+# What to tell a person whose PAM file already loads the module from a line this script did not
+# write: in practice the linuxhello packages' (#445).
+foreign_pam_line_message() {
+  printf '%s already loads pam_linuxhello.so from a line this script did not write:\n  %s\n' "$1" \
+    "$(grep -E '^[[:space:]]*[^#[:space:]].*pam_linuxhello\.so' "$1" | grep -vF "$MARK" | head -1)"
+  printf 'With a second line the module would ask for the PIN twice. If the linuxhello packages are installed,\n'
+  printf 'remove them first (sudo apt remove libpam-linuxhello linuxhello); otherwise take that line out, then run this again.'
+}
+
 [[ $EUID -ne 0 ]] || die "run as your own user, not root; the script asks sudo for each change"
 [[ -c /dev/tpmrm0 ]] || die "no TPM (/dev/tpmrm0): Linux Hello keeps the PIN key in the TPM"
 [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" == Y ]] || die "AppArmor is not enabled; the Agent refuses to start without its profile in enforce mode"
@@ -64,6 +73,17 @@ command -v systemctl >/dev/null || die "systemd is needed"
 [[ -f /etc/pam.d/sudo ]] || die "/etc/pam.d/sudo not found"
 if [[ $lock == yes ]]; then [[ -f /etc/pam.d/kde || -f /usr/lib/pam.d/kde ]] || die "no PAM service kde in /etc/pam.d or /usr/lib/pam.d: is Plasma's lock screen installed?"; fi
 if [[ $console == yes ]]; then [[ -f /etc/pam.d/login ]] || die "/etc/pam.d/login not found"; fi
+# Before anything changes: no PAM file this run touches may already load the module from a line
+# another installer wrote, or the module would run twice there (#445).
+pam_files=(/etc/pam.d/sudo)
+[[ $lock == yes ]] && pam_files+=(/etc/pam.d/kde)
+[[ $console == yes || $greeter == yes ]] && pam_files+=(/etc/pam.d/login /etc/pam.d/greetd)
+for f in "${pam_files[@]}"; do
+  [[ -f "$f" ]] || continue
+  status=0
+  awk -v line=x -v mark="$MARK" -f "$root/scripts/prototype/pam-insert.awk" "$f" >/dev/null || status=$?
+  [[ $status -ne 4 ]] || die "$(foreign_pam_line_message "$f")"
+done
 greeter_packages="greetd cage qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates qml6-module-qtquick-window"
 if [[ $greeter == yes ]]; then
   [[ -f /etc/greetd/config.toml ]] && command -v cage >/dev/null && [[ -x /usr/lib/qt6/bin/qmake ]] \
@@ -160,8 +180,13 @@ add_to_pam() { # file, context
   local file=$1 context=$2
   [[ -f "$file.linuxhello-orig" ]] || sudo cp -p "$file" "$file.linuxhello-orig"
   local line tmp; line=$(pam_line "$context"); tmp=$(mktemp)
-  awk -v line="$line" -v mark="$MARK" -f "$root/scripts/prototype/pam-insert.awk" "$file" > "$tmp" \
-    || { rm -f "$tmp"; die "$file has no auth line to put Linux Hello before"; }
+  local status=0
+  awk -v line="$line" -v mark="$MARK" -f "$root/scripts/prototype/pam-insert.awk" "$file" > "$tmp" || status=$?
+  if [[ $status -ne 0 ]]; then
+    rm -f "$tmp"
+    [[ $status -eq 4 ]] && die "$(foreign_pam_line_message "$file")"
+    die "$file has no auth line to put Linux Hello before"
+  fi
   sudo install -m644 "$tmp" "$file"
   rm -f "$tmp"
   echo "   $file: $(grep -F "$MARK" "$file")"
