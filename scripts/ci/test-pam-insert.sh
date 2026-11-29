@@ -73,5 +73,20 @@ insert "$dir/none" > "$dir/none.out"; status=$?
 if [[ $status -eq 3 && ! -s "$dir/none.out" ]]; then ok a_file_with_no_auth_line_is_an_error
 else bad a_file_with_no_auth_line_is_an_error "status $status, output $(cat "$dir/none.out")"; fi
 
+# A line another installer wrote (the linuxhello packages mark theirs "# linux-hello") is refused,
+# with nothing printed, so the module never runs twice (#445).
+{ head -2 "$dir/sudo"
+  echo 'auth [success=done authinfo_unavail=ignore module_unknown=ignore default=die] pam_linuxhello.so context=sudo # linux-hello'
+  tail -n +3 "$dir/sudo"; } > "$dir/packaged"
+insert "$dir/packaged" > "$dir/packaged.out"; status=$?
+if [[ $status -eq 4 && ! -s "$dir/packaged.out" ]]; then ok a_module_line_another_installer_wrote_is_refused
+else bad a_module_line_another_installer_wrote_is_refused "status $status, output $(cat "$dir/packaged.out")"; fi
+
+# A commented-out module line is not a line PAM reads, so it is no reason to refuse.
+{ echo '# auth required pam_linuxhello.so context=sudo'; cat "$dir/sudo"; } > "$dir/commented"
+insert "$dir/commented" > "$dir/commented.out"; status=$?
+if [[ $status -eq 0 && $(grep -cF "$mark" "$dir/commented.out") -eq 1 ]]; then ok a_commented_out_module_line_is_not_refused
+else bad a_commented_out_module_line_is_not_refused "status $status"; fi
+
 echo "$pass passed, $fail failed"
 [[ $fail -eq 0 ]]
