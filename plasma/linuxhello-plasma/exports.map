@@ -1,0 +1,10 @@
+/* The only symbols the Agent Link's QML plugin exports: the two Qt looks up when it loads a plugin
+   through its qmldir (QPluginLoader). Everything else, the Rust code included, stays inside the
+   library. Used by build-plugin.sh. */
+{
+  global:
+    qt_plugin_instance;
+    qt_plugin_query_metadata_v2;
+  local:
+    *;
+};

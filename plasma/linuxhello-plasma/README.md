@@ -4,7 +4,7 @@ The Agent Link is the small part through which Linux Hello's screens on KDE Plas
 
 It also holds the link to greetd that Linux Hello's own login screen, the [Linux Hello Greeter](../linuxhello-greeter/), needs: greetd is the login service that runs PAM (Pluggable Authentication Modules, the Linux system that asks a module such as Linux Hello's whether a person may sign in) and starts the chosen desktop, and it talks to the greeter over a socket that QML cannot open either ([ADR-0028, amendment of 2026-11-22](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0028-plasma-agent-backend.md)).
 
-**State:** built and tested in the desktop test VM. The greeter uses it; KDE's lock screen does not yet.
+**State:** built and tested in the desktop test VM. The greeter uses it. KDE's lock screen can load it (checked with `kscreenlocker_greet --testing` and a test lock screen), but no Linux Hello lock screen uses it yet.
 
 ## What it gives QML
 
@@ -54,4 +54,13 @@ sudo apt install cargo rustc g++ qt6-base-dev qt6-base-dev-tools qt6-declarative
 cd plasma && QMAKE=/usr/lib/qt6/bin/qmake cargo test
 ```
 
-The build writes the plugin as `plasma/target/debug/liblinuxhello_plasma.so` and its `qmldir` under `plasma/target/debug/build/linuxhello-plasma-*/out/qt-build-utils/qml_modules/io/github/LinuxHello/AgentLink/`. To import it, put both in `io/github/LinuxHello/AgentLink/` of a QML import directory, with the library renamed to `libio_github_LinuxHello_AgentLink.so`, the name the `qmldir` asks for. `scripts/prototype/install.sh --greeter` does this into `/usr/lib/linuxhello/qml`.
+`cargo build` makes a static library, not yet a plugin. A QML plugin is a shared library that Qt opens when a screen writes `import io.github.LinuxHello.AgentLink`. Qt finds the module through its `qmldir`, a small text file that names the library, and then calls the library's entry point, a C function named `qt_plugin_instance`. Rust hides every function of a shared library it links that is not Rust's own, so a plugin built by Cargo alone lacks that entry point, and every program that finds the module through Qt's import path fails with "Could not resolve 'qt_plugin_instance' function". KDE's lock screen is one of those programs. (A program that adds the directory itself, as the greeter does with `--import`, takes another path in Qt that happens not to need the entry point, which is why the greeter worked before.)
+
+So `build-plugin.sh` links the plugin from the static library with `g++`, exporting exactly the two entry points listed in `exports.map`, and puts it together with its `qmldir` and type description (`plugin.qmltypes`) into a directory any Qt program can import:
+
+```sh
+QMAKE=/usr/lib/qt6/bin/qmake bash plasma/linuxhello-plasma/build-plugin.sh
+# prints plasma/target/release/qml/io/github/LinuxHello/AgentLink
+```
+
+It refuses a plugin that exports anything else. `tests/plugin-loads.sh` runs it and then loads the module the way the lock screen does, through the `QML_IMPORT_PATH` environment variable alone; CI runs that test in the `plasma` job. `scripts/prototype/install.sh --greeter` installs the module into `/usr/lib/linuxhello/qml`.

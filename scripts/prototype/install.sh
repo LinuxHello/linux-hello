@@ -77,6 +77,7 @@ plasma=$root/plasma/target/release
 if [[ $greeter == yes && $build == yes ]]; then
   step "building (release): the greeter and the Agent Link plugin, against this system's Qt"
   (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release)
+  QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
 fi
 for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
   [[ -f "$f" ]] || die "$f not found (run without --no-build)"
@@ -180,13 +181,13 @@ fi
 # 2026-11-22).
 if [[ $greeter == yes ]]; then
   step "installing the Linux Hello Greeter for greetd"
-  [[ -f "$plasma/linuxhello-greeter" && -f "$plasma/liblinuxhello_plasma.so" ]] || die "the greeter is not built (run without --no-build)"
-  module=$(find "$plasma"/build -path '*/qml_modules/io/github/LinuxHello/AgentLink' -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
-  [[ -n "$module" && -f "$module/qmldir" ]] || die "the Agent Link's qmldir is not in $plasma/build (run without --no-build)"
+  # build-plugin.sh put the Agent Link's plugin, qmldir and type description together here.
+  module=$plasma/qml/io/github/LinuxHello/AgentLink
+  [[ -f "$plasma/linuxhello-greeter" && -f "$module/libio_github_LinuxHello_AgentLink.so" && -f "$module/qmldir" ]] \
+    || die "the greeter or the Agent Link is not built (run without --no-build)"
   qml=/usr/lib/linuxhello/qml/io/github/LinuxHello
   sudo install -D -m755 "$plasma/linuxhello-greeter" /usr/bin/linuxhello-greeter
-  sudo install -D -m644 "$plasma/liblinuxhello_plasma.so" "$qml/AgentLink/libio_github_LinuxHello_AgentLink.so"
-  sudo install -m644 "$module/qmldir" "$module/plugin.qmltypes" "$qml/AgentLink/"
+  sudo install -D -m644 -t "$qml/AgentLink" "$module/libio_github_LinuxHello_AgentLink.so" "$module/qmldir" "$module/plugin.qmltypes"
   sudo install -D -m644 -t "$qml/AuthPrompt" "$root"/plasma/auth-prompt/io/github/LinuxHello/AuthPrompt/*
   sudo install -D -m644 -t /usr/share/linuxhello/greeter "$root"/plasma/linuxhello-greeter/qml/*
   config=/etc/greetd/config.toml
