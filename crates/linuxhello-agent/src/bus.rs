@@ -495,18 +495,21 @@ fn apply_updates(
     Ok(())
 }
 
-/// Whether the Agent's bus loop answers: a `Peer.Ping` to its own name goes through the bus daemon
-/// and back into the object server, and must be answered within `within`. The watchdog pings the
-/// service manager only after this returns true, so a hung loop is a missed ping
-/// (`a_bus_loop_that_answers_is_alive_and_an_absent_one_is_not`).
+/// Whether the Agent's bus loop answers: a `GetCapabilities` call to its own name goes through the
+/// bus daemon and back into the object server and the Agent's interface, and must be answered
+/// within `within`. The watchdog pings the service manager only after this returns true, so a hung
+/// loop, or a handler that holds the interface, is a missed ping
+/// (`a_bus_loop_that_answers_is_alive_and_an_absent_one_is_not`,
+/// `a_bus_loop_whose_interface_is_held_is_not_alive`, R-20, #362). `Peer.Ping` would not do:
+/// zbus answers it without the interface.
 pub async fn bus_alive(connection: &Connection, within: std::time::Duration) -> bool {
     let ping = async {
         connection
             .call_method(
                 Some(AGENT_BUS_NAME),
                 AGENT_OBJECT_PATH,
-                Some("org.freedesktop.DBus.Peer"),
-                "Ping",
+                Some(AGENT_INTERFACE),
+                "GetCapabilities",
                 &(),
             )
             .await
