@@ -11,6 +11,13 @@
 //! The PINs are read without echo from the terminal and wiped after use. Typing the new PIN twice
 //! and comparing the two is done here, before anything is sent.
 //!
+//! Before it asks for anything, the command asks the Agent whether the account has a PIN
+//! (`GetPinState`) and which rules a PIN must follow (`GetPinRules`). It says so in words when
+//! `pin set` meets a PIN that exists, or `pin change` meets none, shows the rules, and names the rule
+//! a new PIN breaks without sending it (`a_set_for_a_user_who_has_a_pin_says_to_use_pin_change`,
+//! `a_pin_that_breaks_a_rule_is_refused_by_name_and_not_sent`). When the Agent cannot answer these
+//! questions the command goes on without them, and the Agent decides as before.
+//!
 //! C4 component: `cliAgentClient` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::io::{Read, Write};
@@ -66,8 +73,139 @@ impl Pins for Terminal {
     }
 }
 
-/// What the person is told when the job ends, and the exit code: 0 done, 1 failed.
-fn describe(result: &str, reason: &str, seconds: u32) -> (String, u8) {
+/// What `pin set` says when the account has a PIN already.
+const HAS_A_PIN: &str = "This account already has a PIN. To change it, run `linuxhello-ctl pin change`. \
+A forgotten PIN cannot be reset with this tool yet; the prototype guide (docs/prototype.md) says how \
+to start over.";
+
+/// What `pin change` says when the account has no PIN.
+const HAS_NO_PIN: &str = "This account has no PIN yet. Set one with `linuxhello-ctl pin set`.";
+
+/// The PIN rules as `GetPinRules` gives them: the shortest and longest length in characters, and
+/// the kinds of characters (`digits`, `lowercase`, `uppercase`, `special`) that are required and
+/// that are not allowed. A kind in neither list is allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// Shortest allowed PIN, in characters.
+    pub min_length: u32,
+    /// Longest allowed PIN, in characters.
+    pub max_length: u32,
+    /// Kinds of characters a PIN must have.
+    pub required: Vec<String>,
+    /// Kinds of characters a PIN must not have.
+    pub disallowed: Vec<String>,
+}
+
+/// What the Agent said about the account before anything was asked; `None` where it could not say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Facts {
+    /// Whether the account has a PIN.
+    has_pin: Option<bool>,
+    /// The rules a new PIN must follow.
+    rules: Option<Rules>,
+}
+
+/// The words for a kind of character, as the rules name it.
+fn kind_words(kind: &str) -> &str {
+    match kind {
+        "digits" => "a digit",
+        "lowercase" => "a lower-case letter",
+        "uppercase" => "an upper-case letter",
+        "special" => "a character that is not a letter or a digit",
+        other => other,
+    }
+}
+
+/// Whether `text` has a character of `kind`, counted as the Agent counts it: digits are ASCII
+/// digits, letters are letters of any alphabet with a case, special is anything else.
+fn has_kind(text: &str, kind: &str) -> bool {
+    match kind {
+        "digits" => text.chars().any(|c| c.is_ascii_digit()),
+        "lowercase" => text.chars().any(char::is_lowercase),
+        "uppercase" => text.chars().any(char::is_uppercase),
+        "special" => text.chars().any(|c| !c.is_alphanumeric()),
+        _ => false,
+    }
+}
+
+/// The rules in one sentence, shown before the first PIN is asked.
+fn rules_sentence(rules: &Rules) -> String {
+    let mut sentence = format!(
+        "A PIN has {} to {} characters",
+        rules.min_length, rules.max_length
+    );
+    for kind in &rules.required {
+        sentence.push_str(&format!(", with at least {}", kind_words(kind)));
+    }
+    for kind in &rules.disallowed {
+        sentence.push_str(&format!(
+            ", and no {}",
+            kind_words(kind)
+                .trim_start_matches("a ")
+                .trim_start_matches("an ")
+        ));
+    }
+    sentence.push('.');
+    sentence
+}
+
+/// The rule `pin` breaks, in words, or `None` when it follows every rule. The same checks as the
+/// Agent's, so a PIN refused here would be refused there; a PIN that is not text is left to the
+/// Agent (`the_rule_check_agrees_with_the_agent`).
+fn broken_rule(pin: &[u8], rules: &Rules) -> Option<String> {
+    let text = std::str::from_utf8(pin).ok()?;
+    let length = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    if length < rules.min_length {
+        return Some(format!(
+            "The new PIN is too short: it needs at least {} characters.",
+            rules.min_length
+        ));
+    }
+    if length > rules.max_length {
+        return Some(format!(
+            "The new PIN is too long: it may have at most {} characters.",
+            rules.max_length
+        ));
+    }
+    if let Some(kind) = rules.required.iter().find(|k| !has_kind(text, k)) {
+        return Some(format!("The new PIN needs {}.", kind_words(kind)));
+    }
+    if let Some(kind) = rules.disallowed.iter().find(|k| has_kind(text, k)) {
+        return Some(format!("The new PIN may not have {}.", kind_words(kind)));
+    }
+    None
+}
+
+/// Asks the Agent whether the account has a PIN and which rules apply. A question it cannot
+/// answer leaves its field `None`.
+async fn facts(connection: &Connection) -> Facts {
+    let has_pin = match call(connection, "GetPinState", &()).await {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<(bool, u64)>()
+            .ok()
+            .map(|(has, _)| has),
+        Err(_) => None,
+    };
+    let rules = match call(connection, "GetPinRules", &()).await {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<(u32, u32, Vec<String>, Vec<String>)>()
+            .ok()
+            .map(|(min_length, max_length, required, disallowed)| Rules {
+                min_length,
+                max_length,
+                required,
+                disallowed,
+            }),
+        Err(_) => None,
+    };
+    Facts { has_pin, rules }
+}
+
+/// What the person is told when the job ends, and the exit code: 0 done, 1 failed. `checked` says
+/// whether the new PIN was checked against the rules here already, which leaves fewer reasons.
+fn describe(result: &str, reason: &str, seconds: u32, checked: bool) -> (String, u8) {
     match (result, reason) {
         ("success", _) => ("Done.".to_string(), 0),
         ("locked-out", _) => (
@@ -79,6 +217,12 @@ fn describe(result: &str, reason: &str, seconds: u32) -> (String, u8) {
         ),
         ("failure", "not-recognised") => ("The current PIN is wrong.".to_string(), 1),
         ("failure", "timeout") => ("No PIN arrived in time.".to_string(), 1),
+        _ if checked => (
+            "The new PIN was not accepted. It follows the PIN rules, so it is the same as the \
+             current PIN or one used before, or the TPM did not answer."
+                .to_string(),
+            1,
+        ),
         _ => (
             "The PIN was not accepted. It may break the PIN rules (length, kinds of characters), \
              be the same as the current PIN or one used before, or the TPM did not answer."
@@ -140,6 +284,21 @@ pub fn run(
     pins: &mut dyn Pins,
     out: &mut dyn Write,
 ) -> u8 {
+    let facts = futures_lite::future::block_on(facts(connection));
+    match (facts.has_pin, change) {
+        (Some(true), false) => {
+            let _ = writeln!(out, "{HAS_A_PIN}");
+            return 1;
+        }
+        (Some(false), true) => {
+            let _ = writeln!(out, "{HAS_NO_PIN}");
+            return 1;
+        }
+        _ => {}
+    }
+    if let Some(rules) = &facts.rules {
+        let _ = writeln!(out, "{}", rules_sentence(rules));
+    }
     // The PINs are read first, so that a typing mistake costs no prompt and no wrong-PIN count.
     let current = if change {
         let Some(pin) = pins.read("Current PIN") else {
@@ -165,9 +324,13 @@ pub fn run(
         );
         return 1;
     }
+    if let Some(broken) = facts.rules.as_ref().and_then(|r| broken_rule(&new, r)) {
+        let _ = writeln!(out, "{broken} Nothing was changed.");
+        return 1;
+    }
     match futures_lite::future::block_on(flow(connection, socket, uid, change, current, new)) {
         Ok((result, reason, seconds)) => {
-            let (text, code) = describe(&result, &reason, seconds);
+            let (text, code) = describe(&result, &reason, seconds, facts.rules.is_some());
             let _ = writeln!(out, "{text}");
             code
         }
@@ -213,7 +376,16 @@ async fn flow(
             if change { "ChangePin" } else { "SetPin" },
             &(id,),
         )
-        .await?;
+        .await
+        .map_err(|text| {
+            // The Agent refuses a set where a PIN exists, and a change where none does, as an
+            // invalid argument; say which in words when GetPinState could not.
+            if text.contains("io.github.LinuxHello.Error.InvalidArgument") {
+                if change { HAS_NO_PIN } else { HAS_A_PIN }.to_string()
+            } else {
+                text
+            }
+        })?;
         let mut to_send = Vec::new();
         to_send.extend(current);
         to_send.push(new);
