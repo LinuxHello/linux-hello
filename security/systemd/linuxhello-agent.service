@@ -87,6 +87,12 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# The three NUMA memory-placement calls of @resources, given back: the face method runs Howdy's
+# compare script as the Agent's child, and the numerical libraries under its Python call mbind while
+# loading (seen on Ubuntu 26.04, Python 3.14). Without them the kernel kills the script (SIGSYS) and
+# face never succeeds. They only place the calling process's own memory on NUMA nodes. They leave
+# the Agent's filter when Howdy runs in a helper unit of its own (#272).
+SystemCallFilter=mbind get_mempolicy set_mempolicy
 
 [Install]
 WantedBy=multi-user.target

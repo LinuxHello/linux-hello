@@ -207,6 +207,17 @@ stub 0
 check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
 stub 11
 check "a_face_that_howdy_rejects_is_a_failure_with_a_reason" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "RESULT failure .not-recognised"'
+# Howdy's Python libraries place memory on NUMA nodes while loading (mbind, get_mempolicy,
+# set_mempolicy). A stand-in that makes the three calls and then accepts must still end in a success:
+# if the unit's system call filter forbids one of them, the kernel kills the child with SIGSYS and the
+# method is unavailable instead (#420).
+sudo install -d -m755 /lib/security/howdy
+printf '%s\n' '#!/usr/bin/python3' 'import ctypes, sys' 'libc = ctypes.CDLL(None, use_errno=True)' \
+  'for number in (237, 238, 239):  # mbind, set_mempolicy, get_mempolicy on x86-64' \
+  '    libc.syscall(number, 0, 0, 0, 0, 0, 0)' 'sys.exit(0)' \
+  | sudo tee /lib/security/howdy/compare.py >/dev/null
+sudo chmod 644 /lib/security/howdy/compare.py
+check "a_face_check_that_places_memory_is_not_killed_by_the_filter" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
 sudo rm -rf /lib/security/howdy
 call lh $N $P $N SetUserPolicy s $'[methods]\nbiometrics_allowed = false\n' >/dev/null
 check "the_layer_is_a_private_file_of_the_agents_user" '[ "$(sudo stat -c "%U %a" /var/lib/linuxhello/users/$LHUID/policy.toml)" = "linuxhello 600" ]'
