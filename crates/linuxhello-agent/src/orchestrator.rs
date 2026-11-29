@@ -15,11 +15,17 @@
 //! send their end over a channel, so a method that is slow to stop can never report anything
 //! later (`a_method_that_ignores_cancel_does_not_hold_the_orchestrator`).
 //!
+//! It also writes a line for the journal at each step through [`Reporter::note`]: the methods an
+//! attempt offers, how and after how long each method ended, a method that did not stop when it
+//! was told to, and the outcome. A failed sign-in can then be diagnosed from the journal. No line
+//! carries a PIN, a template or anything else a person typed
+//! (`the_journal_says_how_each_method_ended`).
+//!
 //! C4 component: `methodOrch` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,6 +89,12 @@ pub trait Method: Send {
 pub trait Reporter: Send {
     /// One change of the prompt's state, in the terms of the bus signals.
     fn report(&mut self, update: Update);
+
+    /// One line for the journal about how the attempt goes, never with a secret in it. By default
+    /// it goes to standard error, which systemd writes to the Agent's journal.
+    fn note(&mut self, line: &str) {
+        eprintln!("linuxhello-agent: {line}");
+    }
 }
 
 /// The orchestrator; it has no state of its own.
@@ -122,6 +134,14 @@ impl Orchestrator {
         let kinds: Vec<AuthMethod> = chosen.iter().map(|m| m.kind()).collect();
         let needed = usize::try_from(rule.factors.max(1)).unwrap_or(usize::MAX);
 
+        reporter.note(&format!(
+            "attempt: methods {kinds:?} can run, {needed} needed{}",
+            if rule.unsatisfiable {
+                "; the policy rule cannot be met"
+            } else {
+                ""
+            }
+        ));
         if rule.unsatisfiable || chosen.len() < needed {
             reporter.report(Update::Methods(if rule.unsatisfiable {
                 Vec::new()
@@ -210,6 +230,7 @@ impl Stage<'_> {
 
         let cancel = Cancel::default();
         let (sender, receiver) = channel();
+        let began = Instant::now();
         for index in self.running {
             let (method, cancel, sender, index) = (
                 Arc::clone(&self.methods[*index].1),
@@ -241,17 +262,25 @@ impl Stage<'_> {
         loop {
             if self.stop.is_cancelled() {
                 cancel.cancel();
-                wait_for_stop(&receiver, running.len());
+                reporter.note("attempt cancelled by its caller");
+                self.wait_for_stop(reporter, &receiver, &running, began);
                 return StageEnd::Ended(Outcome {
                     reason: PromptReason::Cancelled,
                     ..Outcome::new(PromptResult::Cancelled)
                 });
             }
             let Some(left) = self.deadline.checked_sub(self.started.elapsed()) else {
-                return StageEnd::Ended(timed_out(&cancel, &receiver));
+                reporter.note("attempt timed out");
+                cancel.cancel();
+                self.wait_for_stop(reporter, &receiver, &running, began);
+                return StageEnd::Ended(Outcome {
+                    reason: PromptReason::Timeout,
+                    ..Outcome::new(PromptResult::Failure)
+                });
             };
             match receiver.recv_timeout(left.min(STOP_POLL)) {
                 Ok((index, MethodEnd::Success)) if running.iter().any(|(i, _)| *i == index) => {
+                    note_end(reporter, self.methods[index].0, MethodEnd::Success, began);
                     reporter.report(Update::MethodEnded(
                         self.methods[index].0,
                         MethodOutcome::Matched,
@@ -259,10 +288,12 @@ impl Stage<'_> {
                         0,
                     ));
                     cancel.cancel();
-                    wait_for_stop(&receiver, running.len().saturating_sub(1));
+                    running.retain(|(i, _)| *i != index);
+                    self.wait_for_stop(reporter, &receiver, &running, began);
                     return StageEnd::Won(index);
                 }
                 Ok((index, end)) => {
+                    note_end(reporter, self.methods[index].0, end, began);
                     if let Some(ended) = method_ended(self.methods[index].0, end) {
                         reporter.report(ended);
                     }
@@ -289,6 +320,49 @@ impl Stage<'_> {
             }
         }
     }
+}
+
+impl Stage<'_> {
+    /// Waits until every method in `running` has ended or [`STOP_GRACE`] has passed, whichever is
+    /// first, and notes how each one ended. A method that does not stop in time is noted by name and
+    /// left to end on its own; the orchestrator does not wait for it
+    /// (`a_method_that_does_not_stop_is_named_in_the_journal`).
+    fn wait_for_stop(
+        &self,
+        reporter: &mut dyn Reporter,
+        receiver: &Receiver<(usize, MethodEnd)>,
+        running: &[(usize, AuthMethod)],
+        began: Instant,
+    ) {
+        let until = Instant::now() + STOP_GRACE;
+        let mut left: Vec<(usize, AuthMethod)> = running.to_vec();
+        while !left.is_empty() {
+            let Some(wait) = until.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match receiver.recv_timeout(wait) {
+                Ok((index, end)) => {
+                    note_end(reporter, self.methods[index].0, end, began);
+                    left.retain(|(i, _)| *i != index);
+                }
+                Err(_) => break,
+            }
+        }
+        for (_, kind) in left {
+            reporter.note(&format!(
+                "method {kind:?} did not stop within {} ms of being cancelled",
+                STOP_GRACE.as_millis()
+            ));
+        }
+    }
+}
+
+/// Notes for the journal how a method ended and how long after the start of its stage.
+fn note_end(reporter: &mut dyn Reporter, kind: AuthMethod, end: MethodEnd, began: Instant) {
+    reporter.note(&format!(
+        "method {kind:?} ended {end:?} after {} ms",
+        began.elapsed().as_millis()
+    ));
 }
 
 /// The `MethodEnded` report of a method that ended on its own, `None` for one that was cancelled
@@ -323,36 +397,14 @@ fn failed(last_failure: Option<PromptReason>, locked_out: Option<u32>) -> Outcom
     }
 }
 
-/// Reports the result and returns it.
+/// Reports the result, notes it for the journal and returns it.
 fn finish(reporter: &mut dyn Reporter, outcome: Outcome) -> Outcome {
+    reporter.note(&format!(
+        "attempt ended {:?} (reason {:?}, retry after {} s)",
+        outcome.result, outcome.reason, outcome.retry_after
+    ));
     reporter.report(Update::Result(outcome));
     outcome
-}
-
-/// The deadline passed: stop every method, wait for them a moment, and fail with `timeout`.
-fn timed_out(cancel: &Cancel, receiver: &std::sync::mpsc::Receiver<(usize, MethodEnd)>) -> Outcome {
-    cancel.cancel();
-    wait_for_stop(receiver, usize::MAX);
-    Outcome {
-        reason: PromptReason::Timeout,
-        ..Outcome::new(PromptResult::Failure)
-    }
-}
-
-/// Waits until `count` more methods have ended or [`STOP_GRACE`] has passed, whichever is first.
-/// A method that does not stop in time is left to end on its own.
-fn wait_for_stop(receiver: &std::sync::mpsc::Receiver<(usize, MethodEnd)>, count: usize) {
-    let until = Instant::now() + STOP_GRACE;
-    let mut seen = 0;
-    while seen < count {
-        let Some(left) = until.checked_duration_since(Instant::now()) else {
-            return;
-        };
-        match receiver.recv_timeout(left) {
-            Ok(_) => seen += 1,
-            Err(_) => return,
-        }
-    }
 }
 
 /// Whether the policy allows `kind`; the PIN is always allowed.

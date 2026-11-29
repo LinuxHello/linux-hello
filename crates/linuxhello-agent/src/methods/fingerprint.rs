@@ -320,17 +320,36 @@ impl FingerprintMethod {
     /// The default reader of `fprintd` that has a fingerprint of the user enrolled; `None` when
     /// `fprintd` is not there, has no reader, or the user has no finger enrolled.
     async fn reader(&self, connection: &Connection) -> Option<OwnedObjectPath> {
+        // For the journal: each step that can make the method unavailable says what it got.
         let manager = Proxy::new(connection, FPRINT_NAME, MANAGER_PATH, MANAGER_INTERFACE)
             .await
+            .map_err(|e| eprintln!("linuxhello-agent: fingerprint: manager proxy: {e}"))
             .ok()?;
-        let path: OwnedObjectPath = within(manager.call("GetDefaultDevice", &())).await?.ok()?;
+        let default: Option<zbus::Result<OwnedObjectPath>> =
+            within(manager.call("GetDefaultDevice", &())).await;
+        let path = match default {
+            Some(Ok(path)) => path,
+            other => {
+                eprintln!("linuxhello-agent: fingerprint: GetDefaultDevice: {other:?}");
+                return None;
+            }
+        };
         let device = Proxy::new(connection, FPRINT_NAME, path.clone(), DEVICE_INTERFACE)
             .await
+            .map_err(|e| eprintln!("linuxhello-agent: fingerprint: device proxy: {e}"))
             .ok()?;
-        let fingers: Vec<String> =
-            within(device.call("ListEnrolledFingers", &(self.username.as_str(),)))
-                .await?
-                .ok()?;
+        let listed: Option<zbus::Result<Vec<String>>> =
+            within(device.call("ListEnrolledFingers", &(self.username.as_str(),))).await;
+        let fingers = match listed {
+            Some(Ok(fingers)) => fingers,
+            other => {
+                eprintln!("linuxhello-agent: fingerprint: ListEnrolledFingers: {other:?}");
+                return None;
+            }
+        };
+        if fingers.is_empty() {
+            eprintln!("linuxhello-agent: fingerprint: no finger enrolled for this account");
+        }
         (!fingers.is_empty()).then_some(path)
     }
 
@@ -348,6 +367,8 @@ impl FingerprintMethod {
         let claimed: Option<zbus::Result<()>> =
             within(device.call("Claim", &(self.username.as_str(),))).await;
         if !matches!(claimed, Some(Ok(()))) {
+            // For the journal: fprintd's answer to Claim (None: no answer in time).
+            eprintln!("linuxhello-agent: fingerprint: Claim refused: {claimed:?}");
             return MethodEnd::Unavailable;
         }
         let (end, scanning) = self.scan(&device, cancel).await;
@@ -366,6 +387,8 @@ impl FingerprintMethod {
         };
         let started: Option<zbus::Result<()>> = within(device.call("VerifyStart", &("any",))).await;
         if !matches!(started, Some(Ok(()))) {
+            // For the journal: fprintd's answer to VerifyStart (None: no answer in time).
+            eprintln!("linuxhello-agent: fingerprint: VerifyStart refused: {started:?}");
             return (MethodEnd::Unavailable, false);
         }
         loop {
@@ -385,6 +408,8 @@ impl FingerprintMethod {
             let Ok((result, done)) = message.body().deserialize::<(String, bool)>() else {
                 continue;
             };
+            // For the journal: every VerifyStatus fprintd sends.
+            eprintln!("linuxhello-agent: fingerprint: VerifyStatus {result} (done: {done})");
             match result.as_str() {
                 "verify-match" => return (MethodEnd::Success, false),
                 "verify-no-match" => {

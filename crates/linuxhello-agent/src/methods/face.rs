@@ -103,13 +103,21 @@ impl Method for FaceMethod {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        let Ok(mut child) = child else {
-            return MethodEnd::Unavailable;
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("linuxhello-agent: face: cannot start the compare script: {error}");
+                return MethodEnd::Unavailable;
+            }
         };
         let started = Instant::now();
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return end_of(status.code()),
+                Ok(Some(status)) => {
+                    // For the journal: Howdy's raw exit status (a code, or the signal that ended it).
+                    eprintln!("linuxhello-agent: face: the compare script ended with {status}");
+                    return end_of(status.code());
+                }
                 Ok(None) => {}
                 Err(_) => {
                     stop(&mut child);
