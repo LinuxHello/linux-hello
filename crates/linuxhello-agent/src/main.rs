@@ -33,7 +33,7 @@ use linuxhello_agent::pinrecord::PinRecordStore;
 use linuxhello_agent::pinsocket::{PinSocket, PinTarget};
 use linuxhello_agent::policy::load;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
-use linuxhello_agent::state::Config;
+use linuxhello_agent::state::{prompt_hosts_from, Config};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
@@ -88,6 +88,19 @@ fn account_name(uid: u32) -> Option<String> {
         uid,
         &std::fs::read_to_string("/etc/passwd").unwrap_or_default(),
     )
+}
+
+/// The prompt hosts of `LINUXHELLO_PROMPT_HOSTS`, which the unit sets in a drop-in that the
+/// greeter's installer writes (ADR-0016, amendment of 2026-11-29). Read once, at start; a name
+/// that is left out is said on standard error, which goes to the journal.
+fn prompt_hosts() -> Vec<u32> {
+    let value = std::env::var("LINUXHELLO_PROMPT_HOSTS").ok();
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let (hosts, problems) = prompt_hosts_from(value.as_deref(), &passwd);
+    for problem in problems {
+        eprintln!("linuxhello-agent: LINUXHELLO_PROMPT_HOSTS: {problem}; left out");
+    }
+    hosts
 }
 
 /// The socket of the TPM provider (ADR-0021): the Agent reaches the TPM through it and links no TPM
@@ -208,7 +221,7 @@ async fn run() -> zbus::Result<()> {
     };
     let connection = serve_with_extras(
         Builder::system(),
-        Config::new(Vec::new()),
+        Config::new(prompt_hosts()),
         Some(store),
         extras,
     )

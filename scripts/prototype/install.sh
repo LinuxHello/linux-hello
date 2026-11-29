@@ -157,6 +157,21 @@ else
   sudo rm -f "$face_dropin"
 fi
 
+# --greeter: the account greetd runs the greeter as (`user` of [default_session], `_greetd` on
+# Ubuntu) becomes a prompt host, so that the greeter may follow the login attempts root starts
+# (ADR-0016, amendment of 2026-11-29). The Agent reads it at start. A later run without --greeter
+# keeps it, as it keeps greetd's command; uninstall.sh removes both.
+host_dropin=/etc/systemd/system/linuxhello-agent.service.d/50-greeter-prompt-host.conf
+if [[ $greeter == yes ]]; then
+  greeter_user=$(awk -F= '/^\[/ { section = $0 } section == "[default_session]" && $1 ~ /^[[:space:]]*user[[:space:]]*$/ {
+      gsub(/[[:space:]"]/, "", $2); print $2; exit }' /etc/greetd/config.toml)
+  [[ -n $greeter_user ]] || greeter_user=_greetd
+  printf '%s\n' "$MARK: the greeter's account may follow login attempts" '[Service]' \
+    "Environment=LINUXHELLO_PROMPT_HOSTS=$greeter_user" \
+    | sudo install -D -m644 /dev/stdin "$host_dropin"
+  echo "   $host_dropin: $greeter_user is a prompt host"
+fi
+
 step "loading the profiles and starting the services"
 sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider
 sudo systemctl reload dbus

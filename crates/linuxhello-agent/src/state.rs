@@ -65,6 +65,36 @@ impl Config {
     }
 }
 
+/// The prompt hosts named in `value`, the Agent's setting `LINUXHELLO_PROMPT_HOSTS`: account names
+/// separated by commas or spaces, each looked up in `passwd` (the text of `/etc/passwd`). Returns
+/// their uids, each once, and a line for each name that was left out: one not found, and root,
+/// which opens the login prompts and needs no permission to follow them. Without a setting there
+/// are no prompt hosts; a mistake never grants more (ADR-0016, amendment of 2026-11-29;
+/// `the_greeters_account_becomes_a_prompt_host`, `root_is_never_a_prompt_host`).
+pub fn prompt_hosts_from(value: Option<&str>, passwd: &str) -> (Vec<u32>, Vec<String>) {
+    let mut hosts = Vec::new();
+    let mut problems = Vec::new();
+    let names = value
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|name| !name.is_empty());
+    for name in names {
+        let uid = passwd.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            (fields.next()? == name)
+                .then(|| fields.nth(1)?.parse::<u32>().ok())
+                .flatten()
+        });
+        match uid {
+            Some(0) => problems.push(format!("{name} is root, which is never a prompt host")),
+            Some(uid) if !hosts.contains(&uid) => hosts.push(uid),
+            Some(_) => {}
+            None => problems.push(format!("no account named {name}")),
+        }
+    }
+    (hosts, problems)
+}
+
 /// A D-Bus peer that wants the signals of a prompt: its unique bus name, such as `:1.42`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Peer(pub String);
@@ -1075,5 +1105,60 @@ mod tests {
             .report(0, &b, Update::State(PromptState::Scanning))
             .unwrap();
         assert!(told.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prompt_host_tests {
+    use super::prompt_hosts_from;
+
+    const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
+                          _greetd:x:103:105::/var/lib/greetd:/usr/sbin/nologin\n\
+                          lightdm:x:104:106::/var/lib/lightdm:/bin/false\n\
+                          lh:x:1000:1000:lh:/home/lh:/bin/bash\n";
+
+    #[test]
+    fn the_greeters_account_becomes_a_prompt_host() {
+        assert_eq!(
+            prompt_hosts_from(Some("_greetd"), PASSWD),
+            (vec![103], vec![])
+        );
+    }
+
+    #[test]
+    fn names_split_by_commas_or_spaces_all_count() {
+        assert_eq!(
+            prompt_hosts_from(Some(" _greetd, lightdm  lh "), PASSWD).0,
+            vec![103, 104, 1000]
+        );
+    }
+
+    #[test]
+    fn an_unknown_account_is_left_out_and_named() {
+        let (hosts, problems) = prompt_hosts_from(Some("_greetd,nobody-here"), PASSWD);
+        assert_eq!(hosts, vec![103]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("nobody-here"));
+    }
+
+    #[test]
+    fn root_is_never_a_prompt_host() {
+        let (hosts, problems) = prompt_hosts_from(Some("root"), PASSWD);
+        assert!(hosts.is_empty());
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn no_setting_means_no_prompt_hosts() {
+        assert_eq!(prompt_hosts_from(None, PASSWD), (vec![], vec![]));
+        assert_eq!(prompt_hosts_from(Some(" , "), PASSWD), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_name_given_twice_counts_once() {
+        assert_eq!(
+            prompt_hosts_from(Some("_greetd _greetd"), PASSWD).0,
+            vec![103]
+        );
     }
 }
