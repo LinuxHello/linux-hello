@@ -505,3 +505,51 @@ fn the_key_probe_cache_does_not_grow_without_bound() {
     }
     assert!(cached.len() <= KEY_PROBE_MAX_USERS);
 }
+
+/// A key probe that gives one scripted answer for every user.
+struct ProbeSays(Option<bool>);
+
+impl KeyProbe for ProbeSays {
+    fn key_loads(&self, _uid: u32) -> Option<bool> {
+        self.0
+    }
+}
+
+/// The scripted verifier behind a probe that gives `answer`.
+fn key_aware(answer: Option<bool>) -> KeyAwareVerifier {
+    KeyAwareVerifier::new(
+        Arc::new(Scripted {
+            asked: AtomicU32::new(0),
+            broken: false,
+        }),
+        Arc::new(ProbeSays(answer)),
+    )
+}
+
+#[test]
+fn a_user_whose_key_the_tpm_no_longer_holds_is_not_offered_the_pin() {
+    assert!(!key_aware(Some(false)).available(1000));
+}
+
+#[test]
+fn a_user_whose_key_loads_is_offered_the_pin() {
+    assert!(key_aware(Some(true)).available(1000));
+}
+
+#[test]
+fn a_tpm_that_cannot_be_asked_does_not_take_the_pin_away() {
+    assert!(key_aware(None).available(1000));
+}
+
+#[test]
+fn a_user_without_a_pin_is_not_offered_it_whatever_the_probe_says() {
+    let verifier = KeyAwareVerifier::new(Arc::new(NoVerifier), Arc::new(ProbeSays(Some(true))));
+    assert!(!verifier.available(1000));
+}
+
+#[test]
+fn the_key_aware_verifier_checks_pins_with_the_verifier_it_wraps() {
+    let verifier = key_aware(Some(true));
+    assert_eq!(verifier.verify(1000, b"1234"), Ok(true));
+    assert_eq!(verifier.verify(1000, b"0000"), Ok(false));
+}

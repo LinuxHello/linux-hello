@@ -22,7 +22,9 @@ use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Fingerprints, PinChange};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
-use linuxhello_agent::methods::pin::{CachedKeyProbe, PinInbox, PinMethod, PinVerifier};
+use linuxhello_agent::methods::pin::{
+    CachedKeyProbe, KeyAwareVerifier, KeyProbe, PinInbox, PinMethod, PinVerifier,
+};
 use linuxhello_agent::methods::{face::FaceMethod, username_of};
 use linuxhello_agent::orchestrator::Method;
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
@@ -172,7 +174,11 @@ async fn run() -> zbus::Result<()> {
         PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
         TPM_SOCKET,
     ));
-    let verifier: Arc<dyn PinVerifier> = tpm.clone();
+    // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
+    // both say the same and the TPM is asked once per window (#336).
+    let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));
+    let verifier: Arc<dyn PinVerifier> =
+        Arc::new(KeyAwareVerifier::new(tpm.clone(), Arc::clone(&key_probe)));
     let verifier_for_fingers = Arc::clone(&verifier);
     let pin_socket = serve_pin_socket(Arc::clone(&inbox));
     let store = UserPolicyStore::new(USER_POLICY_ROOT).with_admin_layer(ADMIN_POLICY_DIR, 0);
@@ -180,7 +186,7 @@ async fn run() -> zbus::Result<()> {
         audit: Some(Audit::journal()),
         pin_socket,
         pin_lock: Some(Arc::clone(&lock)),
-        key_probe: Some(Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)))),
+        key_probe: Some(key_probe),
         pin_change: Some(PinChange {
             inbox: Arc::clone(&inbox),
             enrolment: tpm,
