@@ -506,6 +506,33 @@ fn a_pin_key_that_the_tpm_does_not_hold_is_told_apart_from_a_key_that_it_does() 
     assert_eq!(first.verifier.verify(1000, b"pin-one"), Ok(true));
 }
 
+/// P-12: the PIN is checked by the TPM's authorisation and never compared in software. The right
+/// PIN with the user's own record is refused by another TPM: nothing the Agent keeps is enough to
+/// accept a PIN without the TPM that holds the key (#375).
+#[test]
+fn pin_is_never_compared_outside_the_tpm() {
+    let (Some(own), Some(other)) = (stack(), stack()) else {
+        return;
+    };
+    own.verifier.enrol(1000, b"right-pin").unwrap();
+    let theirs = other.records.join("1000");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::copy(
+        own.records.join("1000").join("pin-root.toml"),
+        theirs.join("pin-root.toml"),
+    )
+    .unwrap();
+    assert!(other.verifier.available(1000), "the record is there");
+    assert_ne!(
+        other.verifier.verify(1000, b"right-pin"),
+        Ok(true),
+        "the right PIN and the right record, but not the TPM that holds the key"
+    );
+    // The control: on the TPM that holds the key the same PIN is right.
+    assert_eq!(own.verifier.verify(1000, b"right-pin"), Ok(true));
+}
+
 #[test]
 fn a_provider_that_is_not_there_claims_nothing_about_the_key() {
     let Some(s) = stack() else { return };

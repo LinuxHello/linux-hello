@@ -5,13 +5,6 @@
 //! test: it panics if it is run. Remove the `#[ignore]`, write the test and watch it fail
 //! before writing the code it tests.
 
-/// P-12: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, not blocked: the verifier exists (the Agent's `methods/pin/tpm.rs`); no test of this property is written yet"]
-fn pin_is_never_compared_outside_the_tpm() {
-    unimplemented!("P-12: write this test");
-}
-
 /// P-20: see `docs/security/properties.md`. With no bus, or a bus on which nobody owns the Agent's
 /// name, the module answers unavailable, never success.
 #[test]
