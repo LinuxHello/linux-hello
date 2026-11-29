@@ -188,6 +188,37 @@ pub enum PinRecordState {
     Damaged,
 }
 
+/// A verifier that offers the PIN only while the TPM still holds the user's key. After the TPM was
+/// cleared or replaced a PIN cannot work, and the status says so (`tpm-cleared`); asking for it
+/// anyway would leave the person to guess why the right PIN fails (#336). With the PIN not offered
+/// the sign-in runs the other methods, or, with none, Linux Hello is unavailable and the account
+/// password follows (ADR-0023). It asks the same probe as the status, so both say the same thing
+/// (`a_user_whose_key_the_tpm_no_longer_holds_is_not_offered_the_pin`). A probe that cannot ask
+/// the TPM takes nothing away (`a_tpm_that_cannot_be_asked_does_not_take_the_pin_away`).
+pub struct KeyAwareVerifier {
+    /// The verifier that checks PINs and knows who has one.
+    inner: Arc<dyn PinVerifier>,
+    /// What says whether the TPM still holds a user's key.
+    probe: Arc<dyn KeyProbe>,
+}
+
+impl KeyAwareVerifier {
+    /// `inner`, offered only while `probe` does not say the key is gone.
+    pub fn new(inner: Arc<dyn PinVerifier>, probe: Arc<dyn KeyProbe>) -> Self {
+        Self { inner, probe }
+    }
+}
+
+impl PinVerifier for KeyAwareVerifier {
+    fn available(&self, uid: u32) -> bool {
+        self.inner.available(uid) && self.probe.key_loads(uid) != Some(false)
+    }
+
+    fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError> {
+        self.inner.verify(uid, pin)
+    }
+}
+
 /// The verifier of an Agent that has no way to check a PIN yet: always unavailable.
 pub struct NoVerifier;
 
