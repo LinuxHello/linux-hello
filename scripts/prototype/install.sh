@@ -5,7 +5,9 @@
 # screen for greetd). Read docs/prototype.md first.
 #
 #   scripts/prototype/install.sh                 build, install, enable for sudo
-#   scripts/prototype/install.sh --lock-screen   also enable for the Plasma lock screen (/etc/pam.d/kde)
+#   scripts/prototype/install.sh --lock-screen   also enable for the Plasma lock screen (/etc/pam.d/kde),
+#                                                and keep KDE's own fingerprint and face services off
+#                                                the reader and the camera (kde-fingerprint, kde-face)
 #   scripts/prototype/install.sh --console       also enable for login on a text console (/etc/pam.d/login)
 #   scripts/prototype/install.sh --greeter       also install the Linux Hello Greeter, the login screen
 #                                                for greetd, and enable for greetd's login (/etc/pam.d/login)
@@ -38,7 +40,7 @@ for arg in "$@"; do
     --greeter) greeter=yes ;;
     --face) face=yes ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -50,6 +52,9 @@ step() { printf '\n==> %s\n' "$*"; }
 MARK="# linux-hello prototype"
 # module_unknown=ignore: a module that cannot be loaded (a library upgrade that broke it) must not end
 # the stack, or nobody could sign in to sudo or the console (#359).
+# The lock screen's PAM files: lock_screen_prepare_kde and lock_screen_block_kde_services.
+# shellcheck source=scripts/prototype/lock-screen-pam.sh
+source "$root/scripts/prototype/lock-screen-pam.sh"
 pam_line() { printf 'auth [success=done authinfo_unavail=ignore module_unknown=ignore default=die] pam_linuxhello.so context=%s %s\n' "$1" "$MARK"; }
 
 [[ $EUID -ne 0 ]] || die "run as your own user, not root; the script asks sudo for each change"
@@ -57,7 +62,7 @@ pam_line() { printf 'auth [success=done authinfo_unavail=ignore module_unknown=i
 [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" == Y ]] || die "AppArmor is not enabled; the Agent refuses to start without its profile in enforce mode"
 command -v systemctl >/dev/null || die "systemd is needed"
 [[ -f /etc/pam.d/sudo ]] || die "/etc/pam.d/sudo not found"
-if [[ $lock == yes ]]; then [[ -f /etc/pam.d/kde ]] || die "/etc/pam.d/kde not found: is Plasma's lock screen installed?"; fi
+if [[ $lock == yes ]]; then [[ -f /etc/pam.d/kde || -f /usr/lib/pam.d/kde ]] || die "no PAM service kde in /etc/pam.d or /usr/lib/pam.d: is Plasma's lock screen installed?"; fi
 if [[ $console == yes ]]; then [[ -f /etc/pam.d/login ]] || die "/etc/pam.d/login not found"; fi
 greeter_packages="greetd cage qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates qml6-module-qtquick-window"
 if [[ $greeter == yes ]]; then
@@ -164,7 +169,11 @@ add_to_pam() { # file, context
 
 step "adding Linux Hello to PAM (the account password keeps working after it)"
 add_to_pam /etc/pam.d/sudo sudo
-if [[ $lock == yes ]]; then add_to_pam /etc/pam.d/kde unlock; fi
+if [[ $lock == yes ]]; then
+  lock_screen_prepare_kde || die "no PAM service kde to add Linux Hello to"
+  add_to_pam /etc/pam.d/kde unlock
+  lock_screen_block_kde_services "$root/crates/pam-linuxhello/pam.d/kde-unavailable"
+fi
 if [[ $console == yes ]]; then add_to_pam /etc/pam.d/login login; fi
 # greetd's PAM file includes login on Ubuntu; then the line goes there, once, as for --console.
 if [[ $greeter == yes ]]; then

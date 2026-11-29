@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Removes the Linux Hello prototype that scripts/prototype/install.sh installed: the Linux Hello
 # lines in /etc/pam.d/sudo, kde, login and greetd first, then greetd's own command, then the
-# services, the greeter and their files.
+# services, the greeter and their files. The lock screen's kde-fingerprint and kde-face files and a
+# copy of kde that install.sh made go too (scripts/prototype/lock-screen-pam.sh).
 #
 #   scripts/prototype/uninstall.sh            remove; keep the PIN records in /var/lib/linuxhello
 #   scripts/prototype/uninstall.sh --purge    also delete /var/lib/linuxhello (the PIN key blobs
@@ -23,6 +24,8 @@ done
 [[ $EUID -ne 0 ]] || { echo "run as your own user, not root" >&2; exit 1; }
 
 MARK="# linux-hello prototype"
+# shellcheck source=scripts/prototype/lock-screen-pam.sh
+source "$(dirname "$0")/lock-screen-pam.sh"
 for file in /etc/pam.d/sudo /etc/pam.d/kde /etc/pam.d/login /etc/pam.d/greetd; do
   [[ -f "$file" ]] || continue
   if grep -qF "$MARK" "$file"; then
@@ -36,6 +39,7 @@ for file in /etc/pam.d/sudo /etc/pam.d/kde /etc/pam.d/login /etc/pam.d/greetd; d
     sudo rm -f "$file.linuxhello-orig"
   fi
 done
+lock_screen_uninstall
 
 # greetd gets its own command back (what install.sh --greeter replaced); a running greetd keeps the
 # greeter on screen until it restarts.

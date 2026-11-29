@@ -1,0 +1,10 @@
+# linux-hello prototype
+# Installed as /etc/pam.d/kde-fingerprint and /etc/pam.d/kde-face, in place of the files Plasma
+# ships in /usr/lib/pam.d. KDE's lock screen runs those services next to its password service "kde",
+# and they would claim the fingerprint reader (pam_fprintd) and the camera that the Agent uses. The
+# Agent runs the fingerprint and the face through "kde" instead (pam_linuxhello context=unlock).
+#
+# Without a context= argument pam_linuxhello answers PAM_AUTHINFO_UNAVAIL at once and asks the
+# Agent nothing (a_missing_or_unknown_context_is_unavailable). KDE's lock screen then marks the
+# service unavailable for the rest of the lock and hides its row. Nothing here can answer success.
+auth required pam_linuxhello.so
