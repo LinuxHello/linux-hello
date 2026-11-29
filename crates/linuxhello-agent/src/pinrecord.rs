@@ -182,19 +182,23 @@ impl PinRecordStore {
     /// [`RecordError::Untrusted`] when the file exists and cannot be trusted or read.
     pub fn load(&self, uid: u32) -> Result<Option<PinRecord>, RecordError> {
         let path = self.path(uid);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
+        // Checked on the open file, which is neither a followed link nor a FIFO waited on
+        // (R-27, #369).
+        let file = match crate::policy::load::open_regular(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(RecordError::Untrusted),
         };
-        let trusted = meta.is_file()
-            && meta.uid() == self.owner_uid
+        let meta = file.metadata().map_err(|_| RecordError::Untrusted)?;
+        let trusted = meta.uid() == self.owner_uid
             && meta.permissions().mode() & 0o077 == 0
             && meta.len() <= MAX_FILE_BYTES;
         if !trusted {
             return Err(RecordError::Untrusted);
         }
-        let text = fs::read_to_string(&path).map_err(|_| RecordError::Untrusted)?;
+        let mut text = String::new();
+        io::Read::read_to_string(&mut io::Read::take(file, MAX_FILE_BYTES + 1), &mut text)
+            .map_err(|_| RecordError::Untrusted)?;
         let parsed: FileText = toml::from_str(&text).map_err(|_| RecordError::Untrusted)?;
         let params = Params {
             memory_kib: parsed.memory_kib,

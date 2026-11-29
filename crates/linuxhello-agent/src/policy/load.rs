@@ -232,16 +232,14 @@ fn read_optional_layer(path: &Path) -> Result<Option<Layer>, String> {
 /// [`check_owner_and_mode`], `"is too large"`, `"is not UTF-8"` or
 /// `"does not parse"` (never `parse_layer`'s message, which quotes the file).
 fn read_layer(path: &Path, owner: Option<u32>) -> Result<Layer, String> {
-    // Looked at before opening, so that a FIFO is never opened: opening one blocks.
-    let link = fs::symlink_metadata(path).map_err(|_| "cannot be read".to_string())?;
-    if !link.file_type().is_file() {
-        return Err("is not a regular file".to_string());
-    }
-    let file = fs::File::open(path).map_err(|_| "cannot be read".to_string())?;
+    let file = open_regular(path).map_err(|e| {
+        if e.kind() == ErrorKind::InvalidInput {
+            "is not a regular file".to_string()
+        } else {
+            "cannot be read".to_string()
+        }
+    })?;
     let metadata = file.metadata().map_err(|_| "cannot be read".to_string())?;
-    if !metadata.is_file() {
-        return Err("is not a regular file".to_string());
-    }
     if let Some(owner) = owner {
         check_owner_and_mode(&metadata, owner)?;
     }
@@ -257,6 +255,40 @@ fn read_layer(path: &Path, owner: Option<u32>) -> Result<Layer, String> {
     }
     let text = String::from_utf8(bytes).map_err(|_| "is not UTF-8".to_string())?;
     parse_layer(&text).map_err(|_| "does not parse".to_string())
+}
+
+/// Opens `path` for reading as it is: a symbolic link in its place is not followed, a FIFO does not
+/// block the open, and only a regular file is returned. The checks are made on the open file, not
+/// on the path, so nothing can be swapped in between a check and the open. The Agent's state
+/// directory belongs to its own, less privileged account, whose files the Agent must not trust to
+/// be what their names say (`a_link_in_place_of_a_users_layer_is_not_followed`,
+/// `a_fifo_in_place_of_a_record_is_untrusted_and_does_not_block`, R-27, #369).
+///
+/// # Errors
+///
+/// The error of the open (`NotFound` when there is nothing), or [`ErrorKind::InvalidInput`] for a
+/// symbolic link and for anything else that is not a regular file.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(flags.bits()).unwrap_or(0))
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                std::io::Error::new(ErrorKind::InvalidInput, "a symbolic link")
+            } else {
+                e
+            }
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Checks that the file or directory behind `metadata` is owned by

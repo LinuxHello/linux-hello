@@ -209,9 +209,13 @@ impl UserPolicyStore {
     /// [`StoreError::Damaged`] when it is larger than [`MAX_POLICY_BYTES`] or not UTF-8
     /// (`damaged_layer_is_reported_as_damaged`).
     pub fn get(&self, uid: u32) -> Result<String, StoreError> {
-        let file = match fs::File::open(self.path(uid)) {
+        // Not followed if it is a link, not waited on if it is a FIFO (R-27, #369).
+        let file = match crate::policy::load::open_regular(&self.path(uid)) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                return Err(StoreError::Damaged)
+            }
             Err(_) => return Err(StoreError::Unavailable),
         };
         let mut bytes = Vec::new();
@@ -367,6 +371,36 @@ mod tests {
             assert_eq!(seen, Err(StoreError::Unavailable));
         }
         assert_eq!(store.get(1000).unwrap(), TIGHTER);
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_users_layer_is_not_followed() {
+        // The state directory belongs to the Agent's account; a link there must not make the
+        // Agent read another file as the user's layer (R-27, #369).
+        let root = tempdir().unwrap();
+        let store = UserPolicyStore::new(root.path());
+        let path = store.path(1000);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elsewhere = root.path().join("elsewhere.toml");
+        fs::write(&elsewhere, TIGHTER).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(store.get(1000), Err(StoreError::Damaged));
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_a_users_layer_does_not_block() {
+        let root = tempdir().unwrap();
+        let store = UserPolicyStore::new(root.path());
+        let path = store.path(1000);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let started = std::time::Instant::now();
+        assert_eq!(store.get(1000), Err(StoreError::Damaged));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
