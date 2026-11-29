@@ -116,6 +116,47 @@ TestCase {
         compare(screen.greetd.calls, ["begin alex", "begin alex"]);
     }
 
+    // PAM went on to the password because the Agent was not there (it restarted).
+    function linuxHelloLeft(screen) {
+        screen.greetd.state = {
+            phase: "asking",
+            question: "Password: ",
+            lines: [{ kind: "info", text: G.MODULE_UNAVAILABLE }]
+        };
+    }
+
+    function test_linux_hello_gone_from_an_attempt_starts_one_new_attempt() {
+        var screen = screenIn(0);
+        screen.begin();
+        linuxHelloLeft(screen);
+        tryVerify(function () { return screen.greetd.calls.length === 3; }, 4000);
+        compare(screen.greetd.calls, ["begin alex", "cancel", "begin alex"]);
+        // It stays away: the second attempt also goes to the password, and no third one starts.
+        screen.greetd.state = { phase: "waiting", lines: [] };
+        linuxHelloLeft(screen);
+        wait(2600);
+        compare(screen.greetd.calls, ["begin alex", "cancel", "begin alex"]);
+    }
+
+    function test_linux_hello_asking_again_allows_the_next_retry() {
+        var screen = screenIn(0);
+        screen.begin();
+        linuxHelloLeft(screen);
+        tryVerify(function () { return screen.greetd.calls.length === 3; }, 4000);
+        screen.greetd.state = { phase: "asking", question: "PIN: ", lines: [] };
+        linuxHelloLeft(screen);
+        tryVerify(function () { return screen.greetd.calls.length === 5; }, 4000);
+    }
+
+    function test_a_password_being_typed_is_not_thrown_away() {
+        var screen = screenIn(0);
+        screen.begin();
+        findChild(screen, "field").text = "hunter";
+        linuxHelloLeft(screen);
+        wait(2600);
+        compare(screen.greetd.calls, ["begin alex"]);
+    }
+
     function test_signed_in_starts_the_chosen_desktop() {
         var screen = screenIn(0);
         screen.desktop = 1;

@@ -28,6 +28,9 @@ Rectangle {
     property int person: 0
     property int desktop: 0
     property bool answered: false
+    // Whether a new attempt was started because Linux Hello was not there (G.retry); cleared once
+    // Linux Hello asks for a PIN again.
+    property bool retried: false
 
     readonly property var people: JSON.parse(greetd.peopleJson || "[]")
     readonly property var desktops: JSON.parse(greetd.desktopsJson || "[]")
@@ -68,9 +71,31 @@ Rectangle {
         }
     }
 
+    // Starts one new attempt when Linux Hello was not there for this one (G.retry).
+    function retryIfLinuxHelloLeft() {
+        if (G.linuxHelloAsks(view)) retried = false;
+        if (G.retry(view, answered, field.text !== "", retried)) {
+            retried = true;
+            retrySoon.restart();
+        }
+    }
+
+    // A short wait, so that an Agent that is restarting has taken its bus name again.
+    Timer {
+        id: retrySoon
+        interval: 2000
+        onTriggered: {
+            if (screen.answered || field.text !== "") return;
+            screen.greetd.cancel();
+            screen.begin();
+        }
+    }
+
     Connections {
         target: screen.greetd
+        function onLinesJsonChanged() { screen.retryIfLinuxHelloLeft(); }
         function onPhaseChanged() {
+            screen.retryIfLinuxHelloLeft();
             var step = G.next(screen.greetd.phase, screen.answered);
             if (step === "again") screen.begin();
             else if (step === "start") startSoon.restart();
