@@ -56,7 +56,7 @@ A relying-party pattern is either an exact domain (`bank.example`) or `*.` follo
 
 Face is Howdy, which has no liveness check and whose IR use cannot be verified by Linux Hello. By default a photograph-class attack therefore works in the contexts that list face: `login`, `unlock` and `session`. `sudo` does not list face by default, so it is not open to it until an administrator adds face to that context.
 
-No `reverify_after` on `session` means one login unlocks passkey use until logout, however long the machine is left.
+By default `session` has `reverify_after` 8h: 8 hours after the person last proved who they are, a passkey asks for the face, a finger or the PIN again. Without it, one login would unlock passkey use until logout, however long the machine is left. That is why the default sets it, and why it is the most restrictive setting a user layer can tighten, not loosen (*Layering*).
 
 An unmatched relying party gets `provider = tpm`, so by default a passkey for it is created in the TPM and never as a software key. Until an administrator adds a class (or sets `provider`), a passkey for a relying party no class matches can only be created with the TPM, so a machine without an enrolled TPM key cannot create one.
 
