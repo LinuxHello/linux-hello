@@ -145,6 +145,12 @@ jobs:
         run: |
           bash plasma/auth-prompt/tests/run.sh
           bash plasma/linuxhello-greeter/tests/run.sh
+      # Links the Agent Link's plugin as the installer does, and loads it only through Qt's import
+      # path, as KDE's lock screen does (#436).
+      - name: The Agent Link loads through Qt's import path
+        env:
+          QMAKE: /usr/lib/qt6/bin/qmake
+        run: bash plasma/linuxhello-plasma/tests/plugin-loads.sh --debug
 
   plasma-deny:
     name: plasma-deny

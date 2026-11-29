@@ -9,8 +9,10 @@ repository = "https://github.com/LinuxHello/linux-hello"
 publish = false
 
 [lib]
-# A dynamic QML plugin, so that KDE's lock screen can import it as well as Linux Hello's greeter.
-crate-type = ["cdylib"]
+# A static library, from which build-plugin.sh links the dynamic QML plugin that KDE's lock screen
+# and Linux Hello's greeter import. A cdylib would hide the plugin's entry point, qt_plugin_instance,
+# which Qt needs to load the plugin through its qmldir (#436).
+crate-type = ["staticlib"]
 
 [dependencies]
 linuxhello-dbus = { path = "../../crates/linuxhello-dbus" }
