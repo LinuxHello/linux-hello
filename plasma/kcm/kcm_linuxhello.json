@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Name": "Linux Hello",
+        "Description": "Face, fingerprint and PIN sign-in",
+        "Icon": "preferences-desktop-user-password",
+        "License": "LGPL-3.0-or-later"
+    },
+    "X-KDE-Keywords": "PIN,fingerprint,face,TPM,sign in,unlock,Linux Hello",
+    "X-KDE-System-Settings-Parent-Category": "system-administration"
+}

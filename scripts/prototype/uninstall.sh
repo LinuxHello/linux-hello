@@ -50,6 +50,11 @@ if [[ -f "$config.linuxhello-orig" ]] && grep -qF "$MARK" "$config"; then
   echo "gave greetd its own command back in $config (sudo systemctl restart greetd shows it)"
 fi
 sudo rm -rf /usr/lib/linuxhello/qml /usr/share/linuxhello/greeter
+# What install.sh --settings added: the System Settings page and the Agent Link in Qt's own folders.
+if [[ -x /usr/lib/qt6/bin/qtpaths ]]; then
+  sudo rm -f "$(/usr/lib/qt6/bin/qtpaths --query QT_INSTALL_PLUGINS)/plasma/kcms/systemsettings/kcm_linuxhello.so"
+  sudo rm -rf "$(/usr/lib/qt6/bin/qtpaths --query QT_INSTALL_QML)/io/github/LinuxHello"
+fi
 sudo rm -f /usr/bin/linuxhello-greeter
 sudo rmdir /usr/lib/linuxhello /usr/share/linuxhello 2>/dev/null || true
 
