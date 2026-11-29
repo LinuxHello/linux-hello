@@ -7,6 +7,7 @@ This folder holds the parts of Linux Hello that a person sees on a KDE Plasma de
 | [`auth-prompt/`](auth-prompt/) | The Auth Prompt, the shared QML module every Linux Hello screen imports | Built and tested with a fake Agent; its cards are used by the greeter |
 | [`linuxhello-plasma/`](linuxhello-plasma/) | The Agent Link, the QML plugin in Rust through which the screens reach the Agent and greetd, the login service | Built and tested in the desktop test VM |
 | [`linuxhello-greeter/`](linuxhello-greeter/) | The Linux Hello Greeter, Linux Hello's own login screen for greetd | Built and tested in the desktop test VM with Plasma and Weston |
+| [`kcm/`](kcm/) | Linux Hello's page in KDE's System Settings, a KCM: a plugin that only registers a QML page | Built and tested: listed and opened by `kcmshell6`; only the "is Linux Hello running" line so far |
 | [`autostart/`](autostart/) | The entry that starts `linuxhello-ctl notify` after sign-in, for the PIN expiry and severe conditions | Built |
 
 ## The Auth Prompt

@@ -12,6 +12,7 @@
 #   scripts/prototype/install.sh --greeter       also install the Linux Hello Greeter, the login screen
 #                                                for greetd, and enable for greetd's login (/etc/pam.d/login)
 #   scripts/prototype/install.sh --face          let Howdy, which the Agent starts, use the camera
+#   scripts/prototype/install.sh --settings      also install Linux Hello's page in System Settings
 #   scripts/prototype/install.sh --no-build      install what target/ already holds
 #
 # It changes the machine: it creates two system users, installs files under /usr, /etc and /var,
@@ -22,7 +23,8 @@
 #
 # Needs: Ubuntu 24.04 or 26.04 with AppArmor, systemd and a TPM 2.0 (/dev/tpmrm0); cargo with the
 # x86_64-unknown-linux-musl target; the TSS2 runtime libraries (the script names the packages if
-# they are missing); for --greeter, greetd, cage and Qt 6 (the script names the packages).
+# they are missing); for --greeter, greetd, cage and Qt 6; for --settings, Qt 6 and KDE's KCMUtils
+# (the script names the packages).
 # Idempotent: running it again reinstalls and leaves one Linux Hello line per PAM file.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -32,6 +34,7 @@ lock=no
 console=no
 greeter=no
 face=no
+settings=no
 build=yes
 for arg in "$@"; do
   case "$arg" in
@@ -39,8 +42,9 @@ for arg in "$@"; do
     --console) console=yes ;;
     --greeter) greeter=yes ;;
     --face) face=yes ;;
+    --settings) settings=yes ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -99,6 +103,16 @@ if [[ $build == yes ]]; then
   cargo build --release -p linuxhello-tpm-provider -p pam-linuxhello
 fi
 plasma=$root/plasma/target/release
+settings_packages="g++ pkg-config qt6-base-dev qt6-base-dev-tools qt6-declarative-dev libkf6kcmutils-dev libkf6coreaddons-dev qml6-module-org-kde-kcmutils qml6-module-org-kde-kirigami"
+if [[ $settings == yes ]]; then
+  [[ -x /usr/lib/qt6/libexec/moc && -f /usr/include/KF6/KCMUtilsQuick/KQuickConfigModule ]] \
+    || die "--settings needs Qt 6 and KDE's KCMUtils: sudo apt install $settings_packages"
+fi
+if [[ $settings == yes && $build == yes ]]; then
+  step "building (release): Linux Hello's System Settings page and the Agent Link plugin"
+  bash "$root/plasma/kcm/build-kcm.sh" >/dev/null
+  QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
+fi
 if [[ $greeter == yes && $build == yes ]]; then
   step "building (release): the greeter and the Agent Link plugin, against this system's Qt"
   (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release)
@@ -266,6 +280,19 @@ if [[ $greeter == yes ]]; then
     sudo systemctl enable greetd >/dev/null 2>&1
     greeter_next="  sudo systemctl start greetd       show the new login screen"
   fi
+fi
+
+# --settings: the page's plugin where System Settings looks for pages, and the Agent Link in Qt's
+# own QML folder: System Settings sets no QML import path of its own (spike 0450).
+if [[ $settings == yes ]]; then
+  step "installing Linux Hello's page in System Settings"
+  page=$root/plasma/target/kcm/plasma/kcms/systemsettings/kcm_linuxhello.so
+  module=$plasma/qml/io/github/LinuxHello/AgentLink
+  [[ -f $page && -f "$module/qmldir" ]] || die "the page or the Agent Link is not built (run without --no-build)"
+  sudo install -D -m644 -t "$(/usr/lib/qt6/bin/qtpaths --query QT_INSTALL_PLUGINS)/plasma/kcms/systemsettings" "$page"
+  sudo install -D -m644 -t "$(/usr/lib/qt6/bin/qtpaths --query QT_INSTALL_QML)/io/github/LinuxHello/AgentLink" \
+    "$module/libio_github_LinuxHello_AgentLink.so" "$module/qmldir" "$module/plugin.qmltypes"
+  echo "   System Settings > System > Linux Hello (or: kcmshell6 kcm_linuxhello)"
 fi
 
 cat <<'EOF'
