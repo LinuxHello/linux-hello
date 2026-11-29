@@ -31,6 +31,10 @@ Rectangle {
     // Whether a new attempt was started because Linux Hello was not there (G.retry); cleared once
     // Linux Hello asks for a PIN again.
     property bool retried: false
+    // Whether the face check of the running attempt is over (G.offerLookAgain), and after how many
+    // milliseconds it is; the tests shorten it.
+    property bool faceOver: false
+    property int faceWindow: G.FACE_WINDOW_MS
 
     readonly property var people: JSON.parse(greetd.peopleJson || "[]")
     readonly property var desktops: JSON.parse(greetd.desktopsJson || "[]")
@@ -50,6 +54,8 @@ Rectangle {
     // Starts a sign-in for the chosen person.
     function begin() {
         answered = false;
+        faceOver = false;
+        faceTimer.restart();
         if (people.length > 0) greetd.begin(people[person].account);
     }
 
@@ -69,6 +75,18 @@ Rectangle {
         } else if (greetd.phase === "refused" || greetd.phase === "idle") {
             begin();
         }
+    }
+
+    // Starts a new attempt, so that the camera looks again.
+    function lookAgain() {
+        greetd.cancel();
+        begin();
+    }
+
+    Timer {
+        id: faceTimer
+        interval: screen.faceWindow
+        onTriggered: screen.faceOver = true
     }
 
     // Starts one new attempt when Linux Hello was not there for this one (G.retry).
@@ -242,6 +260,15 @@ Rectangle {
                 palette.button: "#3daee9"
                 palette.buttonText: "#fcfcfc"
             }
+        }
+        Button {
+            objectName: "lookAgain"
+            text: "Look at the camera again"
+            visible: G.offerLookAgain(screen.view, screen.faceOver, field.text !== "")
+            anchors.horizontalCenter: parent.horizontalCenter
+            onClicked: screen.lookAgain()
+            palette.button: "#31363b"
+            palette.buttonText: "#fcfcfc"
         }
     }
 
