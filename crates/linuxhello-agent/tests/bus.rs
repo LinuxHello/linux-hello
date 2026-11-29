@@ -566,6 +566,38 @@ fn a_bus_loop_that_answers_is_alive_and_an_absent_one_is_not() {
     });
 }
 
+/// A handler that holds the Agent's interface, as a hung `&mut self` call would, makes the bus
+/// loop count as hung: the watchdog then misses its ping and the service manager restarts the
+/// Agent (R-20, #362). `Peer.Ping` would still be answered, because zbus answers it without the
+/// interface.
+#[test]
+fn a_bus_loop_whose_interface_is_held_is_not_alive() {
+    use linuxhello_agent::bus::{bus_alive, AgentService};
+    use std::time::Duration;
+    let daemon = Daemon::start();
+    run(async {
+        let service = serve(
+            Builder::address(daemon.address.as_str()),
+            Config::new(vec![]),
+        )
+        .await
+        .expect("serve the Agent");
+        assert!(bus_alive(&service, Duration::from_secs(5)).await);
+        let interface = service
+            .object_server()
+            .interface::<_, AgentService>(AGENT_OBJECT_PATH)
+            .await
+            .expect("the Agent's interface");
+        let held = interface.get_mut().await;
+        assert!(
+            !bus_alive(&service, Duration::from_secs(2)).await,
+            "a held interface answers nothing"
+        );
+        drop(held);
+        assert!(bus_alive(&service, Duration::from_secs(5)).await);
+    });
+}
+
 const ERROR_PREFIX: &str = "io.github.LinuxHello.Error.";
 
 #[test]
