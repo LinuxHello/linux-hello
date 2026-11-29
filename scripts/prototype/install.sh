@@ -119,11 +119,14 @@ if [[ $face == yes ]]; then
   printf '%s\n' "$MARK: lets Howdy, which the Agent starts, open the camera" '[Service]' \
     'DeviceAllow=char-video4linux rw' 'SupplementaryGroups=video' \
     | sudo install -D -m644 /dev/stdin "$face_dropin"
-  if [[ -d $howdy/models ]] && ! sudo -u linuxhello test -r "$howdy/models"; then
-    command -v setfacl >/dev/null || die "setfacl is needed to let the Agent read Howdy's models (sudo apt install acl)"
-    sudo setfacl -R -m u:linuxhello:rX "$howdy/models"
-    echo "   $howdy/models: readable by the Agent's user (an ACL; uninstall.sh removes it)"
-  fi
+  # Howdy 2 keeps the face models under its own directory, Howdy 3 in /etc/howdy/models.
+  for models in "$howdy/models" /etc/howdy/models; do
+    if [[ -d $models ]] && ! sudo -u linuxhello test -r "$models"; then
+      command -v setfacl >/dev/null || die "setfacl is needed to let the Agent read Howdy's models (sudo apt install acl)"
+      sudo setfacl -R -m u:linuxhello:rX "$models"
+      echo "   $models: readable by the Agent's user (an ACL; uninstall.sh removes it)"
+    fi
+  done
 else
   sudo rm -f "$face_dropin"
 fi
