@@ -16,7 +16,7 @@ AgentLink { id: link; Component.onCompleted: watch() }
 AuthPrompt { agentState: JSON.parse(link.stateJson) }
 ```
 
-It gives QML two objects. `AgentLink` has three calls and two properties:
+It gives QML three objects. `AgentLink` has three calls and two properties:
 
 | | What it does |
 | :-- | :-- |
@@ -27,6 +27,17 @@ It gives QML two objects. `AgentLink` has three calls and two properties:
 | `reachable` | Whether the Agent answered |
 
 It listens on a thread of its own and reads only signals whose sender is the Agent itself, so another program cannot feed the screen a state.
+
+`AgentSettings` is for Linux Hello's page in System Settings ([`../kcm/`](../kcm/)). It reads and changes only the caller's own settings; the Agent answers every call for the calling user alone:
+
+| | What it does |
+| :-- | :-- |
+| `refresh()` | Reads the conditions (`GetStatus`), whether a PIN is set (`GetPinState`), the PIN rules (`GetPinRules`), the policy in force with what the administrator manages (`GetEffectivePolicy`) and the user's own layer (`GetUserPolicy`) |
+| `statusJson`, `pinJson`, `rulesJson`, `policyJson`, `userPolicy` | What `refresh()` read, as JSON for QML (`null` when one could not be read) and the user's layer as TOML text |
+| `setUserPolicyText(text)` | Writes the user's own layer (`SetUserPolicy`); the Agent refuses what the administrator forbids |
+| `setPin(newPin)`, `changePin(currentPin, newPin)` | Sets or changes the PIN as `linuxhello-ctl pin` does: the PIN goes over the Agent's PIN socket, never as a D-Bus message (ADR-0021), and is wiped from Linux Hello's own memory after it is sent |
+| `pinResult` | How the last PIN change ended: `running`, `success`, or why not |
+| `error` | The name of the last error the Agent gave, such as `Denied` or `InvalidPolicy` |
 
 `Greetd` runs one sign-in through greetd for the greeter, following greetd's protocol ([greetd-ipc(7)](https://man.archlinux.org/man/greetd-ipc.7.en)): greetd passes on each of PAM's questions and lines with its kind, and the greeter answers.
 
