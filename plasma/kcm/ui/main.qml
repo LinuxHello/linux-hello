@@ -1,10 +1,11 @@
-// Linux Hello's page in System Settings (settings proposal A, #322). For now it says only whether
-// the Agent answers; the sections follow (#454, #455, #456). It reaches the Agent only through the
-// Agent Link and starts no program.
+// Linux Hello's page in System Settings (settings proposal A, #322): whether Linux Hello runs, the
+// conditions it reports, the PIN, and where each method works. It reaches the Agent only through
+// the Agent Link (AgentLink, AgentSettings) and starts no program.
 //
 // C4 component: `kcm` (workspace.dsl, container plasma)
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import io.github.LinuxHello.AgentLink
@@ -15,14 +16,31 @@ KCM.SimpleKCM {
     AgentLink {
         id: link
         Component.onCompleted: ping()
+        onReachableChanged: if (reachable) settings.refresh()
     }
+    AgentSettings { id: settings }
 
-    Kirigami.FormLayout {
+    ColumnLayout {
+        spacing: Kirigami.Units.largeSpacing
+
         QQC2.Label {
             objectName: "agent-state"
-            Kirigami.FormData.label: "Linux Hello:"
-            text: link.reachable ? "Running" : "Not running. Sign-in with the face, a finger or the PIN is off; the account password still works."
+            Layout.fillWidth: true
             wrapMode: Text.WordWrap
+            text: link.reachable ? "Linux Hello is running." : "Linux Hello is not running. Sign-in with the face, a finger or the PIN is off; the account password still works."
         }
+        StatusSection { Layout.fillWidth: true; statusJson: settings.statusJson; visible: link.reachable }
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            visible: settings.error !== ""
+            type: Kirigami.MessageType.Warning
+            text: settings.error === "InvalidPolicy" ? "That change is not allowed by the policy; nothing was saved."
+                : settings.error === "Denied" ? "Linux Hello refused that."
+                : "Linux Hello could not do that (" + settings.error + ")."
+        }
+        Kirigami.Heading { text: "PIN"; level: 3; visible: link.reachable }
+        PinSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
+        Kirigami.Heading { text: "Where each method works"; level: 3; visible: link.reachable }
+        MethodsSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
     }
 }
