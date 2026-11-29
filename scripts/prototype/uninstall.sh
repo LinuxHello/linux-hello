@@ -56,6 +56,8 @@ sudo rmdir /usr/lib/linuxhello /usr/share/linuxhello 2>/dev/null || true
 sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider >/dev/null 2>&1 || true
 # What install.sh --face added: the unit's drop-in and the ACL on Howdy's models.
 sudo rm -f /etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf
+# What install.sh --greeter added: the greeter's account as a prompt host.
+sudo rm -f /etc/systemd/system/linuxhello-agent.service.d/50-greeter-prompt-host.conf
 sudo rmdir /etc/systemd/system/linuxhello-agent.service.d 2>/dev/null || true
 for models in /lib/security/howdy/models /etc/howdy/models; do
   if [[ -d $models ]] && command -v setfacl >/dev/null; then
