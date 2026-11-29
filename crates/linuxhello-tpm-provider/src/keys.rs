@@ -30,17 +30,17 @@
 
 use std::str::FromStr;
 
-use tss_esapi::attributes::SessionAttributesBuilder;
+use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
 use tss_esapi::constants::response_code::Tss2ResponseCodeKind;
 use tss_esapi::constants::{CapabilityType, PropertyTag, SessionType};
 use tss_esapi::handles::KeyHandle;
-use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
 use tss_esapi::interface_types::key_bits::RsaKeyBits;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::interface_types::session_handles::AuthSession;
 use tss_esapi::structures::{
-    Auth, CapabilityData, Private, Public, RsaExponent, SymmetricDefinition,
-    SymmetricDefinitionObject,
+    Auth, CapabilityData, Digest, KeyedHashScheme, Private, Public, PublicBuilder,
+    PublicKeyedHashParameters, RsaExponent, SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
 use tss_esapi::utils::create_restricted_decryption_rsa_public;
@@ -316,7 +316,10 @@ impl Tpm {
     }
 
     /// Uses the loaded root key as a parent, which needs its authorisation: makes a throwaway child
-    /// and discards it.
+    /// and discards it. The child is a keyed-hash key ([`proof_template`]): the TPM checks the
+    /// parent's authorisation as for any child, and a wrong one counts in its dictionary-attack
+    /// counter the same way, but no RSA prime search is made, which on a hardware TPM can take
+    /// seconds (#376).
     fn use_as_parent(
         &mut self,
         key: KeyHandle,
@@ -328,7 +331,7 @@ impl Tpm {
         let created = self
             .context
             .execute_with_session(Some(session), |c| {
-                c.create(key, storage_template()?, None, None, None, None)
+                c.create(key, proof_template()?, None, None, None, None)
             })
             .map(|_| ());
         self.end(session);
@@ -377,6 +380,29 @@ fn storage_template() -> Result<Public, tss_esapi::Error> {
         RsaKeyBits::Rsa2048,
         RsaExponent::default(),
     )
+}
+
+/// The template of the throwaway child that proves a PIN: an HMAC key (keyed hash, SHA-256) that
+/// the TPM makes from random bytes, which costs no prime search
+/// (`a_pin_is_proved_with_a_keyed_hash_child_and_no_rsa_key_is_made`, #376). It is never loaded or
+/// kept; only its creation matters, because creating any child needs the parent's authorisation.
+fn proof_template() -> Result<Public, tss_esapi::Error> {
+    let attributes = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_user_with_auth(true)
+        .with_sign_encrypt(true)
+        .build()?;
+    PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::KeyedHash)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attributes)
+        .with_keyed_hash_parameters(PublicKeyedHashParameters::new(
+            KeyedHashScheme::HMAC_SHA_256,
+        ))
+        .with_keyed_hash_unique_identifier(Digest::default())
+        .build()
 }
 
 /// Refuses a key that is not the key `enrol` makes: another type, other attributes (above
