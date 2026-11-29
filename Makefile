@@ -52,6 +52,7 @@ hygiene:
 	bash scripts/ci/repo-hygiene.sh
 	bash scripts/ci/test-pam-insert.sh
 	bash scripts/ci/test-prototype-lock-screen.sh
+	bash scripts/ci/test-verify-quality-gate.sh
 	bash scripts/ci/test-unsafe-policy.sh
 
 no-tpm-in-agent:

@@ -51,6 +51,16 @@ gh attestation verify <file> --repo LinuxHello/linux-hello \
   --predicate-type https://cyclonedx.org/bom
 ```
 
+Then check that the tagged commit itself passed the quality gate on `main`. The release workflow is read from the tagged commit, so its own check of the gate proves less than this one (#349). Run this from a clone of this repository whose `main` you trust:
+
+```sh
+# Quality gate: CI attested, on main, that the tagged commit passed every required gate
+git fetch origin tag <tag>
+scripts/ci/verify-quality-gate.sh "$(git rev-parse '<tag>^{commit}')"
+```
+
+It fails for a commit that is not on `main` or has no attestation, and for one whose own list of gates (`scripts/ci/quality-gates.txt`) leaves out a gate the verifier requires.
+
 `<tag>.cdx.json` in the release is the CycloneDX SBOM, and `SHA256SUMS` lists every file's digest. A file that fails verification did not come from this project: do not use it, and report it as a vulnerability.
 
 ## Supported versions
