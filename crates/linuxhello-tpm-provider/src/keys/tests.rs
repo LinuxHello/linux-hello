@@ -82,3 +82,14 @@ fn a_key_of_another_type_is_refused() {
         .unwrap();
     assert!(check_template(&other).is_err());
 }
+
+#[test]
+fn a_pin_is_proved_with_a_keyed_hash_child_and_no_rsa_key_is_made() {
+    // #376: an RSA key costs a prime search, seconds on a hardware TPM; a keyed-hash key costs
+    // none and needs the parent's authorisation all the same.
+    let proof = proof_template().unwrap();
+    assert!(matches!(proof, Public::KeyedHash { .. }));
+    let attributes = proof.object_attributes();
+    assert!(attributes.fixed_tpm() && attributes.fixed_parent() && attributes.user_with_auth());
+    assert!(!attributes.no_da());
+}
