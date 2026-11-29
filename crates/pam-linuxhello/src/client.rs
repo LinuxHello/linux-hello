@@ -594,7 +594,12 @@ fn steps(
                 }
                 answered = Some(methods.clone());
                 let other = methods.iter().any(|m| m == "fingerprint" || m == "face");
-                if methods.iter().any(|m| m == "pin") {
+                if pin_sent && methods.iter().any(|m| m == "pin") {
+                    // The Agent is still checking the PIN that was typed, and another method ended
+                    // meanwhile. Asking again would let the next answer decide the attempt and
+                    // throw that PIN away; one PIN per attempt (ADR-0023, amendment of 2026-11-21)
+                    // (`a_method_that_ends_while_the_pin_is_checked_does_not_ask_again`, #441).
+                } else if methods.iter().any(|m| m == "pin") {
                     let Some(pin) = conversation.secret(question(&methods)) else {
                         return Ok(Code::Unavailable);
                     };
