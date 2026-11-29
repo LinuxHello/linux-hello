@@ -299,6 +299,8 @@ jobs:
         run: bash scripts/ci/repo-hygiene.sh
       - name: The installer puts the PAM line where nologin and the delay still apply
         run: bash scripts/ci/test-pam-insert.sh
+      - name: The installer keeps KDE's own fingerprint and face services off the reader and camera
+        run: bash scripts/ci/test-prototype-lock-screen.sh
       - name: The unsafe policy cannot be sidestepped
         run: bash scripts/ci/test-unsafe-policy.sh
 

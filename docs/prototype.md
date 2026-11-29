@@ -59,7 +59,7 @@ scripts/prototype/install.sh
 
 It builds the four programs, installs them where a package would (`/usr/libexec/linuxhello/`, `/usr/bin/linuxhello-ctl`, `/usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so`), installs the bus policy, the AppArmor profiles, the polkit rule (which lets the Agent use the fingerprint sensor for you) and the two systemd units, starts the services and adds one line to `/etc/pam.d/sudo`. A copy of the original file is kept as `/etc/pam.d/sudo.linuxhello-orig`. Every step asks `sudo` for itself; nothing runs as root that you cannot see in the script.
 
-To also use Linux Hello on the Plasma lock screen, add `--lock-screen`; it adds the same line to `/etc/pam.d/kde`, the PAM file of the lock screen. To use it when you log in on a text console (the screen you reach with Ctrl+Alt+F3), add `--console`; it adds the line to `/etc/pam.d/login`, with the context `login`. Both keep the account password working after the PIN, exactly as for `sudo`.
+To also use Linux Hello on the Plasma lock screen, add `--lock-screen`; it adds the same line to `/etc/pam.d/kde`, the PAM file of the lock screen, and keeps Plasma's own fingerprint and face checks away from the reader and the camera, so that only Linux Hello uses them (step 4 of "Try it with a fingerprint reader and a camera" says how). To use it when you log in on a text console (the screen you reach with Ctrl+Alt+F3), add `--console`; it adds the line to `/etc/pam.d/login`, with the context `login`. Both keep the account password working after the PIN, exactly as for `sudo`.
 
 To log in to the desktop with Linux Hello, add `--greeter`. It installs the Linux Hello Greeter, Linux Hello's own login screen. The greeter works with greetd, a small login service that runs PAM and starts the desktop you choose (Plasma, GNOME or any other installed one), so it replaces SDDM or GDM as the login screen. The installer needs greetd, cage (a compositor that shows one program full screen, in which greetd runs the greeter) and Qt 6, and names the Ubuntu packages if one is missing. It builds the greeter and its QML plugin in `plasma/`, installs the program as `/usr/bin/linuxhello-greeter` and its QML files under `/usr/lib/linuxhello/qml` and `/usr/share/linuxhello/greeter`, sets greetd's command in `/etc/greetd/config.toml` to `cage -s -- linuxhello-greeter` (keeping the original as `config.toml.linuxhello-orig`), and adds the Linux Hello line to `/etc/pam.d/login`, which greetd's own PAM file includes. It does not switch your login screen by itself while another one is enabled; at the end it prints the commands that do (for SDDM: `sudo systemctl disable sddm && sudo systemctl enable greetd`, then reboot). The greeter shows PAM's question above the field and every line Linux Hello sends in a coloured card, and warns when the Agent does not run; see [plasma/linuxhello-greeter](../plasma/linuxhello-greeter/README.md).
 
@@ -97,8 +97,8 @@ This is what to expect today. The first run on real hardware was in an Ubuntu 26
 | Method | State in the prototype |
 | :-- | :-- |
 | PIN | Built, and tested on a software TPM in the test machines. In the hardware run it signed in at the Linux Hello login screen. |
-| Fingerprint | Built, and tested against a stand-in for fprintd. In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; the fix is in review (#421). |
-| Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service as shipped kills Howdy before it can look (#420, fix in review). It needs `--face` when you install. |
+| Fingerprint | Built, and tested against a stand-in for fprintd. In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; that is fixed in `main` (#421) and waits for a new run on the reader. |
+| Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service had killed Howdy before it could look, which is fixed in `main` (#420). It needs `--face` when you install. |
 
 Each run on another computer can still find something the test machine did not, so a failure is a finding, not a mistake on your part.
 
@@ -155,16 +155,13 @@ linuxhello-ctl pin set
 
 `--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` lets Howdy use the camera from inside the Agent. In detail, `--face` makes two changes. A file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` lets the Agent's service open video devices and gives it the `video` group. And if the Agent's user cannot read Howdy's face models (in `/etc/howdy/models` for Howdy 3, `/lib/security/howdy/models` for older versions), an access-control entry lets it; with Howdy 3 in the test machine the models were readable already. Both are for this prototype only: later, Howdy gets a helper service with its own rights (the plan for a Howdy helper unit, #272), and the Agent keeps no camera access.
 
-Two things about Ubuntu 26.04:
+What `--lock-screen` changes, in detail. KDE's lock screen asks up to three PAM services at the same time: `kde` for the password, `kde-fingerprint` for a finger, and from Plasma 6.8 `kde-face` for the face. Each service is a file that lists the PAM modules to run. Plasma's own `kde-fingerprint` runs `pam_fprintd`, which takes the fingerprint reader for as long as the screen is locked, so the Agent, which runs the fingerprint for Linux Hello, could not use it. The installer therefore does three things:
 
-- **The face needs a fix that is still in review.** The Agent's service forbids a group of system calls (the requests a program makes to the Linux kernel), and on 26.04 the libraries under Howdy's Python make one of them (`mbind`, which places memory) while they load. The kernel then stops Howdy, and the face is never checked. Until the fix (#420) is in `main`, add the three calls yourself with a second drop-in file (a small file that adds settings to a systemd service without editing it), then restart the Agent:
+- It adds the Linux Hello line to `/etc/pam.d/kde`. On Ubuntu 26.04 Plasma ships that file only as `/usr/lib/pam.d/kde`; the installer then copies it to `/etc/pam.d/kde` first, because a file in `/etc/pam.d/` takes the place of the one in `/usr/lib/pam.d/`.
+- It installs `/etc/pam.d/kde-fingerprint` and `/etc/pam.d/kde-face` with a single line, `auth required pam_linuxhello.so`. Without a context (the word `context=` that tells the module where it runs, such as `unlock` in the `kde` file), the module answers "unavailable" at once and asks the Agent nothing. KDE's lock screen then treats that method as unavailable for the rest of the lock and does not ask it again. A file of the same name you had there before is kept as `<file>.linuxhello-orig`.
+- `uninstall.sh` puts all of this back: it removes the two files (or restores your own), and removes the copy of `kde` when it equals Plasma's file again.
 
-  ```sh
-  printf '[Service]\nSystemCallFilter=mbind get_mempolicy set_mempolicy\n' | sudo tee /etc/systemd/system/linuxhello-agent.service.d/60-numa.conf
-  sudo systemctl daemon-reload && sudo systemctl restart linuxhello-agent
-  ```
-
-- **`--lock-screen` stops with "/etc/pam.d/kde not found".** On 26.04 Plasma keeps the lock screen's PAM file in `/usr/lib/pam.d/kde`, and the installer looks only in `/etc/pam.d/`. Teaching the installer the new place is part of the lock-screen work (#327). Until then, copy the file first: `sudo cp /usr/lib/pam.d/kde /etc/pam.d/kde` (a file in `/etc/pam.d/` takes the place of the one in `/usr/lib/pam.d/`).
+The fingers you enrolled with fprintd keep working: the Agent reads the same enrolled fingers and runs them through the `kde` service, next to the PIN and the face.
 
 ### 5. Which method each sign-in offers
 
@@ -196,7 +193,7 @@ For each place, try a finger that is enrolled, a finger that is not, your face, 
 
 **After you sign in to Plasma**, a desktop notification tells you when your PIN expires within 14 days, has expired, or when something severe is wrong, such as a TPM that no longer holds your key. It comes from `linuxhello-ctl notify`, which the desktop starts once at login (`/etc/xdg/autostart/linuxhello-notify.desktop`). With nothing to report, nothing appears.
 
-One thing to watch on the lock screen: Plasma has its own fingerprint check, which also asks fprintd for the reader. If both want the reader at once, one of them may be refused. Write down which one shows a message.
+One thing to watch on the lock screen: it should show no fingerprint row of Plasma's own, only Linux Hello's question. If Plasma's row is there, or a finger is refused with "device busy", check that `/etc/pam.d/kde-fingerprint` holds the Linux Hello line, and write it down.
 
 ### 7. What to send back
 
@@ -223,8 +220,8 @@ Exit status 11 is Howdy's "no face matched in time"; a line that says `signal` i
 ## When something goes wrong
 
 - **The question does not name the fingerprint or the camera.** The method is not available: `fprintd-verify` or `sudo howdy test` fails on its own, `--face` was not given, or the policy does not offer it there (section 5 above). The Agent's log says which.
-- **The face never works, though `sudo howdy test` does.** On Ubuntu 26.04 this is the system call filter of section 4. `sudo journalctl -k -b | grep 'syscall=237'` shows the kernel stopping Howdy's Python for `mbind`.
-- **The fingerprint worked once and then is never offered again.** That is the reader left taken after a finger that did not match (#421). `sudo systemctl restart linuxhello-agent` frees it until the fix is in.
+- **The face never works, though `sudo howdy test` does.** On Ubuntu 26.04, with an Agent built before the fix of #420, the Agent's system call filter stops Howdy's Python. `sudo journalctl -k -b | grep 'syscall=237'` shows the kernel stopping it for `mbind`; install again from a current `main`.
+- **The fingerprint worked once and then is never offered again.** With an Agent built before the fix of #421, a finger that did not match left the reader taken. `sudo systemctl restart linuxhello-agent` frees it; install again from a current `main`.
 - **`sudo` asks only for the password.** Linux Hello was unavailable. On the text console and the lock screen the module says so first: "Linux Hello is not available. Use your account password." (`sudo` hides the module's messages.) `systemctl status linuxhello-agent linuxhello-tpm-provider` shows whether the services run; `journalctl -u linuxhello-agent -b` shows why not. No PIN set is also a reason.
 - **The Agent does not start.** Its unit checks that its AppArmor profile is in enforce mode: `sudo grep linuxhello /sys/kernel/security/apparmor/profiles`. Denials are in `sudo journalctl -k | grep DENIED`.
 - **Anything else.** Write down the command, what you saw, and the last lines of `journalctl -u linuxhello-agent -u linuxhello-tpm-provider -b`, and open an issue. Leave your PIN out of it.
