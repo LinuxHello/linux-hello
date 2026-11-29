@@ -972,6 +972,58 @@ fn an_unavailable_answer_the_person_chose_is_not_announced() {
 }
 
 #[test]
+fn a_method_that_ends_while_the_pin_is_checked_does_not_ask_again() {
+    // The face and the PIN run; the person types the right PIN; while the Agent checks it the face
+    // ends without a match, so only the PIN is left; then the Agent accepts the PIN (#441).
+    let mut agent = Script {
+        signals: [
+            active(&["face", "pin"]),
+            active(&["pin"]),
+            result("success", "", 0),
+        ]
+        .into(),
+        ..Script::default()
+    };
+    let mut socket = Socket {
+        accept: true,
+        ..Socket::default()
+    };
+    let mut person = Person {
+        answers: [Some("2468")].into(),
+        ..Person::default()
+    };
+    assert_eq!(go(&mut agent, &mut socket, &mut person), Code::Success);
+    assert_eq!(person.asked.len(), 1, "{:?}", person.asked);
+    assert_eq!(socket.sent, [b"2468".to_vec()]);
+}
+
+#[test]
+fn a_pin_left_alone_after_an_empty_answer_is_asked_again() {
+    // The person pressed Enter to use the camera; the face ends without a match; the PIN is the
+    // only method left and was never typed, so it is asked for.
+    let mut agent = Script {
+        signals: [
+            active(&["face", "pin"]),
+            active(&["pin"]),
+            result("success", "", 0),
+        ]
+        .into(),
+        ..Script::default()
+    };
+    let mut socket = Socket {
+        accept: true,
+        ..Socket::default()
+    };
+    let mut person = Person {
+        answers: [Some(""), Some("2468")].into(),
+        ..Person::default()
+    };
+    assert_eq!(go(&mut agent, &mut socket, &mut person), Code::Success);
+    assert_eq!(person.asked.len(), 2, "{:?}", person.asked);
+    assert_eq!(socket.sent, [b"2468".to_vec()]);
+}
+
+#[test]
 fn a_pin_typed_too_late_to_read_the_answer_is_not_sent() {
     // R-16, #358: a PIN sent when the total has no room left for the answer is used up and counted
     // by the Agent, and the module then answers "unavailable" and the password prompt follows. The
