@@ -158,9 +158,30 @@ fn put(body: &mut Vec<u8>, field: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// The number of bytes [`encode_request`] writes for `request`: the operation byte, and each field
+/// with its two-byte length.
+fn request_length(request: &Request) -> usize {
+    let field = |bytes: &[u8]| 2 + bytes.len();
+    1 + match request {
+        Request::Limits => 0,
+        Request::Loads { blobs } => field(&blobs.public) + field(&blobs.private),
+        Request::Enrol { .. } => field(&[0; AUTH_BYTES]),
+        Request::Verify { blobs, .. } => {
+            field(&blobs.public) + field(&blobs.private) + field(&[0; AUTH_BYTES])
+        }
+        Request::ChangeAuth { blobs, .. } => {
+            field(&blobs.public) + field(&blobs.private) + 2 * field(&[0; AUTH_BYTES])
+        }
+    }
+}
+
 /// The body of a request, in a buffer that is wiped when dropped. `None` if a field is too long.
+///
+/// The buffer is sized for the whole request before anything is written, so it never grows: growing
+/// would leave a copy of the authorisation values in memory the allocator has taken back, which
+/// nobody wipes (`a_request_holding_an_auth_value_is_built_without_growing_its_buffer`, R-28, #370).
 pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
-    let mut body = Zeroizing::new(Vec::new());
+    let mut body = Zeroizing::new(Vec::with_capacity(request_length(request)));
     match request {
         Request::Limits => body.push(OP_LIMITS),
         Request::Loads { blobs } => {

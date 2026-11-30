@@ -47,29 +47,109 @@ pub trait Pins {
 /// Reads PINs from the terminal without echo.
 pub struct Terminal;
 
+/// The most bytes a PIN read from the terminal may have: the Agent's limit (`MAX_PIN_BYTES` of its
+/// PIN socket). The PIN is kept in a buffer of this size that never grows, so no copy of it is left
+/// behind in memory the allocator has given back.
+const PIN_BYTES: usize = 256;
+
+/// The byte the terminal sends for Ctrl-C when it does not turn it into a signal.
+const CTRL_C: u8 = 0x03;
+/// The byte the terminal sends for Ctrl-D.
+const CTRL_D: u8 = 0x04;
+/// The bytes terminals send for Backspace.
+const BACKSPACE: [u8; 2] = [0x08, 0x7f];
+
+/// Reads one PIN from `input`, one byte at a time, up to Enter or the end of the input, into a buffer
+/// of [`PIN_BYTES`] that never grows and is wiped when dropped. Backspace removes the last
+/// character. Ctrl-C, or Ctrl-D before anything was typed, cancels: `None`. A PIN longer than the
+/// buffer is refused whole, never cut short: `None` once Enter is pressed. Nothing is read ahead of
+/// Enter, so no part of the next input is buffered here either
+/// (`ctrl_c_while_typing_a_pin_cancels_and_returns_nothing`,
+/// `a_pin_longer_than_the_agent_accepts_is_refused_not_cut`, R-28, #370).
+fn read_pin(input: &mut impl Read) -> Option<Zeroizing<Vec<u8>>> {
+    let mut buffer = Zeroizing::new([0_u8; PIN_BYTES]);
+    let mut used = 0;
+    let mut too_long = false;
+    let mut byte = [0_u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        match byte[0] {
+            b'\n' | b'\r' => break,
+            CTRL_C => return None,
+            CTRL_D if used == 0 && !too_long => return None,
+            b if BACKSPACE.contains(&b) => {
+                // A whole character: the last byte, and the UTF-8 continuation bytes before it.
+                while used > 0 {
+                    used -= 1;
+                    if buffer[used] & 0xC0 != 0x80 {
+                        break;
+                    }
+                }
+                buffer[used..].fill(0);
+            }
+            b => {
+                if used < PIN_BYTES {
+                    buffer[used] = b;
+                    used += 1;
+                } else {
+                    too_long = true;
+                }
+            }
+        }
+    }
+    byte.fill(0);
+    if too_long {
+        return None;
+    }
+    // Exactly the right capacity, so the copy never grows either.
+    let mut pin = Zeroizing::new(Vec::with_capacity(used));
+    pin.extend_from_slice(&buffer[..used]);
+    Some(pin)
+}
+
+/// Standard input read straight from its file descriptor, one call per byte, bypassing the buffer
+/// of `std::io::Stdin`, which would keep the PIN in memory nobody wipes.
+struct RawStdin;
+
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        rustix::io::read(std::io::stdin(), buf).map_err(std::io::Error::from)
+    }
+}
+
 impl Pins for Terminal {
     fn read(&mut self, label: &str) -> Option<Zeroizing<Vec<u8>>> {
-        use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+        use rustix::termios::{
+            tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex,
+        };
         let stdin = std::io::stdin();
         let mut stderr = std::io::stderr();
         let _ = write!(stderr, "{label}: ");
         let _ = stderr.flush();
-        // Without echo while the PIN is typed; the old setting is put back whatever happens.
+        // While the PIN is typed: no echo, one byte at a time, and Ctrl-C as a byte rather than a
+        // signal, so that it cancels through `read_pin` and the old setting is always put back.
+        // With the signal, the process would end with echo still off (R-28, #370).
         let saved = tcgetattr(&stdin).ok();
         if let Some(saved) = &saved {
             let mut quiet = saved.clone();
-            quiet.local_modes.remove(LocalModes::ECHO);
+            quiet
+                .local_modes
+                .remove(LocalModes::ECHO | LocalModes::ICANON | LocalModes::ISIG);
+            quiet.special_codes[SpecialCodeIndex::VMIN] = 1;
+            quiet.special_codes[SpecialCodeIndex::VTIME] = 0;
             let _ = tcsetattr(&stdin, OptionalActions::Now, &quiet);
         }
-        let mut line = Zeroizing::new(String::new());
-        let read = std::io::stdin().read_line(&mut line);
+        let pin = read_pin(&mut RawStdin);
         if let Some(saved) = &saved {
             let _ = tcsetattr(&stdin, OptionalActions::Now, saved);
             let _ = writeln!(stderr);
         }
-        read.ok()?;
-        let text = line.trim_end_matches(['\n', '\r']);
-        Some(Zeroizing::new(text.as_bytes().to_vec()))
+        pin
     }
 }
 
