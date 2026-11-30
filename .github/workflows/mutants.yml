@@ -1,0 +1,70 @@
+name: Mutation testing
+
+# Tests that cannot fail are a hole in the review: the maintainer reviews tests and their results,
+# not Rust (#375). cargo-mutants changes the code one small way at a time (a `<` for a `<=`, a
+# function that returns its default) and reports every change that no test noticed. This runs once
+# a week, and by hand, on the parts whose tests decide who gets in: the policy engine, the PIN lock
+# and the PIN stretching. Not a gate: it is not in quality-gates.txt, blocks nothing and signs
+# nothing; a surviving mutant is read from the uploaded report and turned into a test.
+# Actions are pinned to commit SHAs; Dependabot updates them.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_MUTANTS_VERSION: 27.1.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: The private bus the Agent's integration tests start
+        run: sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends dbus-daemon libpam0g-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-mutants
+        with:
+          path: ~/.cargo-mutants
+          key: cargo-mutants-${{ runner.os }}-${{ env.CARGO_MUTANTS_VERSION }}
+      - name: cargo-mutants
+        if: steps.cargo-mutants.outputs.cache-hit != 'true'
+        run: cargo install cargo-mutants --version "$CARGO_MUTANTS_VERSION" --locked --root ~/.cargo-mutants
+      - name: Mutate the policy engine, the PIN lock and the PIN stretching
+        # cargo-mutants exits non-zero when a mutant survives; the report is what matters, so the
+        # step reports the count and the job stays green unless cargo-mutants itself failed.
+        run: |
+          export PATH="$HOME/.cargo-mutants/bin:$PATH"
+          set +e
+          cargo mutants --package linuxhello-agent \
+            --file 'crates/linuxhello-agent/src/policy/**' \
+            --file 'crates/linuxhello-agent/src/pinlock/**' \
+            --file 'crates/linuxhello-agent/src/pinlock.rs' \
+            --file 'crates/linuxhello-agent/src/pinkdf.rs' \
+            --timeout-multiplier 3 --no-shuffle
+          status=$?
+          set -e
+          missed=$(wc -l < mutants.out/missed.txt 2>/dev/null || echo 0)
+          echo "### Mutants no test caught: $missed" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          # 0: every mutant caught; 2: some missed; 3: some timed out. Anything else is a failure to run.
+          case $status in 0|2|3) exit 0 ;; *) exit "$status" ;; esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants.out
+          path: mutants.out
+          retention-days: 30

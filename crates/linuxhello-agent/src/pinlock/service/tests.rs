@@ -285,3 +285,61 @@ fn the_lockout_clock_runs_with_the_boot_clock_and_not_with_the_system_clock() {
     assert!(second >= first);
     assert!(second - first < 5);
 }
+
+#[test]
+fn concurrent_wrong_pins_of_one_user_never_get_more_tries_than_the_limit() {
+    // Two actors at once (#375): many PIN checks of one user start together, as several prompts or
+    // a script on the PIN socket would make them. Each reserves its try before the TPM is asked, so
+    // no more than the limit can be in flight or counted, and the user ends locked.
+    let dir = crate::private_tempdir();
+    let limits = Limits {
+        max_attempts: 3,
+        ..LIMITS
+    };
+    let service = PinLockService::start(file_in(&dir), limits);
+    let start = std::sync::Barrier::new(16);
+    let reserved = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                start.wait();
+                if let Ok(attempt) = service.reserve(1000, 1_000) {
+                    reserved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // The TPM's answer takes a while; the others run meanwhile.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = attempt.failed(1_000);
+                }
+            });
+        }
+    });
+    assert_eq!(reserved.into_inner(), 3, "exactly the limit got a try");
+    assert_eq!(
+        service.check(1000, 1_000),
+        Err(PinLockError::Locked {
+            retry_after_secs: 600
+        })
+    );
+}
+
+#[test]
+fn one_users_concurrent_wrong_pins_do_not_lock_another_user() {
+    let dir = crate::private_tempdir();
+    let service = PinLockService::start(file_in(&dir), LIMITS);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                if let Ok(attempt) = service.reserve(1000, 1_000) {
+                    let _ = attempt.failed(1_000);
+                }
+            });
+        }
+        scope.spawn(|| {
+            let attempt = service
+                .reserve(1001, 1_000)
+                .expect("the other user may try");
+            attempt.succeeded().expect("and succeed");
+        });
+    });
+    assert!(service.check(1000, 1_000).is_err());
+    assert_eq!(service.check(1001, 1_000), Ok(()));
+}
