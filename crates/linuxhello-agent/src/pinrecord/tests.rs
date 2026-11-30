@@ -365,3 +365,32 @@ fn a_half_done_reset_is_finished_by_the_next() {
     // Another user's record is untouched.
     assert!(matches!(store.load(1001), Ok(Some(_))));
 }
+
+#[test]
+fn a_fifo_in_place_of_a_record_is_untrusted_and_does_not_block() {
+    // A FIFO blocks the reader that opens it; the less privileged account that owns the state
+    // directory could put one in place of a record (R-27, #369).
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    let path = store.path(1000);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    let started = std::time::Instant::now();
+    assert_eq!(store.load(1000), Err(RecordError::Untrusted));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_link_in_place_of_a_record_is_untrusted() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    store.save(1001, &record()).unwrap();
+    let path = store.path(1000);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(store.path(1001), &path).unwrap();
+    assert_eq!(store.load(1000), Err(RecordError::Untrusted));
+}
