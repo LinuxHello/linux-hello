@@ -1,4 +1,4 @@
-//! The cxx-qt bridge declarations of the `AgentLink` and `Greetd` QML objects, and nothing else. cxx-qt's macro
+//! The cxx-qt bridge declarations of the `AgentLink`, `AgentSettings` and `Greetd` QML objects, and nothing else. cxx-qt's macro
 //! expands it into `unsafe` glue between Rust and C++ inside this crate, so this is the one module
 //! of the crate allowed `unsafe` code (ADR-0028; listed in `scripts/ci/unsafe-allowlist.txt`).
 //! The Rust behind the objects is in `link` and `greeter`, under `deny(unsafe_code)`.
@@ -7,6 +7,7 @@
 // cxx-qt wants the Rust type directly beside the bridge (`super::T`); it is defined in `link`.
 pub use crate::greeter::GreetdRust;
 pub use crate::link::AgentLinkRust;
+pub use crate::settings::AgentSettingsRust;
 
 /// The QML side of the Agent Link and of the greeter's link to greetd.
 #[cxx_qt::bridge]
@@ -37,6 +38,34 @@ pub mod qobject {
     }
 
     impl cxx_qt::Threading for AgentLink {}
+
+    #[auto_cxx_name]
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qproperty(QString, status_json)]
+        #[qproperty(QString, pin_json)]
+        #[qproperty(QString, rules_json)]
+        #[qproperty(QString, policy_json)]
+        #[qproperty(QString, user_policy)]
+        #[qproperty(QString, error)]
+        #[qproperty(QString, pin_result)]
+        type AgentSettings = super::AgentSettingsRust;
+
+        #[qinvokable]
+        fn refresh(self: Pin<&mut AgentSettings>);
+
+        #[qinvokable]
+        fn set_user_policy_text(self: Pin<&mut AgentSettings>, text: &QString);
+
+        #[qinvokable]
+        fn set_pin(self: Pin<&mut AgentSettings>, new_pin: &QString);
+
+        #[qinvokable]
+        fn change_pin(self: Pin<&mut AgentSettings>, current_pin: &QString, new_pin: &QString);
+    }
+
+    impl cxx_qt::Threading for AgentSettings {}
 
     #[auto_cxx_name]
     extern "RustQt" {

@@ -159,6 +159,8 @@ jobs:
         env:
           QMAKE: /usr/lib/qt6/bin/qmake
         run: bash plasma/kcm/tests/kcm-loads.sh --debug
+      - name: The settings page's sections show the right words, checks and padlocks
+        run: bash plasma/kcm/tests/run.sh
 
   plasma-deny:
     name: plasma-deny

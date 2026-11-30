@@ -1,1 +1,9 @@
-<RCC><qresource prefix="/kcm/kcm_linuxhello"><file alias="main.qml">ui/main.qml</file></qresource></RCC>
+<RCC><qresource prefix="/kcm/kcm_linuxhello">
+<file alias="main.qml">ui/main.qml</file>
+<file alias="StatusSection.qml">ui/StatusSection.qml</file>
+<file alias="PinSection.qml">ui/PinSection.qml</file>
+<file alias="MethodsSection.qml">ui/MethodsSection.qml</file>
+<file alias="status.js">ui/status.js</file>
+<file alias="pin.js">ui/pin.js</file>
+<file alias="methods.js">ui/methods.js</file>
+</qresource></RCC>
