@@ -20,6 +20,11 @@
 //! files with `agent-unreachable` (`an_agent_that_does_not_answer_is_a_condition_and_the_files_are_read`);
 //! `status --user` probes nothing (`status_probes_nothing`). `doctor` probes the policy files and
 //! four machine facts: the Agent unit, the AppArmor profile, the fingerprint service, and Howdy.
+//!
+//! Both also read the Agent's file of wrong PINs offline: `status --user` shows that user's
+//! `pin-locked` with the minutes left (`status_for_a_user_whose_pin_is_locked_says_for_how_long`),
+//! `doctor` every locked user (`doctor_names_each_locked_user`), and a file that cannot be trusted
+//! is `pin-lock-damaged`, never a clean result (#215).
 
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -28,6 +33,9 @@ pub mod notify;
 
 use crate::ask;
 use crate::probe::Host;
+use linuxhello_agent::pinlock::service::MAX_LOCKOUT_SECS;
+use linuxhello_agent::pinlock::store::PinLockFile;
+use linuxhello_agent::pinlock::PinLockError;
 use linuxhello_agent::policy::{load, Policy, UserPolicyStore};
 use linuxhello_dbus::status;
 
@@ -46,6 +54,8 @@ const HOWDY_CONFIG: &str = "/etc/howdy/config.ini";
 /// How serious a condition is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
+    /// Something the user waits out or fixes, and nothing is broken: a PIN locked for a while.
+    Warning,
     /// A method or a context is lost, or a fact could not be established.
     Severe,
 }
@@ -54,6 +64,7 @@ impl Severity {
     /// The word printed for the severity.
     fn word(self) -> &'static str {
         match self {
+            Severity::Warning => "warning",
             Severity::Severe => "severe",
         }
     }
@@ -193,6 +204,80 @@ fn machine_conditions(host: &dyn Host) -> Vec<Condition> {
     found
 }
 
+/// The condition for a user whose PIN is locked for `seconds` more, in the Agent's words.
+fn pin_locked(seconds: u64) -> Condition {
+    Condition {
+        code: status::PIN_LOCKED.to_string(),
+        severity: Severity::Warning,
+        sentence: status::pin_locked_sentence(seconds),
+        detail: None,
+        fix: "Wait until the lockout ends, then use the right PIN; a forgotten PIN needs a reset.",
+    }
+}
+
+/// The condition for a lockout file that cannot be trusted: the Agent refuses every PIN then.
+fn pin_lock_damaged() -> Condition {
+    Condition {
+        code: status::PIN_LOCK_DAMAGED.to_string(),
+        severity: Severity::Severe,
+        sentence: status::PIN_LOCK_DAMAGED_SENTENCE.to_string(),
+        detail: Some(format!("{PIN_LOCK_FILE_NAME} beside the state directory")),
+        fix: "Check that the lockout file is a regular file, owned by the Agent's user, mode 0600.",
+    }
+}
+
+/// The name of the Agent's file of wrong PINs, in the directory above the user layers
+/// (`/var/lib/linuxhello/pinlock.toml` beside `/var/lib/linuxhello/users`).
+const PIN_LOCK_FILE_NAME: &str = "pinlock.toml";
+
+/// The PIN lockouts in force, read offline from the Agent's lockout file beside `user_root`:
+/// every locked uid with the seconds left, ascending by uid. No file means no lockout. A file that
+/// cannot be trusted (not owned by the owner of the state directory, readable by others, not a
+/// regular file, not parseable) is `Err`, never "no lockout"
+/// (`a_lockout_file_that_cannot_be_trusted_is_reported_as_damaged_not_as_no_lock`).
+///
+/// The times in the file are the Agent's: the wall clock it read at start, advanced by the boot
+/// clock. This reads the system clock, so a clock changed while the Agent runs makes the minutes
+/// shown here differ from the Agent's; `status` without `--user` asks the Agent itself.
+fn lockouts(user_root: &Path) -> Result<Vec<(u32, u64)>, ()> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(state) = user_root.parent() else {
+        return Ok(Vec::new());
+    };
+    let owner = match std::fs::metadata(state) {
+        Ok(meta) => meta.uid(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // A limit no record reaches, so that reading starts no lockout of its own.
+    let lock = PinLockFile::new(state.join(PIN_LOCK_FILE_NAME), owner)
+        .load(u32::MAX, 0, MAX_LOCKOUT_SECS, now)
+        .map_err(|_| ())?;
+    Ok(lock
+        .records()
+        .into_iter()
+        .filter_map(|r| match lock.check(r.uid, now) {
+            Err(PinLockError::Locked { retry_after_secs }) => Some((r.uid, retry_after_secs)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// The lockout conditions of `uid`: its lock, or the damaged file.
+fn lock_conditions_of(user_root: &Path, uid: u32) -> Vec<Condition> {
+    match lockouts(user_root) {
+        Ok(locked) => locked
+            .into_iter()
+            .filter(|(locked_uid, _)| *locked_uid == uid)
+            .map(|(_, seconds)| pin_locked(seconds))
+            .collect(),
+        Err(()) => vec![pin_lock_damaged()],
+    }
+}
+
 /// The conditions of a loaded policy, in the fixed order: the PIN-only state first, then the
 /// unsatisfiable contexts by name.
 fn conditions_of(policy: &Policy) -> Vec<Condition> {
@@ -236,7 +321,8 @@ pub fn run(
                 return usage(err, "not a number or a local account name");
             };
             let path = UserPolicyStore::new(user_root).path(uid);
-            let conditions = conditions_of(&load(admin_dir, &path, admin_owner_uid));
+            let mut conditions = conditions_of(&load(admin_dir, &path, admin_owner_uid));
+            conditions.extend(lock_conditions_of(user_root, uid));
             if conditions.is_empty() {
                 let _ = writeln!(out, "no conditions");
             }
@@ -289,7 +375,9 @@ fn own_status(
         return 0;
     };
     let path = UserPolicyStore::new(user_root).path(uid);
-    for condition in &conditions_of(&load(admin_dir, &path, admin_owner_uid)) {
+    let mut conditions = conditions_of(&load(admin_dir, &path, admin_owner_uid));
+    conditions.extend(lock_conditions_of(user_root, uid));
+    for condition in &conditions {
         let _ = writeln!(out, "{}", line(condition));
     }
     0
@@ -334,6 +422,14 @@ fn doctor(
             }
         }
         Err(()) => reported.push(("state".to_string(), vec![state_directory_unreadable()])),
+    }
+    match lockouts(user_root) {
+        Ok(locked) => reported.extend(
+            locked
+                .into_iter()
+                .map(|(uid, seconds)| (format!("uid {uid}"), vec![pin_locked(seconds)])),
+        ),
+        Err(()) => reported.push(("state".to_string(), vec![pin_lock_damaged()])),
     }
 
     let machine_conditions = machine_conditions(host);
