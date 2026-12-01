@@ -24,7 +24,7 @@
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use argon2::{Algorithm, Argon2, Block, Params as Argon2Params, Version};
-use unicode_normalization::{is_nfkc_quick, IsNormalized, UnicodeNormalization};
+use unicode_normalization::{is_nfkc_quick, IsNormalized};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The bytes of the salt: random, one per user, kept with the user's root-key record.
@@ -109,9 +109,10 @@ impl Stretched {
 
 /// The NFKC normal form of `pin`, in a buffer that is wiped on drop and never grows; the number of
 /// bytes in use. A PIN that is already in normal form, which every PIN of digits and ASCII letters
-/// is, is copied as it is: it never goes through the normaliser, whose own buffer of pending
-/// characters is not wiped (`a_pin_in_normal_form_skips_the_normaliser`, review finding R-28,
-/// #370). Only a PIN typed in another form, such as full-width digits, still does.
+/// is, is copied as it is. Any other PIN is normalised here, in buffers of the Agent's own that are
+/// wiped too, never by the normalising iterator of `unicode-normalization`, whose buffer of pending
+/// characters is not wiped (`a_pin_in_normal_form_skips_the_normaliser`,
+/// `the_normal_form_is_the_one_unicode_defines`, review finding R-28, #370).
 fn normalise(pin: &[u8]) -> Result<(Zeroizing<[u8; NORMALISED_BYTES]>, usize), KdfError> {
     let text = std::str::from_utf8(pin).map_err(|_| KdfError::NotText)?;
     if text.is_empty() {
@@ -126,22 +127,100 @@ fn normalise(pin: &[u8]) -> Result<(Zeroizing<[u8; NORMALISED_BYTES]>, usize), K
             .copy_from_slice(text.as_bytes());
         return Ok((buffer, used));
     }
+    let mut chars = Zeroizing::new([0_u32; MAX_DECOMPOSED]);
+    let count = nfkc_into(text, &mut chars)?;
     let mut used = 0;
-    for c in text.nfkc() {
+    for &code in &chars[..count] {
+        let c = char::from_u32(code).ok_or(KdfError::NotText)?;
         let width = c.len_utf8();
-        if used + width > NORMALISED_BYTES {
-            return Err(KdfError::TooLong);
-        }
-        c.encode_utf8(&mut buffer[used..used + width]);
+        let place = buffer
+            .get_mut(used..used + width)
+            .ok_or(KdfError::TooLong)?;
+        c.encode_utf8(place);
         used += width;
     }
     Ok((buffer, used))
 }
 
 /// Whether `text` is certainly in NFKC already, by Unicode's quick check, which looks at one
-/// character at a time and keeps none. "Maybe" counts as no, and the normaliser decides.
+/// character at a time and keeps none. "Maybe" counts as no, and [`nfkc_into`] decides.
 fn already_normal(text: &str) -> bool {
     is_nfkc_quick(text.chars()) == IsNormalized::Yes
+}
+
+/// The most characters a PIN may have once fully decomposed. The Agent takes PINs of at most 256
+/// bytes, and the longest compatibility decomposition is 18 characters, so 4096 leaves room.
+const MAX_DECOMPOSED: usize = 4096;
+
+/// Writes the NFKC form of `text` into `chars`, as Unicode Standard Annex 15 defines it: the
+/// compatibility decomposition of every character, the combining marks of each run put in their
+/// canonical order, then canonical composition. It works only in `chars`, which the caller wipes,
+/// and uses the crate's tables one character at a time; it returns the number of characters.
+///
+/// # Errors
+///
+/// [`KdfError::TooLong`] when the decomposition does not fit in `chars`.
+fn nfkc_into(text: &str, chars: &mut [u32; MAX_DECOMPOSED]) -> Result<usize, KdfError> {
+    use unicode_normalization::char::{canonical_combining_class, compose, decompose_compatible};
+    let class = |code: u32| char::from_u32(code).map_or(0, canonical_combining_class);
+
+    // Decompose.
+    let mut count = 0;
+    let mut full = false;
+    for c in text.chars() {
+        decompose_compatible(c, |d| match chars.get_mut(count) {
+            Some(place) => {
+                *place = u32::from(d);
+                count += 1;
+            }
+            None => full = true,
+        });
+        if full {
+            return Err(KdfError::TooLong);
+        }
+    }
+
+    // Put each run of combining marks in canonical order: a stable insertion sort by class, which
+    // never moves a mark past a starter (class 0).
+    for i in 1..count {
+        let mut j = i;
+        let moving = class(chars[j]);
+        while j > 0 && moving != 0 && class(chars[j - 1]) > moving {
+            chars.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+
+    // Compose, in place: a mark joins the last starter when nothing between them blocks it, that
+    // is when nothing is between them, or the last mark left between has a lower class.
+    let mut out = 0;
+    let mut starter: Option<usize> = None;
+    let mut last_class: Option<u8> = None;
+    for i in 0..count {
+        let code = chars[i];
+        let ch_class = class(code);
+        if let Some(s) = starter {
+            let unblocked = last_class.is_none_or(|last| last < ch_class);
+            let joined = match (char::from_u32(chars[s]), char::from_u32(code)) {
+                (Some(a), Some(b)) if unblocked => compose(a, b),
+                _ => None,
+            };
+            if let Some(joined) = joined {
+                chars[s] = u32::from(joined);
+                continue;
+            }
+        }
+        if ch_class == 0 {
+            starter = Some(out);
+            last_class = None;
+        } else {
+            last_class = Some(ch_class);
+        }
+        chars[out] = code;
+        out += 1;
+    }
+    // What lies past the result is wiped with the rest when the caller drops `chars`.
+    Ok(out)
 }
 
 /// How many stretchings may run at once, in the whole Agent. Each one allocates up to
