@@ -222,3 +222,44 @@ fn at_most_four_stretchings_run_at_once() {
         "{most} stretchings ran at once"
     );
 }
+
+/// R-28, #370: a PIN already in normal form never goes through the normaliser, whose buffer is not
+/// wiped; one in another form still does, and both give exactly the normal form.
+#[test]
+fn a_pin_in_normal_form_skips_the_normaliser() {
+    for normal in [
+        "1234",
+        "0000000000",
+        "correct horse",
+        "pi\u{e9}ce1",
+        "\u{5bc6}\u{7801}",
+    ] {
+        assert!(already_normal(normal), "{normal:?} is copied as it is");
+    }
+    for other in ["１２３４", "pie\u{301}ce1", "\u{fdfa}", "\u{2460}"] {
+        assert!(
+            !already_normal(other),
+            "{other:?} goes through the normaliser"
+        );
+    }
+    for text in [
+        "1234",
+        "１２３４",
+        "pi\u{e9}ce1",
+        "pie\u{301}ce1",
+        "\u{2460}2",
+    ] {
+        let (buffer, used) = normalise(text.as_bytes()).unwrap();
+        let expected: String = text.nfkc().collect();
+        assert_eq!(&buffer[..used], expected.as_bytes(), "{text:?}");
+    }
+}
+
+/// A PIN in normal form that is longer than the buffer is refused like any other, not cut.
+#[test]
+fn a_pin_in_normal_form_that_does_not_fit_is_refused() {
+    let long = "1".repeat(NORMALISED_BYTES + 1);
+    assert_eq!(normalise(long.as_bytes()).err(), Some(KdfError::TooLong));
+    let fits = "1".repeat(NORMALISED_BYTES);
+    assert_eq!(normalise(fits.as_bytes()).unwrap().1, NORMALISED_BYTES);
+}
