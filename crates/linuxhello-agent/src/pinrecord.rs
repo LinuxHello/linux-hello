@@ -33,8 +33,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::pinkdf::{Params, SALT_BYTES};
 
-/// The version of this record format and of the stretching scheme it says was used.
-pub const VERSION: u32 = 1;
+/// The version of this record format and of the stretching scheme it says was used. Version 2
+/// stretches the PIN with the user's uid (`pinkdf`, R-19, #449). A record of version 1 is refused
+/// like any record that cannot be trusted: its PIN was stretched without the uid, so it may be
+/// another user's record copied here. Nothing was released with version 1, so no migration is made;
+/// such a user's PIN is set again after `linuxhello-ctl purge --user`.
+pub const VERSION: u32 = 2;
 
 /// The name of the file in a user's directory.
 const FILE_NAME: &str = "pin-root.toml";

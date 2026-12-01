@@ -86,7 +86,7 @@ impl TpmVerifier {
             Err(RecordError::Untrusted) => return Err(EnrolError::Record),
         }
         let salt = random_salt().ok_or(EnrolError::Record)?;
-        let auth = authorisation(pin, &salt, &self.params).map_err(EnrolError::BadPin)?;
+        let auth = authorisation(pin, &salt, &self.params, uid).map_err(EnrolError::BadPin)?;
         let blobs = self.client.enrol(auth).map_err(EnrolError::Tpm)?;
         let changed_at = now_unix();
         self.records
@@ -128,9 +128,10 @@ impl TpmVerifier {
             Err(RecordError::Untrusted) => return Err(EnrolError::Record),
         };
         let old_auth =
-            authorisation(old, &record.salt, &record.params).map_err(EnrolError::BadPin)?;
+            authorisation(old, &record.salt, &record.params, uid).map_err(EnrolError::BadPin)?;
         // The same PIN as the one supplied as current, in whatever form: refused without the TPM.
-        let again = authorisation(new, &record.salt, &record.params).map_err(EnrolError::BadPin)?;
+        let again =
+            authorisation(new, &record.salt, &record.params, uid).map_err(EnrolError::BadPin)?;
         if same(&again, &old_auth) {
             return Err(EnrolError::Reused);
         }
@@ -149,18 +150,20 @@ impl TpmVerifier {
         if keep > 0 && !record.history.is_empty() {
             // Only now is the history asked.
             for entry in record.history.iter().take(keep) {
-                let hash = stretch(new, &entry.salt, &entry.params).map_err(EnrolError::BadPin)?;
+                let hash =
+                    stretch(new, &entry.salt, &entry.params, uid).map_err(EnrolError::BadPin)?;
                 if same(hash.as_bytes(), &entry.hash) {
                     return Err(EnrolError::Reused);
                 }
             }
         }
         let new_salt = random_salt().ok_or(EnrolError::Record)?;
-        let new_auth = authorisation(new, &new_salt, &self.params).map_err(EnrolError::BadPin)?;
+        let new_auth =
+            authorisation(new, &new_salt, &self.params, uid).map_err(EnrolError::BadPin)?;
         // The fingerprint of the PIN that is being replaced, under a salt that is not any key's.
         let remembered = if keep > 0 {
             let salt = random_salt().ok_or(EnrolError::Record)?;
-            let hash = stretch(old, &salt, &record.params).map_err(EnrolError::BadPin)?;
+            let hash = stretch(old, &salt, &record.params, uid).map_err(EnrolError::BadPin)?;
             Some(HistoryEntry {
                 params: record.params,
                 salt,
@@ -212,16 +215,22 @@ impl PinVerifier for TpmVerifier {
         let Ok(Some(record)) = self.records.load(uid) else {
             return Err(VerifyError);
         };
-        let auth = authorisation(pin, &record.salt, &record.params).map_err(|_| VerifyError)?;
+        let auth =
+            authorisation(pin, &record.salt, &record.params, uid).map_err(|_| VerifyError)?;
         self.client
             .verify(record.blobs, auth)
             .map_err(|_| VerifyError)
     }
 }
 
-/// The authorisation value for `pin`: stretched, in a wiped buffer.
-fn authorisation(pin: &[u8], salt: &[u8; SALT_BYTES], params: &Params) -> Result<Auth, KdfError> {
-    let stretched = stretch(pin, salt, params)?;
+/// The authorisation value for `pin` of the user `uid`: stretched for that user, in a wiped buffer.
+fn authorisation(
+    pin: &[u8],
+    salt: &[u8; SALT_BYTES],
+    params: &Params,
+    uid: u32,
+) -> Result<Auth, KdfError> {
+    let stretched = stretch(pin, salt, params, uid)?;
     Ok(Zeroizing::new(*stretched.as_bytes()))
 }
 

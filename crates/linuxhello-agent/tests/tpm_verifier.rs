@@ -596,3 +596,53 @@ fn a_change_that_fails_keeps_the_old_time() {
     );
     assert_eq!(store.load(1000).unwrap().unwrap().changed_at, 12_345);
 }
+
+/// Copies the PIN record of `from` over the place of `to`'s, as anyone who can write the Agent's
+/// state directory could.
+fn copy_record(s: &Stack, from: u32, to: u32) {
+    let target = s.records.join(to.to_string());
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = target.join("pin-root.toml");
+    std::fs::copy(
+        s.records.join(from.to_string()).join("pin-root.toml"),
+        &path,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_pin_record_copied_over_another_users_does_not_open_with_the_copiers_pin() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    s.verifier.enrol(1001, b"9999").unwrap();
+    copy_record(&s, 1000, 1001);
+    // The original still opens for its own user. (Asked first: the wrong tries below count in the
+    // software TPM's small limit, after which the provider no longer asks it.)
+    assert_eq!(s.verifier.verify(1000, b"1234"), Ok(true));
+    // The record is well formed and its key loads, so it is used; but the PIN is stretched with the
+    // uid it is checked for, and 1000's PIN stretched for 1001 is not the key's authorisation
+    // (R-19, #449).
+    assert!(s.verifier.available(1001));
+    assert_eq!(s.verifier.verify(1001, b"1234"), Ok(false));
+    assert_eq!(
+        s.verifier.change_pin(1001, b"1234", b"5678", 0),
+        Err(EnrolError::WrongPin)
+    );
+}
+
+#[test]
+fn a_record_of_the_first_version_is_not_used() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    let path = s.records.join("1000").join("pin-root.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("version = 2"), "{text}");
+    std::fs::write(&path, text.replace("version = 2", "version = 1")).unwrap();
+    // Its PIN was stretched without the uid, so it could be another user's record: it is refused
+    // and never replaced, as any record that cannot be trusted.
+    assert!(!s.verifier.available(1000));
+    assert_eq!(s.verifier.verify(1000, b"1234"), Err(VerifyError));
+    assert_eq!(s.verifier.enrol(1000, b"1234"), Err(EnrolError::Record));
+}
