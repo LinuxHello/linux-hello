@@ -97,7 +97,8 @@ fn a_record_that_cannot_be_trusted_is_refused_and_left_alone() {
 
     // Damaged in each field, one at a time.
     for (from, to) in [
-        ("version = 1", "version = 2"),
+        ("version = 2", "version = 1"),
+        ("version = 2", "version = 3"),
         ("salt = \"07", "salt = \"zz"),
         ("memory_kib = 16384", "memory_kib = 1"),
         ("passes = 2", "passes = 0"),
@@ -107,7 +108,7 @@ fn a_record_that_cannot_be_trusted_is_refused_and_left_alone() {
         fs::write(&path, good.replace(from, to)).unwrap();
         assert_eq!(store.load(1000), Err(RecordError::Untrusted), "{to}");
     }
-    for broken in ["", "not toml", "version = 1\n"] {
+    for broken in ["", "not toml", "version = 2\n"] {
         fs::write(&path, broken).unwrap();
         assert_eq!(store.load(1000), Err(RecordError::Untrusted), "{broken:?}");
     }

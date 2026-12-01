@@ -13,6 +13,20 @@ fn salt() -> [u8; SALT_BYTES] {
 /// Fast enough for a test: the smallest accepted parameters.
 const FAST: Params = Params::MINIMUM;
 
+/// The user the PINs of these tests are stretched for.
+const UID: u32 = 1000;
+
+/// The same PIN, salt and parameters give another value for another user, so a record copied
+/// over another user's does not open with the copier's PIN (R-19, #449).
+#[test]
+fn the_same_pin_stretched_for_another_user_is_another_value() {
+    let mine = stretch(b"1234", &salt(), &FAST, UID).unwrap();
+    for other in [0, UID + 1, u32::from_be_bytes(UID.to_le_bytes()), u32::MAX] {
+        let theirs = stretch(b"1234", &salt(), &FAST, other).unwrap();
+        assert_ne!(mine.as_bytes(), theirs.as_bytes(), "uid {other}");
+    }
+}
+
 /// The Argon2 crate computes Argon2id as the standard says: the test vector of RFC 9106, section
 /// 5.3 (password, salt, secret and associated data of repeated bytes, 32 KiB, 3 passes, 4 lanes).
 #[test]
@@ -48,14 +62,14 @@ fn the_stretching_memory_holds_pin_derived_values_until_wiped() {
         .unwrap()
         .block_count();
     let mut memory = vec![Block::default(); blocks];
-    let inside = stretch_in(b"1234", &salt(), &FAST, &mut memory).unwrap();
+    let inside = stretch_in(b"1234", &salt(), &FAST, UID, &mut memory).unwrap();
     assert!(
         memory.iter().any(|b| b.as_ref().iter().any(|&w| w != 0)),
         "the control: the library leaves its blocks filled"
     );
     assert_eq!(
         inside.as_bytes(),
-        stretch(b"1234", &salt(), &FAST).unwrap().as_bytes(),
+        stretch(b"1234", &salt(), &FAST, UID).unwrap().as_bytes(),
         "the same result in memory of the caller's"
     );
     memory.zeroize();
@@ -64,23 +78,23 @@ fn the_stretching_memory_holds_pin_derived_values_until_wiped() {
 
 #[test]
 fn the_same_pin_salt_and_parameters_give_the_same_result() {
-    let a = stretch(b"1234", &salt(), &FAST).unwrap();
-    let b = stretch(b"1234", &salt(), &FAST).unwrap();
+    let a = stretch(b"1234", &salt(), &FAST, UID).unwrap();
+    let b = stretch(b"1234", &salt(), &FAST, UID).unwrap();
     assert_eq!(a.as_bytes(), b.as_bytes());
 }
 
 #[test]
 fn another_pin_salt_or_parameters_give_another_result() {
-    let base = stretch(b"1234", &salt(), &FAST).unwrap();
-    let other_pin = stretch(b"1235", &salt(), &FAST).unwrap();
+    let base = stretch(b"1234", &salt(), &FAST, UID).unwrap();
+    let other_pin = stretch(b"1235", &salt(), &FAST, UID).unwrap();
     let mut changed = salt();
     changed[15] ^= 1;
-    let other_salt = stretch(b"1234", &changed, &FAST).unwrap();
+    let other_salt = stretch(b"1234", &changed, &FAST, UID).unwrap();
     let more = Params {
         passes: FAST.passes + 1,
         ..FAST
     };
-    let other_params = stretch(b"1234", &salt(), &more).unwrap();
+    let other_params = stretch(b"1234", &salt(), &more, UID).unwrap();
     for other in [other_pin, other_salt, other_params] {
         assert_ne!(base.as_bytes(), other.as_bytes());
     }
@@ -90,31 +104,34 @@ fn another_pin_salt_or_parameters_give_another_result() {
 /// parameters are used cannot go unnoticed: every record in the field would stop opening.
 #[test]
 fn the_result_for_a_known_input_does_not_change() {
-    let got = stretch(b"1234", &salt(), &FAST).unwrap();
+    let got = stretch(b"1234", &salt(), &FAST, UID).unwrap();
     let hex: String = got.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, EXPECTED_1234, "the stretched PIN changed");
 }
 
-/// The result for "1234", a salt of the bytes 0 to 15 and [`FAST`].
-const EXPECTED_1234: &str = "e3aa759ef5ce8fdf573cc14f72dae6c48dbd781f4d4ac6d7201f8a71e4855418";
+/// The result for "1234", a salt of the bytes 0 to 15, [`FAST`] and the uid [`UID`].
+const EXPECTED_1234: &str = "77bee1da69640bd9674a13bc48eae9f3a7e7a3e4ec89cae99b234d6148bd1972";
 
 #[test]
 fn equivalent_texts_are_the_same_pin() {
-    let ascii = stretch(b"1234", &salt(), &FAST).unwrap();
+    let ascii = stretch(b"1234", &salt(), &FAST, UID).unwrap();
     // Full-width digits.
-    let wide = stretch("１２３４".as_bytes(), &salt(), &FAST).unwrap();
+    let wide = stretch("１２３４".as_bytes(), &salt(), &FAST, UID).unwrap();
     assert_eq!(ascii.as_bytes(), wide.as_bytes());
     // A letter composed, and the same letter as a base letter and a combining accent.
-    let composed = stretch("pi\u{e9}ce1".as_bytes(), &salt(), &FAST).unwrap();
-    let decomposed = stretch("pie\u{301}ce1".as_bytes(), &salt(), &FAST).unwrap();
+    let composed = stretch("pi\u{e9}ce1".as_bytes(), &salt(), &FAST, UID).unwrap();
+    let decomposed = stretch("pie\u{301}ce1".as_bytes(), &salt(), &FAST, UID).unwrap();
     assert_eq!(composed.as_bytes(), decomposed.as_bytes());
 }
 
 #[test]
 fn an_empty_pin_and_a_pin_that_is_not_text_are_refused() {
-    assert_eq!(stretch(b"", &salt(), &FAST).err(), Some(KdfError::NotText));
     assert_eq!(
-        stretch(&[0xff, 0xfe, 0x31], &salt(), &FAST).err(),
+        stretch(b"", &salt(), &FAST, UID).err(),
+        Some(KdfError::NotText)
+    );
+    assert_eq!(
+        stretch(&[0xff, 0xfe, 0x31], &salt(), &FAST, UID).err(),
         Some(KdfError::NotText)
     );
 }
@@ -124,12 +141,12 @@ fn a_normal_form_that_does_not_fit_is_refused() {
     // U+FDFA becomes eighteen letters of two bytes each: 200 of them are far over the buffer.
     let long = "\u{fdfa}".repeat(200);
     assert_eq!(
-        stretch(long.as_bytes(), &salt(), &FAST).err(),
+        stretch(long.as_bytes(), &salt(), &FAST, UID).err(),
         Some(KdfError::TooLong)
     );
     // And a shorter run of the same character fits.
     let fits = "\u{fdfa}".repeat(10);
-    assert!(stretch(fits.as_bytes(), &salt(), &FAST).is_ok());
+    assert!(stretch(fits.as_bytes(), &salt(), &FAST, UID).is_ok());
 }
 
 #[test]
@@ -156,7 +173,7 @@ fn parameters_outside_the_accepted_range_are_refused_before_any_work() {
     ] {
         assert!(!params.acceptable(), "{params:?}");
         assert_eq!(
-            stretch(b"1234", &salt(), &params).err(),
+            stretch(b"1234", &salt(), &params, UID).err(),
             Some(KdfError::BadParams)
         );
     }
@@ -197,7 +214,7 @@ fn the_cost_of_the_default_parameters() {
     let started = std::time::Instant::now();
     let runs = 5;
     for _ in 0..runs {
-        stretch(b"123456", &salt(), &Params::DEFAULT).unwrap();
+        stretch(b"123456", &salt(), &Params::DEFAULT, UID).unwrap();
     }
     println!("default parameters: {:?} per PIN", started.elapsed() / runs);
 }
@@ -210,7 +227,7 @@ fn at_most_four_stretchings_run_at_once() {
         .map(|n| {
             std::thread::spawn(move || {
                 let pin = format!("12345{n}");
-                stretch(pin.as_bytes(), &salt(), &FAST).map(|s| *s.as_bytes())
+                stretch(pin.as_bytes(), &salt(), &FAST, UID).map(|s| *s.as_bytes())
             })
         })
         .collect();

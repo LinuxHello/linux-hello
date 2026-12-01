@@ -17,8 +17,10 @@
 //!
 //! How the PIN-derived value is kept off the TPM interface: every command that carries or proves an
 //! authorisation value runs in a salted HMAC session with parameter encryption. The session key is
-//! agreed by encrypting a random salt to the storage primary, so someone who records the bytes
-//! between this process and the TPM cannot derive it. A value that is *sent* (a new key's, the new
+//! agreed by encrypting a random salt to a key of the TPM, so someone who records the bytes
+//! between this process and the TPM cannot derive it. A check and a change salt to the user's root
+//! key, whose public half comes from the record; an enrolment, with no record yet, to the storage
+//! primary (see `Tpm::encrypted_session`). A value that is *sent* (a new key's, the new
 //! value of a change) is encrypted with that key; a value that is *proved* (the current one) is only
 //! the key of an HMAC and is never sent. A plain password session would put it on the interface
 //! in clear (`tpm_sessions_encrypt_the_authorisation_value` and its control).
@@ -204,7 +206,9 @@ impl Tpm {
     pub fn enrol(&mut self, auth: &[u8; AUTH_BYTES]) -> Result<Blobs, TpmError> {
         let auth = auth_of(auth)?;
         let primary = self.primary;
-        let session = self.encrypted_session()?;
+        // There is no record yet to name a key to trust, so this one session is salted to the
+        // primary, whose public area is the TPM's own answer (R-25, #367).
+        let session = self.encrypted_session(primary)?;
         let created = self.context.execute_with_session(Some(session), |c| {
             c.create(primary, storage_template()?, Some(auth), None, None, None)
         });
@@ -222,7 +226,7 @@ impl Tpm {
     /// not load or any other refusal. Neither is a wrong PIN.
     pub fn verify(&mut self, blobs: &Blobs, auth: &[u8; AUTH_BYTES]) -> Result<bool, TpmError> {
         let key = self.load(blobs)?;
-        let session = match self.encrypted_session() {
+        let session = match self.encrypted_session(key) {
             Ok(session) => session,
             Err(error) => {
                 let _ = self.context.flush_context(key.into());
@@ -256,7 +260,7 @@ impl Tpm {
         let primary = self.primary;
         let old = auth_of(old)?;
         let new = auth_of(new)?;
-        let session = self.encrypted_session();
+        let session = self.encrypted_session(key);
         let changed = session.and_then(|session| {
             let changed = self.context.tr_set_auth(key.into(), old).and_then(|()| {
                 self.context.execute_with_session(Some(session), |c| {
@@ -339,13 +343,23 @@ impl Tpm {
     }
 
     /// A salted HMAC session whose parameters are encrypted both ways, with AES-128 in CFB mode and
-    /// SHA-256. The salt is encrypted to the storage primary, so the session key cannot be derived
-    /// from what crosses the TPM interface. One session serves one command; [`Self::end`] removes it.
-    fn encrypted_session(&mut self) -> Result<AuthSession, TpmError> {
+    /// SHA-256. The salt is encrypted to `salt_key`, so the session key cannot be derived from what
+    /// crosses the TPM interface. One session serves one command; [`Self::end`] removes it.
+    ///
+    /// Which key: a check and a change salt to the root key they loaded from the record, an
+    /// enrolment to the primary. The TPM stack encrypts the salt to the public area it holds for the
+    /// key. For a key loaded with `Load` that is the public area the caller gave, from the record,
+    /// and the stack refuses the load when the TPM names another key (tpm2-tss 4.1.3,
+    /// `Esys_Load_Finish`). For the primary it is whatever the TPM answered, so an active interposer
+    /// on the TPM interface could answer with a key of its own and open the salt. Salting a check
+    /// and a change to the record's key leaves only the enrolment, made once and before any record
+    /// exists, open to that
+    /// (`a_check_and_a_change_salt_their_session_to_the_key_the_record_names`, R-25, #367).
+    fn encrypted_session(&mut self, salt_key: KeyHandle) -> Result<AuthSession, TpmError> {
         let session = self
             .context
             .start_auth_session(
-                Some(self.primary),
+                Some(salt_key),
                 None,
                 None,
                 SessionType::Hmac,

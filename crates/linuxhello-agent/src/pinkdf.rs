@@ -13,6 +13,12 @@
 //! grows (growing would leave a copy of the PIN behind in freed memory); a PIN whose normal form
 //! does not fit is refused. [`Stretched`] has no `Debug`, so it cannot be printed by accident.
 //!
+//! The user's uid goes in too, as Argon2's associated data (four bytes, big-endian), so that the
+//! same PIN and salt give another value for another user. A record copied over another user's then
+//! does not open with the copier's PIN: it is checked for the other uid, and that value is not the
+//! key's authorisation (`a_pin_record_copied_over_another_users_does_not_open_with_the_copiers_pin`,
+//! review finding R-19, #449).
+//!
 //! The parameters travel with the record they were used for ([`Params`]), so they can be raised
 //! later without breaking an existing key: a user's root key is created with the parameters in the
 //! record, and the next PIN change may write stronger ones.
@@ -23,7 +29,9 @@
 
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use argon2::{Algorithm, Argon2, Block, Params as Argon2Params, Version};
+use argon2::{
+    Algorithm, Argon2, AssociatedData, Block, Params as Argon2Params, ParamsBuilder, Version,
+};
 use unicode_normalization::{is_nfkc_quick, IsNormalized};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -260,7 +268,8 @@ impl Drop for Place {
 #[cfg(test)]
 static MOST_AT_ONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Stretches `pin` with `salt` and `params`: NFKC, then Argon2id, 32 bytes out. At most four
+/// Stretches `pin` for the user `uid` with `salt` and `params`: NFKC, then Argon2id with the uid as
+/// its associated data, 32 bytes out. At most four
 /// (`MAX_AT_ONCE`) stretchings run at once; a call waits for its turn, before it takes its memory.
 ///
 /// # Errors
@@ -271,6 +280,7 @@ pub fn stretch(
     pin: &[u8],
     salt: &[u8; SALT_BYTES],
     params: &Params,
+    uid: u32,
 ) -> Result<Stretched, KdfError> {
     if !params.acceptable() {
         return Err(KdfError::BadParams);
@@ -298,7 +308,7 @@ pub fn stretch(
         .try_reserve_exact(blocks)
         .map_err(|_| KdfError::Failed)?;
     memory.resize(blocks, Block::default());
-    stretch_in(pin, salt, params, &mut memory)
+    stretch_in(pin, salt, params, uid, &mut memory)
 }
 
 /// [`stretch`] in the memory the caller gives, which must have the number of blocks Argon2 wants for `params` and
@@ -307,16 +317,18 @@ fn stretch_in(
     pin: &[u8],
     salt: &[u8; SALT_BYTES],
     params: &Params,
+    uid: u32,
     memory: &mut [Block],
 ) -> Result<Stretched, KdfError> {
     let (normalised, used) = normalise(pin)?;
-    let argon_params = Argon2Params::new(
-        params.memory_kib,
-        params.passes,
-        params.lanes,
-        Some(OUTPUT_BYTES),
-    )
-    .map_err(|_| KdfError::BadParams)?;
+    let argon_params = ParamsBuilder::new()
+        .m_cost(params.memory_kib)
+        .t_cost(params.passes)
+        .p_cost(params.lanes)
+        .output_len(OUTPUT_BYTES)
+        .data(AssociatedData::new(&uid.to_be_bytes()).map_err(|_| KdfError::Failed)?)
+        .build()
+        .map_err(|_| KdfError::BadParams)?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut out = Zeroizing::new([0_u8; OUTPUT_BYTES]);
     argon
