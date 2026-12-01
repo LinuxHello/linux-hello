@@ -94,6 +94,7 @@ Semantics: [policy-semantics.md](../architecture/policy-semantics.md). Tests liv
 | A caller can read and change only its own user policy layer | `user_cannot_set_another_users_policy`, `user_policy_is_set_and_read_over_the_bus` |
 | A user policy that does not parse, or is over 64 KiB, is refused over D-Bus, with `InvalidPolicy` and the parser's message when it does not parse, and with `InvalidArgument` when it is over 64 KiB, and the stored layer stays | `unparseable_user_policy_is_refused_on_write`, `oversized_user_policy_is_refused_on_write` (`api.rs`), `user_policy_is_set_and_read_over_the_bus` |
 | A caller whose peer credentials cannot be read cannot read or set a user policy | `user_policy_without_peer_credentials_is_refused` |
+| `linuxhello-ctl purge --user` removes exactly that user's layer and PIN record, and the directory when it is then empty, offline; it touches no other uid, never follows a link, never claims success it did not have and is safe to repeat (#143) | `purge_removes_policy_and_key_blobs_of_one_user`, `purge_does_not_follow_a_link_in_place_of_a_file`, `purge_refuses_a_user_directory_that_is_a_link`, `purge_reports_a_failure_instead_of_claiming_success`, `purge_is_safe_to_repeat` (in `crates/linuxhello-ctl/src/purge.rs`) |
 
 ### Confinement of the Agent
 

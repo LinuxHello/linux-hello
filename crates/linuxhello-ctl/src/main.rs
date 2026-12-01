@@ -8,6 +8,7 @@ mod agent_client;
 mod ask;
 mod policy;
 mod probe;
+mod purge;
 mod status;
 
 use crate::probe::RealHost;
@@ -88,6 +89,8 @@ fn main() -> ExitCode {
             &mut out,
             &mut err,
         )
+    } else if args[0] == "purge" {
+        purge::run(&args, state_root, &passwd, &mut out, &mut err)
     } else {
         policy::run(&args, state_root, &passwd, &mut out, &mut err)
     };
