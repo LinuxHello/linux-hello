@@ -4,6 +4,9 @@
 //!
 //! C4 component: `policyEngine` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
+/// A cache of each user's effective policy that always answers what `load` would answer now,
+/// reading the files again only after they changed (`PolicyCache`).
+pub mod cache;
 /// The built-in default policy layer (`default_layer`).
 pub mod defaults;
 /// The invariants that hold after layering: the PIN is always allowed, biometrics
@@ -34,6 +37,7 @@ pub mod user_store;
 /// Reports on a loaded policy: its PIN rules and every effective value with its `managed` flag (`pin_rules`, `effective`).
 pub mod view;
 
+pub use cache::PolicyCache;
 pub use defaults::default_layer;
 pub use load::{load, Fault, PinOnly, Policy};
 pub use merge::{merge, Effective};

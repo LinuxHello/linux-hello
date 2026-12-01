@@ -17,6 +17,7 @@
 //! large or not UTF-8 is reported as damaged, and can be replaced
 //! (`damaged_layer_is_reported_as_damaged`).
 
+use crate::policy::cache::PolicyCache;
 use crate::policy::load::{admin_layers, load, Policy};
 use crate::policy::merge::merge;
 use crate::policy::schema::{parse_layer, Layer};
@@ -107,6 +108,12 @@ pub struct UserPolicyStore {
     /// The admin policy directory and the uid that must own it, when a new layer is
     /// also checked against the admin layers. Without it, only the defaults are used.
     admin: Option<(PathBuf, u32)>,
+    /// The cache of effective policies, shared by every clone; `None` without an admin layer or
+    /// when the admin directory cannot be watched, and then every query reads the files.
+    cache: Option<Arc<PolicyCache>>,
+    /// How many times this store (and its clones) ran `load`, for the tests of the cache.
+    #[cfg(test)]
+    loads: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for UserPolicyStore {
@@ -125,7 +132,16 @@ impl UserPolicyStore {
             sync_dir: Arc::new(sync_directory),
             root: root.into(),
             admin: None,
+            cache: None,
+            #[cfg(test)]
+            loads: Arc::default(),
         }
+    }
+
+    /// How many times this store ran `load`.
+    #[cfg(test)]
+    pub(crate) fn loads(&self) -> u64 {
+        self.loads.load(Ordering::Relaxed)
     }
 
     /// The same store with another way to sync a directory, for tests that make it fail or count it.
@@ -135,10 +151,13 @@ impl UserPolicyStore {
     }
 
     /// The same store, checking every new layer against the admin layers in
-    /// `admin_dir` (owned by `admin_owner_uid`) as well as the defaults.
+    /// `admin_dir` (owned by `admin_owner_uid`) as well as the defaults, and caching each user's
+    /// effective policy while `admin_dir` can be watched (see [`PolicyCache`]).
     pub fn with_admin_layer(self, admin_dir: impl Into<PathBuf>, admin_owner_uid: u32) -> Self {
+        let admin_dir = admin_dir.into();
         Self {
-            admin: Some((admin_dir.into(), admin_owner_uid)),
+            cache: PolicyCache::watching(&admin_dir).map(Arc::new),
+            admin: Some((admin_dir, admin_owner_uid)),
             ..self
         }
     }
@@ -183,13 +202,24 @@ impl UserPolicyStore {
     }
 
     /// The effective policy for `uid`: the admin layers (when the store has them), then the
-    /// user's file. It fails closed like [`load`]: a fault gives the PIN-only state.
+    /// user's file. It fails closed like [`load`]: a fault gives the PIN-only state. The answer is
+    /// always the one `load` would give now; the cache only saves reading the files again when
+    /// nothing they hold changed.
     pub fn policy_of(&self, uid: u32) -> Policy {
-        let (admin_dir, owner) = self.admin.as_ref().map_or_else(
-            || (PathBuf::from(NO_ADMIN_DIR), 0),
-            |(dir, owner)| (dir.clone(), *owner),
-        );
-        load(&admin_dir, &self.path(uid), owner)
+        let user_file = self.path(uid);
+        let load_now = || {
+            #[cfg(test)]
+            self.loads.fetch_add(1, Ordering::Relaxed);
+            let (admin_dir, owner) = self.admin.as_ref().map_or_else(
+                || (PathBuf::from(NO_ADMIN_DIR), 0),
+                |(dir, owner)| (dir.clone(), *owner),
+            );
+            load(&admin_dir, &user_file, owner)
+        };
+        match &self.cache {
+            Some(cache) => cache.get(uid, &user_file, load_now),
+            None => load_now(),
+        }
     }
 
     /// Returns the path to the policy file for the given `uid`.
@@ -243,6 +273,15 @@ impl UserPolicyStore {
     /// the previous layer untouched; [`StoreError::Unsynced`] when the change is made but the
     /// directory could not be synced, so the new layer is in place.
     pub fn set(&self, uid: u32, text: &str) -> Result<(), StoreError> {
+        let result = self.write(uid, text);
+        if let Some(cache) = &self.cache {
+            cache.forget(uid);
+        }
+        result
+    }
+
+    /// Writes or removes the layer of `uid`, as [`set`](Self::set) describes.
+    fn write(&self, uid: u32, text: &str) -> Result<(), StoreError> {
         if text.len() > MAX_POLICY_BYTES {
             return Err(StoreError::TooLarge);
         }
