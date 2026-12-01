@@ -1,8 +1,8 @@
 //! The Agent's D-Bus glue: serves the state API of ADR-0014 on a bus connection.
 //!
-//! This is the thin layer between the bus and [`Api`]. For every call it asks the bus for the
-//! sender's credentials (`GetConnectionCredentials`) and passes the uid it got, or none, to the
-//! request layer; it never takes a uid from a message. A subscriber is the calling connection
+//! This is the thin layer between the bus and [`Api`]. It asks the bus for the sender's
+//! credentials (`GetConnectionCredentials`), once per connection ([`credentials`]), and passes the
+//! uid it got, or none, to the request layer; it never takes a uid from a message. A subscriber is the calling connection
 //! itself, named by its unique bus name from the message header, so nobody can subscribe
 //! someone else. Notifications are sent as unicast signals to exactly the peers the request layer
 //! names; the Agent emits no broadcast signal.
@@ -49,6 +49,7 @@ pub mod credentials;
 pub mod logind;
 pub mod polkit;
 
+use credentials::{CallerCache, Credentials};
 use logind::{needs_local_seat, Locality, SessionProbe};
 use polkit::{Answer, Polkit, RESET_ACTION};
 
@@ -123,6 +124,9 @@ pub struct AgentService {
     /// (ADR-0023, amendment of 2026-11-23). Without it nothing is asked and nothing is refused:
     /// that is for a service that is embedded in a test; the Agent's own `main` always sets it.
     session_probe: Option<Arc<dyn SessionProbe>>,
+    /// The callers' credentials, asked of the bus once per connection and dropped when it leaves
+    /// (`credentials_are_looked_up_once_per_connection`, R-20, #362).
+    callers: CallerCache,
 }
 
 /// The management of enrolled fingers for the settings page (ADR-0027, point 2).
@@ -152,6 +156,7 @@ impl AgentService {
             fingerprints: None,
             polkit: None,
             session_probe: None,
+            callers: CallerCache::new(),
         }
     }
 
@@ -210,6 +215,7 @@ impl AgentService {
             fingerprints: None,
             polkit: None,
             session_probe: None,
+            callers: CallerCache::new(),
         }
     }
 
@@ -263,7 +269,7 @@ impl AgentService {
         connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let (Some(pin_change), Some(lock), Some(updates)) = (
             self.pin_change.clone(),
             self.lock.clone(),
@@ -449,12 +455,13 @@ pub async fn serve_with_extras(
         service.auth_deadline = deadline;
     }
     service.updates = Some(sender);
+    let callers = service.callers.clone();
     let connection = builder
         .name(AGENT_BUS_NAME)
         .serve_at(AGENT_OBJECT_PATH, service)
         .build()
         .await?;
-    watch_departures(&connection).await?;
+    watch_departures(&connection, callers).await?;
     apply_updates(&connection, receiver)?;
     Ok(connection)
 }
@@ -528,8 +535,10 @@ pub async fn bus_alive(connection: &Connection, within: std::time::Duration) -> 
 /// Asks the bus for `NameOwnerChanged` and, for every unique name that loses its owner, removes
 /// the prompts that connection opened and its subscriptions
 /// (`a_prompt_is_removed_when_its_opener_leaves_the_bus`). The leaving connection is the first
-/// argument of the signal; the sender of the signal is the bus itself.
-async fn watch_departures(connection: &Connection) -> zbus::Result<()> {
+/// argument of the signal; the sender of the signal is the bus itself. The connection's entry in
+/// `callers` goes first, without waiting for the interface
+/// (`cached_credentials_are_dropped_when_the_peer_leaves`).
+async fn watch_departures(connection: &Connection, callers: CallerCache) -> zbus::Result<()> {
     let bus = fdo::DBusProxy::new(connection).await?;
     let mut changes = bus.receive_name_owner_changed().await?;
     let connection = connection.clone();
@@ -543,6 +552,7 @@ async fn watch_departures(connection: &Connection) -> zbus::Result<()> {
                     let Ok(args) = change.args() else { continue };
                     let name = args.name().as_str();
                     if name.starts_with(':') && args.new_owner().is_none() {
+                        callers.evict(name);
                         if let Ok(service) = connection
                             .object_server()
                             .interface::<_, AgentService>(AGENT_OBJECT_PATH)
@@ -567,46 +577,53 @@ async fn watch_departures(connection: &Connection) -> zbus::Result<()> {
 
 /// The caller as the bus describes it: the uid of the sender's connection, or none when there is
 /// no sender or the bus does not answer, and the sender's unique bus name from the message header
-/// (the bus daemon sets it; the caller cannot).
-async fn caller_of(connection: &Connection, sender: Option<&UniqueName<'_>>) -> Caller {
-    let Some(sender) = sender else {
-        return Caller {
-            uid: None,
-            peer: None,
-        };
-    };
-    let peer = PeerName::new(sender.as_str());
-    let Ok(bus) = fdo::DBusProxy::new(connection).await else {
-        return Caller { uid: None, peer };
-    };
-    let credentials = bus
-        .get_connection_credentials(BusName::from(sender.clone()))
-        .await;
-    Caller {
-        uid: credentials.ok().and_then(|c| c.unix_user_id()),
-        peer,
-    }
+/// (the bus daemon sets it; the caller cannot). The uid comes from `callers` once the bus has
+/// given it for this connection.
+async fn caller_of(
+    connection: &Connection,
+    sender: Option<&UniqueName<'_>>,
+    callers: &CallerCache,
+) -> Caller {
+    caller_and_process(connection, sender, callers).await.0
 }
 
-/// The caller as [`caller_of`] finds it, and its process id as the bus reports it. The process id
-/// is looked up only where it is needed (`ExpectPin`), and is `None` when the bus cannot give it.
+/// The caller as [`caller_of`] finds it, and its process id as the bus reports it, or `None` when
+/// the bus cannot give it. Both come from one `GetConnectionCredentials` call per connection.
 async fn caller_and_process(
     connection: &Connection,
     sender: Option<&UniqueName<'_>>,
+    callers: &CallerCache,
 ) -> (Caller, Option<u32>) {
-    let caller = caller_of(connection, sender).await;
     let Some(sender) = sender else {
-        return (caller, None);
+        return (
+            Caller {
+                uid: None,
+                peer: None,
+            },
+            None,
+        );
     };
-    let Ok(bus) = fdo::DBusProxy::new(connection).await else {
-        return (caller, None);
-    };
-    let process = bus
-        .get_connection_credentials(BusName::from(sender.clone()))
-        .await
-        .ok()
-        .and_then(|c| c.process_id());
-    (caller, process)
+    let peer = PeerName::new(sender.as_str());
+    let found = callers
+        .resolve(sender.as_str(), || async {
+            let bus = fdo::DBusProxy::new(connection).await.ok()?;
+            let credentials = bus
+                .get_connection_credentials(BusName::from(sender.clone()))
+                .await
+                .ok()?;
+            Some(Credentials {
+                uid: credentials.unix_user_id()?,
+                pid: credentials.process_id(),
+            })
+        })
+        .await;
+    (
+        Caller {
+            uid: found.map(|c| c.uid),
+            peer,
+        },
+        found.and_then(|c| c.pid),
+    )
 }
 
 /// The errors of the Agent's interface, under `io.github.LinuxHello.Error` (ADR-0014, amendment
@@ -737,7 +754,7 @@ impl AgentService {
             -1 => None,
             uid => Some(u32::try_from(uid).map_err(|_| to_bus(ApiError::InvalidArgument))?),
         };
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let opener = header
             .sender()
             .ok_or_else(|| to_bus(ApiError::Denied))?
@@ -761,7 +778,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let values: Vec<&str> = values.iter().map(String::as_str).collect();
         let result = self.api.report_state(caller, prompt_id, signal, &values);
         self.flush(connection).await;
@@ -779,7 +796,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(Vec<String>, Vec<String>, String, String, String, u32), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let reply = self.api.get_state(caller, prompt_id).map_err(to_bus)?;
         Ok((
             reply.methods,
@@ -812,7 +829,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let sender = header
             .sender()
             .ok_or_else(|| to_bus(ApiError::Denied))?
@@ -829,7 +846,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let sender = header
             .sender()
             .ok_or_else(|| to_bus(ApiError::Denied))?
@@ -848,7 +865,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let sender = header
             .sender()
             .ok_or_else(|| to_bus(ApiError::Denied))?
@@ -867,7 +884,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let result = self.api.close_prompt(caller, prompt_id);
         self.flush(connection).await;
         result.map_err(to_bus)
@@ -879,7 +896,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<String, AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.get_user_policy(caller).map_err(to_bus)
     }
 
@@ -895,7 +912,8 @@ impl AgentService {
         self.tick(connection).await;
         // The process id is the bus daemon's word about the caller, not the caller's own: it is what
         // logind is asked about when the context needs a seat.
-        let (caller, process) = caller_and_process(connection, header.sender()).await;
+        let (caller, process) =
+            caller_and_process(connection, header.sender(), &self.callers).await;
         let start = self
             .api
             .begin_authentication(caller, prompt_id, context)
@@ -986,7 +1004,8 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        let (caller, process) = caller_and_process(connection, header.sender()).await;
+        let (caller, process) =
+            caller_and_process(connection, header.sender(), &self.callers).await;
         self.api
             .expect_pin(caller, process, prompt_id, self.pin_socket.as_deref())
             .map_err(to_bus)
@@ -999,7 +1018,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<String>, AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let (fingerprints, username) = self.fingerprints_of(&caller)?;
         fingerprints
             .fprintd
@@ -1024,7 +1043,7 @@ impl AgentService {
         if !FINGERS.contains(&finger) {
             return Err(to_bus(ApiError::InvalidArgument));
         }
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let (fingerprints, username) = self.fingerprints_of(&caller)?;
         let (Some(pin_change), Some(lock), Some(updates)) = (
             self.pin_change.clone(),
@@ -1107,7 +1126,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         let (Some(pin_change), Some(lock), Some(updates)) = (
             self.pin_change.clone(),
             self.lock.clone(),
@@ -1174,7 +1193,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         if !FINGERS.contains(&finger) {
             return Err(to_bus(ApiError::InvalidArgument));
         }
@@ -1193,7 +1212,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(bool, u64), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.get_pin_state(caller).map_err(to_bus)
     }
 
@@ -1203,7 +1222,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.get_status(caller).map_err(to_bus)
     }
 
@@ -1216,7 +1235,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api
             .get_prompt_status(caller, prompt_id, context)
             .map_err(to_bus)
@@ -1228,7 +1247,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String, String)>, AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.get_status_details(caller).map_err(to_bus)
     }
 
@@ -1239,7 +1258,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(String, Vec<String>), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.get_effective_policy(caller).map_err(to_bus)
     }
 
@@ -1250,7 +1269,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(u32, u32, Vec<String>, Vec<String>), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api
             .get_pin_rules(caller)
             .map(|r| (r.min_length, r.max_length, r.required, r.disallowed))
@@ -1264,7 +1283,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        let caller = caller_of(connection, header.sender()).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api.set_user_policy(caller, text).map_err(to_bus)
     }
 }
