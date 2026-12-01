@@ -11,12 +11,12 @@
 //!
 //! C4 component: `tpmProviderApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod watchdog;
 
@@ -26,8 +26,47 @@ use crate::wire::{
     Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
-/// How long a client may take to send its request: a slow or silent one is dropped.
+/// How long a client may take to send its whole request: a slow or silent one is dropped. It is a
+/// limit on the request, not on each read, so a client that sends a byte now and then cannot hold
+/// the provider's only thread (`a_client_that_trickles_its_request_is_dropped_at_the_limit`,
+/// review finding R-29, #371).
 const CLIENT_LIMIT: Duration = Duration::from_secs(2);
+
+/// A stream read against one deadline: before each read the time left becomes the read timeout,
+/// and once none is left the read fails with `TimedOut`.
+struct Deadline<'a> {
+    /// The client's connection.
+    stream: &'a UnixStream,
+    /// When the request must have arrived.
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
+}
+
+/// Reads one request frame from `stream`, all of it within `limit`.
+///
+/// # Errors
+///
+/// The I/O error of the stream, `TimedOut` or `WouldBlock` when the limit is reached.
+fn read_request(
+    stream: &UnixStream,
+    limit: Duration,
+) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    read_frame(&mut Deadline {
+        stream,
+        until: Instant::now() + limit,
+    })
+}
 
 /// How many requests in a row the TPM may fail before the provider gives up and exits, so that its
 /// unit starts it again with a new connection and a new primary (review finding R-29, #371). A
@@ -164,13 +203,10 @@ impl Server {
     /// Handles one connection: the user, the request, the TPM, the answer.
     fn handle(&mut self, mut stream: UnixStream) {
         let Some(uid) = peer_uid(&stream) else { return };
-        if uid != self.agent_uid
-            || stream.set_read_timeout(Some(CLIENT_LIMIT)).is_err()
-            || stream.set_write_timeout(Some(CLIENT_LIMIT)).is_err()
-        {
+        if uid != self.agent_uid || stream.set_write_timeout(Some(CLIENT_LIMIT)).is_err() {
             return;
         }
-        let Ok(Some(body)) = read_frame(&mut stream) else {
+        let Ok(Some(body)) = read_request(&stream, CLIENT_LIMIT) else {
             return;
         };
         let Some(request) = decode_request(&body) else {
@@ -305,7 +341,58 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ids_of, Health, MAX_FAILURES_IN_A_ROW};
+    use super::{ids_of, read_request, Health, MAX_FAILURES_IN_A_ROW};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    /// R-29, #371: a client that sends a byte well within each read's time, but never the whole
+    /// request in time, is dropped when the limit for the whole request is reached.
+    #[test]
+    fn a_client_that_trickles_its_request_is_dropped_at_the_limit() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let trickle = std::thread::spawn(move || {
+            // A frame of 64 bytes, announced, then one byte every 100 ms: 6.4 s in all.
+            let _ = client.write_all(&64_u32.to_be_bytes());
+            for _ in 0..64 {
+                std::thread::sleep(Duration::from_millis(100));
+                if client.write_all(&[0]).is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        let read = read_request(&server, Duration::from_millis(500));
+        let took = started.elapsed();
+        assert!(
+            read.is_err(),
+            "the request did not arrive in time: {read:?}"
+        );
+        assert!(
+            took < Duration::from_millis(900),
+            "dropped at the limit, not after {took:?}"
+        );
+        drop(server);
+        trickle.join().unwrap();
+    }
+
+    /// A request that arrives within the limit is read whole, even in several pieces.
+    #[test]
+    fn a_request_sent_in_pieces_within_the_limit_is_read() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            client.write_all(&3_u32.to_be_bytes()).unwrap();
+            for b in [1_u8, 2, 3] {
+                std::thread::sleep(Duration::from_millis(20));
+                client.write_all(&[b]).unwrap();
+            }
+        });
+        let body = read_request(&server, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&body[..], &[1, 2, 3]);
+        sender.join().unwrap();
+    }
 
     #[test]
     fn a_run_of_failures_ends_the_provider_and_an_answer_ends_the_run() {
