@@ -4,7 +4,9 @@
 //! credentials (`GetConnectionCredentials`), once per connection ([`credentials`]), and passes the
 //! uid it got, or none, to the request layer; it never takes a uid from a message. A subscriber is the calling connection
 //! itself, named by its unique bus name from the message header, so nobody can subscribe
-//! someone else. Notifications are sent as unicast signals to exactly the peers the request layer
+//! someone else. Every member takes the interface as shared; the state is behind a lock of the
+//! Agent's own that no member holds while it waits (on the bus, fprintd or logind), so one slow
+//! call holds up no other (R-20, #362). Notifications are sent as unicast signals to exactly the peers the request layer
 //! names; the Agent emits no broadcast signal.
 //!
 //! The members are the Rust method names in PascalCase: `OpenPrompt`, `ReportState`, `GetState`,
@@ -27,7 +29,7 @@ use std::time::Instant;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zbus::fdo;
 use zbus::message::Header;
@@ -99,7 +101,7 @@ impl Reporter for ChannelReporter {
 /// The Agent's state API as a D-Bus object.
 pub struct AgentService {
     /// The request layer that decides every call.
-    api: Api,
+    api: Mutex<Api>,
     /// When the service was made: the origin of the time the store's prompts are aged by.
     started: Instant,
     /// The PIN socket that `ExpectPin` announces a PIN to, when the Agent has one.
@@ -145,7 +147,7 @@ impl AgentService {
     /// A service over an empty state store with the given settings.
     pub fn new(config: Config) -> Self {
         Self {
-            api: Api::new(config),
+            api: Mutex::new(Api::new(config)),
             started: Instant::now(),
             pin_socket: None,
             pin_change: None,
@@ -172,11 +174,21 @@ impl AgentService {
         Ok((fingerprints, username))
     }
 
+    /// The request layer and its state. The Agent's own lock, not the bus interface's: it is held
+    /// only while the state is read or changed, never while the Agent waits on the bus, a sensor or
+    /// fprintd, so a slow call holds up no other call (`a_slow_fprintd_does_not_hold_up_other_calls`,
+    /// R-20, #362). A panic while it was held is a panic in the request layer, which changes the
+    /// state only by whole steps; the state is used as it is.
+    fn api(&self) -> MutexGuard<'_, Api> {
+        self.api.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Sends the `Closed` signal for every prompt that closed since the last call, to the peers
     /// that were subscribed to it and to nobody else.
-    async fn flush(&mut self, connection: &Connection) {
-        for note in self.api.take_closures() {
-            send(connection, &note).await;
+    async fn flush(&self, connection: &Connection) {
+        let notes = self.api().take_closures();
+        for note in &notes {
+            send(connection, note).await;
         }
     }
 
@@ -184,8 +196,8 @@ impl AgentService {
     /// long, before a call changes state, and tells their subscribers at once: a prompt closed
     /// here is never left unannounced until some later call flushes
     /// (`a_stale_prompt_closed_by_any_state_changing_call_is_announced_at_once`, R-20, #362).
-    async fn tick(&mut self, connection: &Connection) {
-        self.api.advance(self.started.elapsed());
+    async fn tick(&self, connection: &Connection) {
+        self.api().advance(self.started.elapsed());
         self.flush(connection).await;
     }
 
@@ -202,9 +214,11 @@ impl AgentService {
         audit: Audit,
     ) -> Self {
         Self {
-            api: Api::new(config)
-                .with_user_policy_store(user_policies)
-                .with_audit(audit),
+            api: Mutex::new(
+                Api::new(config)
+                    .with_user_policy_store(user_policies)
+                    .with_audit(audit),
+            ),
             started: Instant::now(),
             pin_socket: None,
             pin_change: None,
@@ -224,7 +238,12 @@ impl AgentService {
     pub fn with_pin_lock(self, pin_lock: Option<Arc<PinLockService>>) -> Self {
         Self {
             lock: pin_lock.clone(),
-            api: self.api.with_shared_pin_lock(pin_lock),
+            api: Mutex::new(
+                self.api
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .with_shared_pin_lock(pin_lock),
+            ),
             ..self
         }
     }
@@ -234,7 +253,7 @@ impl AgentService {
     /// the prompt does not stay "running" and the Agent does not panic (R-05, #348;
     /// refusing a thread is not provoked by a test).
     fn spawn_job(
-        &mut self,
+        &self,
         prompt: &PromptId,
         opener: u32,
         work: impl FnOnce() + Send + 'static,
@@ -251,8 +270,8 @@ impl AgentService {
     /// Ends a job that could not be given a wait for its prompt, because that prompt already has
     /// one: the prompt must not stay "running" (the way `Authenticate` ends without an updates
     /// channel), and the caller is told the service cannot do it now.
-    fn end_unwaited(&mut self, prompt: &PromptId, opener: u32) -> AgentError {
-        self.api.agent_report(
+    fn end_unwaited(&self, prompt: &PromptId, opener: u32) -> AgentError {
+        self.api().agent_report(
             opener,
             prompt,
             Update::Result(Outcome::new(PromptResult::Failure)),
@@ -262,7 +281,7 @@ impl AgentService {
 
     /// Starts the job of `SetPin` or `ChangePin` on a thread of its own.
     async fn start_pin_job(
-        &mut self,
+        &self,
         prompt_id: &str,
         change: bool,
         header: &Header<'_>,
@@ -281,7 +300,7 @@ impl AgentService {
             .uid
             .is_some_and(|uid| pin_change.enrolment.has_pin(uid));
         let start = self
-            .api
+            .api()
             .begin_pin_change(caller, prompt_id, change, has_pin)
             .map_err(to_bus)?;
         // Registered before the call returns, so that a PIN sent right after it is not lost. It
@@ -447,7 +466,13 @@ pub async fn serve_with_extras(
     service.fingerprints = extras.fingerprints;
     service.polkit = extras.polkit;
     service.session_probe = extras.session_probe;
-    service.api = service.api.with_key_probe(extras.key_probe);
+    service.api = Mutex::new(
+        service
+            .api
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .with_key_probe(extras.key_probe),
+    );
     if let Some(methods) = extras.methods {
         service.methods = methods;
     }
@@ -487,13 +512,9 @@ fn apply_updates(
                         continue;
                     };
                     let notes = {
-                        let mut service = service.get_mut().await;
-                        service.api.job_report(
-                            report.uid,
-                            &report.prompt,
-                            report.generation,
-                            report.update,
-                        )
+                        let service = service.get().await;
+                        let mut api = service.api();
+                        api.job_report(report.uid, &report.prompt, report.generation, report.update)
                     };
                     for note in &notes {
                         send(&connection, note).await;
@@ -508,7 +529,7 @@ fn apply_updates(
 /// Whether the Agent's bus loop answers: a `GetCapabilities` call to its own name goes through the
 /// bus daemon and back into the object server and the Agent's interface, and must be answered
 /// within `within`. The watchdog pings the service manager only after this returns true, so a hung
-/// loop, or a handler that holds the interface, is a missed ping
+/// loop, a handler that holds the interface, or one that holds the Agent's state, is a missed ping
 /// (`a_bus_loop_that_answers_is_alive_and_an_absent_one_is_not`,
 /// `a_bus_loop_whose_interface_is_held_is_not_alive`, R-20, #362). `Peer.Ping` would not do:
 /// zbus answers it without the interface.
@@ -559,9 +580,10 @@ async fn watch_departures(connection: &Connection, callers: CallerCache) -> zbus
                             .await
                         {
                             let notes = {
-                                let mut service = service.get_mut().await;
-                                service.api.peer_left(name);
-                                service.api.take_closures()
+                                let service = service.get().await;
+                                let mut api = service.api();
+                                api.peer_left(name);
+                                api.take_closures()
                             };
                             for note in &notes {
                                 send(&connection, note).await;
@@ -743,7 +765,7 @@ impl AgentService {
     /// Opens a prompt owned by the caller. `subject_uid` is the uid being authenticated, or -1
     /// when it is not known yet.
     async fn open_prompt(
-        &mut self,
+        &self,
         prompt_id: &str,
         subject_uid: i64,
         #[zbus(header)] header: Header<'_>,
@@ -761,7 +783,7 @@ impl AgentService {
             .as_str()
             .to_string();
         let result = self
-            .api
+            .api()
             .open_prompt_from(caller, &opener, prompt_id, subject);
         self.flush(connection).await;
         result.map_err(to_bus)
@@ -770,7 +792,7 @@ impl AgentService {
     /// Changes one part of a prompt's state and signals the subscribed peers. `signal` is one
     /// of `MethodsAvailable`, `ActiveMethods`, `State` and `Result`.
     async fn report_state(
-        &mut self,
+        &self,
         prompt_id: &str,
         signal: &str,
         values: Vec<String>,
@@ -780,7 +802,7 @@ impl AgentService {
         self.tick(connection).await;
         let caller = caller_of(connection, header.sender(), &self.callers).await;
         let values: Vec<&str> = values.iter().map(String::as_str).collect();
-        let result = self.api.report_state(caller, prompt_id, signal, &values);
+        let result = self.api().report_state(caller, prompt_id, signal, &values);
         self.flush(connection).await;
         for note in &result.map_err(to_bus)? {
             send(connection, note).await;
@@ -797,7 +819,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(Vec<String>, Vec<String>, String, String, String, u32), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        let reply = self.api.get_state(caller, prompt_id).map_err(to_bus)?;
+        let reply = self.api().get_state(caller, prompt_id).map_err(to_bus)?;
         Ok((
             reply.methods,
             reply.active,
@@ -811,7 +833,11 @@ impl AgentService {
     /// Returns the version of the interface and the names of the optional members this Agent
     /// supports, so that a client can tell what it may use. Any user may ask; the answer is the
     /// same for everyone and says nothing about a prompt, a user or a file.
+    ///
+    /// The watchdog calls it to learn that the Agent answers ([`bus_alive`]), so it takes the
+    /// state's lock for a moment: an Agent stuck while holding its state misses the ping.
     async fn get_capabilities(&self) -> (u32, Vec<String>) {
+        drop(self.api());
         (
             INTERFACE_VERSION,
             CAPABILITIES
@@ -825,7 +851,7 @@ impl AgentService {
     /// starts: its own user's, and for a prompt host root's login prompts (ADR-0014, amendment of
     /// 2026-11-22).
     async fn watch_prompts(
-        &mut self,
+        &self,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
@@ -835,12 +861,12 @@ impl AgentService {
             .ok_or_else(|| to_bus(ApiError::Denied))?
             .as_str()
             .to_string();
-        self.api.watch_prompts(caller, &sender).map_err(to_bus)
+        self.api().watch_prompts(caller, &sender).map_err(to_bus)
     }
 
     /// Subscribes the calling connection to the prompt's signals.
     async fn subscribe(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
@@ -852,14 +878,14 @@ impl AgentService {
             .ok_or_else(|| to_bus(ApiError::Denied))?
             .as_str()
             .to_string();
-        let result = self.api.subscribe(caller, &sender, prompt_id);
+        let result = self.api().subscribe(caller, &sender, prompt_id);
         self.flush(connection).await;
         result.map_err(to_bus)
     }
 
     /// Stops the signals of the prompt to the calling connection.
     async fn unsubscribe(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
@@ -871,21 +897,21 @@ impl AgentService {
             .ok_or_else(|| to_bus(ApiError::Denied))?
             .as_str()
             .to_string();
-        let result = self.api.unsubscribe(caller, &sender, prompt_id);
+        let result = self.api().unsubscribe(caller, &sender, prompt_id);
         self.flush(connection).await;
         result.map_err(to_bus)
     }
 
     /// Closes a prompt opened by the caller.
     async fn close_prompt(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         self.tick(connection).await;
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        let result = self.api.close_prompt(caller, prompt_id);
+        let result = self.api().close_prompt(caller, prompt_id);
         self.flush(connection).await;
         result.map_err(to_bus)
     }
@@ -897,13 +923,13 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<String, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.get_user_policy(caller).map_err(to_bus)
+        self.api().get_user_policy(caller).map_err(to_bus)
     }
 
     /// Starts the authentication of a prompt for a context: the Agent runs the methods the
     /// context allows and reports by the signals and `GetState`. Returns at once.
     async fn authenticate(
-        &mut self,
+        &self,
         prompt_id: &str,
         context: &str,
         #[zbus(header)] header: Header<'_>,
@@ -915,17 +941,17 @@ impl AgentService {
         let (caller, process) =
             caller_and_process(connection, header.sender(), &self.callers).await;
         let start = self
-            .api
+            .api()
             .begin_authentication(caller, prompt_id, context)
             .map_err(to_bus)?;
-        for note in &self
-            .api
-            .started_notes(start.opener_uid, &start.prompt, context)
-        {
+        let notes = self
+            .api()
+            .started_notes(start.opener_uid, &start.prompt, context);
+        for note in &notes {
             send(connection, note).await;
         }
         let Some(updates) = self.updates.clone() else {
-            self.api.agent_report(
+            self.api().agent_report(
                 start.opener_uid,
                 &start.prompt,
                 Update::Result(Outcome::new(PromptResult::Failure)),
@@ -940,11 +966,11 @@ impl AgentService {
         let methods = (self.methods)(start.subject, &target);
         let deadline = self.auth_deadline;
         let (prompt, opener) = (start.prompt.clone(), start.opener_uid);
-        // Asked on the job's thread, never here under the interface lock: logind may be slow.
+        // Asked on the job's thread, never here: logind may be slow.
         let seat_check = needs_local_seat(context)
             .then(|| self.session_probe.clone())
             .flatten()
-            .map(|probe| (probe, self.api.audit_handle()));
+            .map(|probe| (probe, self.api().audit_handle()));
         self.spawn_job(&prompt, opener, move || {
             let mut methods = methods;
             if let Some((probe, audit)) = seat_check {
@@ -975,7 +1001,7 @@ impl AgentService {
     /// reports the outcome as the prompt's `Result`. Returns at once (ADR-0021, amendment
     /// 2026-11-20).
     async fn set_pin(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
@@ -987,7 +1013,7 @@ impl AgentService {
     /// Starts changing the caller's PIN: the Agent waits for the current PIN and then the new one
     /// on the PIN socket and reports the outcome as the prompt's `Result`. Returns at once.
     async fn change_pin(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
@@ -1006,7 +1032,7 @@ impl AgentService {
     ) -> Result<(), AgentError> {
         let (caller, process) =
             caller_and_process(connection, header.sender(), &self.callers).await;
-        self.api
+        self.api()
             .expect_pin(caller, process, prompt_id, self.pin_socket.as_deref())
             .map_err(to_bus)
     }
@@ -1033,7 +1059,7 @@ impl AgentService {
     /// and the end is `Result`. Returns at once. Without a PIN set it is `InvalidArgument`
     /// (ADR-0027, points 2 and 4).
     async fn enrol_fingerprint(
-        &mut self,
+        &self,
         prompt_id: &str,
         finger: &str,
         #[zbus(header)] header: Header<'_>,
@@ -1056,12 +1082,14 @@ impl AgentService {
             .uid
             .is_some_and(|uid| pin_change.enrolment.has_pin(uid));
         // The same checks as `ChangePin`: the caller's own prompt, a PIN set, one job at a time.
-        let start = self
-            .api
-            .begin_pin_change(caller, prompt_id, true, has_pin)
-            .map_err(to_bus)?;
-        self.api
-            .set_job_action(start.opener_uid, &start.prompt, Action::Enrolment);
+        let start = {
+            let mut api = self.api();
+            let start = api
+                .begin_pin_change(caller, prompt_id, true, has_pin)
+                .map_err(to_bus)?;
+            api.set_job_action(start.opener_uid, &start.prompt, Action::Enrolment);
+            start
+        };
         // Registered before the call returns, so that a PIN sent right after it is not lost. It
         // waits for the PINs announced for this prompt and for no other (P-46).
         let Some(wait) = pin_change.inbox.wait_for_prompt(PinTarget {
@@ -1120,7 +1148,7 @@ impl AgentService {
     /// root key in it are deleted and the count of wrong PINs is cleared; the policy layer, the
     /// fingers and the face stay. Returns at once; the end is the `Result` signal.
     async fn reset(
-        &mut self,
+        &self,
         prompt_id: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
@@ -1139,7 +1167,7 @@ impl AgentService {
             .ok_or_else(|| to_bus(ApiError::Denied))?
             .as_str()
             .to_string();
-        let start = self.api.begin_reset(caller, prompt_id).map_err(to_bus)?;
+        let start = self.api().begin_reset(caller, prompt_id).map_err(to_bus)?;
         let polkit = self.polkit.clone();
         std::thread::spawn(move || {
             let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -1213,7 +1241,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(bool, u64), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.get_pin_state(caller).map_err(to_bus)
+        self.api().get_pin_state(caller).map_err(to_bus)
     }
 
     /// Returns the conditions that affect the caller, each as code, severity and sentence.
@@ -1223,7 +1251,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.get_status(caller).map_err(to_bus)
+        self.api().get_status(caller).map_err(to_bus)
     }
 
     /// Returns the conditions of the prompt's user that may be shown at the prompt in `context`,
@@ -1236,7 +1264,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api
+        self.api()
             .get_prompt_status(caller, prompt_id, context)
             .map_err(to_bus)
     }
@@ -1248,7 +1276,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.get_status_details(caller).map_err(to_bus)
+        self.api().get_status_details(caller).map_err(to_bus)
     }
 
     /// Returns the policy that applies to the caller as TOML text, and the paths an
@@ -1259,7 +1287,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(String, Vec<String>), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.get_effective_policy(caller).map_err(to_bus)
+        self.api().get_effective_policy(caller).map_err(to_bus)
     }
 
     /// Returns the shortest and longest PIN, and the character classes that are required and
@@ -1270,7 +1298,7 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(u32, u32, Vec<String>, Vec<String>), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api
+        self.api()
             .get_pin_rules(caller)
             .map(|r| (r.min_length, r.max_length, r.required, r.disallowed))
             .map_err(to_bus)
@@ -1278,12 +1306,12 @@ impl AgentService {
 
     /// Replaces the caller's user policy with the provided TOML text.
     async fn set_user_policy(
-        &mut self,
+        &self,
         text: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api.set_user_policy(caller, text).map_err(to_bus)
+        self.api().set_user_policy(caller, text).map_err(to_bus)
     }
 }

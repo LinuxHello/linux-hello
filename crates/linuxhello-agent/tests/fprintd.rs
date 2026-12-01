@@ -7,7 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{call, connect, is_error, my_uid, run, Daemon};
+use common::{call, connect, is_error, my_uid, pid, run, Daemon};
 use linuxhello_agent::bus::{serve_with_extras, Extras, Fingerprints};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::{PinVerifier, VerifyError};
@@ -90,6 +90,7 @@ impl Device {
 impl Device {
     async fn list_enrolled_fingers(&self, username: String) -> Result<Vec<String>, FprintError> {
         self.log.push(format!("ListEnrolledFingers {username}"));
+        self.maybe_hang("ListEnrolledFingers").await;
         if self.enrolled.is_empty() {
             Err(FprintError::NoEnrolledPrints("no prints".into()))
         } else {
@@ -494,6 +495,44 @@ fn a_caller_lists_and_deletes_only_its_own_fingers() {
                 "DeleteEnrolledFinger right-index-finger".to_string(),
                 "Release".to_string()
             ]
+        );
+    });
+}
+
+/// R-20, #362: a finger call that waits on a slow `fprintd` holds up nobody else's call. Another
+/// connection opens a prompt, which changes the Agent's state, while `ListFingerprints` waits.
+#[test]
+fn a_slow_fprintd_does_not_hold_up_other_calls() {
+    let daemon = Daemon::start();
+    run(async {
+        let mut setup = Setup::with(vec![]);
+        setup.hang = vec!["ListEnrolledFingers"];
+        let (_fprintd, _log) = fake_fprintd(&daemon, setup).await;
+        let _agent = agent_with_fingerprints(&daemon).await;
+        let (lister, opener) = (connect(&daemon).await, connect(&daemon).await);
+        let list = call(&lister, "ListFingerprints", &());
+        let other = async {
+            // Let the list call reach the fake and wait there.
+            async_io::Timer::after(Duration::from_millis(300)).await;
+            let started = std::time::Instant::now();
+            call(
+                &opener,
+                "OpenPrompt",
+                &(pid("p1").as_str(), i64::from(my_uid())),
+            )
+            .await
+            .expect("open the prompt");
+            started.elapsed()
+        };
+        let (listed, took) = futures_lite::future::zip(list, other).await;
+        assert!(
+            took < Duration::from_secs(1),
+            "OpenPrompt waited {took:?} for the finger call"
+        );
+        // The finger call itself ends at its own limit, as unavailable.
+        assert!(
+            is_error(&listed, "io.github.LinuxHello.Error.Unavailable"),
+            "{listed:?}"
         );
     });
 }
