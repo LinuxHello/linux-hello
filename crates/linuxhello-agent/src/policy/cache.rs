@@ -5,18 +5,28 @@
 //! every admin file and the user's file, and merges them. With it, [`load`](crate::policy::load::load)
 //! runs once per user and again only when something it read may have changed:
 //!
-//! - **The admin layers** are watched with inotify, the kernel's notice of changes to a directory:
-//!   the admin directory (a file written, created, renamed in or out, deleted, or its owner or
-//!   mode changed) and its parent (the admin directory replaced, or its own owner or mode
-//!   changed). Any notice drops every entry. The notices are read, without blocking, at the start
-//!   of each query, and the kernel queues a notice before the change it reports returns to the
-//!   program that made it, so a change made before a query is always seen by that query; no
-//!   thread is needed and there is no moment when a stale answer is given.
+//! - **The admin layers** are watched with inotify, the kernel's notice of changes to files and
+//!   directories: the admin directory (a file written, created, renamed in or out, deleted, or its
+//!   owner or mode changed), its parent (the admin directory replaced, or its own owner or mode
+//!   changed), and every file in the admin directory by its inode, so that a file written through a
+//!   hard link elsewhere is seen too (`an_admin_file_written_through_a_hard_link_elsewhere_is_read_again`).
+//!   Any notice drops every entry. The notices are read, without blocking, at the start of each
+//!   query, and the kernel queues a notice before the change it reports returns to the program
+//!   that made it, so a change made before a query is always seen by that query; no thread is
+//!   needed and there is no moment when a stale answer is given.
+//! - **The admin directory and its parent** are also looked up by path on every query: when either
+//!   is no longer the directory that was watched (a link to it retargeted, a directory renamed in
+//!   its place), the watches no longer cover what `load` reads, and the cache turns off
+//!   (`a_retargeted_admin_directory_turns_the_cache_off`).
 //! - **The user's layer** is checked with one `lstat` of the file per query: an entry is used only
 //!   while the file's device, inode, size, mode, owner and change and modification times are what
 //!   they were before it was read, or the file is still absent. The Agent writes a layer by
 //!   renaming a new file into place, which gives it a new inode; `linuxhello-ctl policy reset`
 //!   removes it. The store also drops the user's entry after every write.
+//!
+//! Only an effective policy is kept. A PIN-only answer may come from a passing failure (the
+//! process out of file descriptors, a file being replaced), so it is loaded again on every query,
+//! as without the cache (`a_pin_only_answer_is_not_kept`).
 //!
 //! The property: a cached answer is always the answer `load` would give now. Anything the cache
 //! cannot vouch for is read again: a notice that watches were lost (the queue overflowed, a
@@ -40,7 +50,7 @@ use std::io::ErrorKind;
 use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -87,11 +97,17 @@ fn stamp_of(path: &Path) -> Result<Option<Stamp>, ()> {
     }
 }
 
+/// The device and inode of the directory `path` names, following links as `load` does; `None`
+/// when it cannot be examined.
+fn identity_of(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
 /// One user's cached answer.
 struct Entry {
     /// The user's layer as it was before the answer was loaded; `None` when it was absent.
     stamp: Option<Stamp>,
-    /// The answer of `load`.
+    /// The answer of `load`, always an effective policy.
     policy: Arc<Policy>,
 }
 
@@ -105,22 +121,37 @@ struct State {
     entries: HashMap<u32, Entry>,
 }
 
+/// A watched directory: its path, what the path named when the watch was set up, and the watch.
+#[derive(Debug)]
+struct Watched {
+    /// The path `load` uses.
+    path: PathBuf,
+    /// The device and inode the path named.
+    identity: (u64, u64),
+    /// The watch descriptor.
+    wd: i32,
+}
+
 /// The cache of effective policies for one admin directory, shared by every clone of the store.
 pub struct PolicyCache {
-    /// The inotify descriptor, non-blocking, watching the admin directory and its parent.
+    /// The inotify descriptor, non-blocking.
     watch: OwnedFd,
+    /// The admin directory and its parent.
+    directories: Vec<Watched>,
     /// The entries and whether the cache is on.
     state: Mutex<State>,
 }
 
 impl std::fmt::Debug for PolicyCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PolicyCache").finish_non_exhaustive()
+        f.debug_struct("PolicyCache")
+            .field("directories", &self.directories)
+            .finish_non_exhaustive()
     }
 }
 
 /// The changes of a watched directory that may change what `load` reads.
-const CHANGES: WatchFlags = WatchFlags::MODIFY
+const DIRECTORY_CHANGES: WatchFlags = WatchFlags::MODIFY
     .union(WatchFlags::ATTRIB)
     .union(WatchFlags::CLOSE_WRITE)
     .union(WatchFlags::CREATE)
@@ -131,24 +162,41 @@ const CHANGES: WatchFlags = WatchFlags::MODIFY
     .union(WatchFlags::MOVE_SELF)
     .union(WatchFlags::ONLYDIR);
 
-/// The notices after which the watches no longer cover what `load` reads.
-const LOST: ReadFlags = ReadFlags::QUEUE_OVERFLOW
-    .union(ReadFlags::IGNORED)
+/// The changes of an admin file's inode, by whatever name it was changed.
+const FILE_CHANGES: WatchFlags = WatchFlags::MODIFY
+    .union(WatchFlags::ATTRIB)
+    .union(WatchFlags::CLOSE_WRITE)
+    .union(WatchFlags::DELETE_SELF)
+    .union(WatchFlags::MOVE_SELF)
+    .union(WatchFlags::DONT_FOLLOW);
+
+/// The notices after which no watch can be trusted any more.
+const LOST_ALL: ReadFlags = ReadFlags::QUEUE_OVERFLOW.union(ReadFlags::UNMOUNT);
+
+/// The notices after which a directory's watch no longer covers it. For a file's watch they only
+/// mean the file is gone, which its directory reports as well.
+const LOST_DIRECTORY: ReadFlags = ReadFlags::IGNORED
     .union(ReadFlags::DELETE_SELF)
-    .union(ReadFlags::MOVE_SELF)
-    .union(ReadFlags::UNMOUNT);
+    .union(ReadFlags::MOVE_SELF);
 
 impl PolicyCache {
     /// A cache watching `admin_dir` and its parent, or `None` when either watch cannot be set up
     /// (`without_a_watcher_every_query_reads_the_files`): the caller then loads on every query.
     pub fn watching(admin_dir: &Path) -> Option<Self> {
         let watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
-        inotify::add_watch(&watch, admin_dir, CHANGES).ok()?;
+        let mut paths = vec![admin_dir.to_path_buf()];
         if let Some(parent) = admin_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            inotify::add_watch(&watch, parent, CHANGES).ok()?;
+            paths.push(parent.to_path_buf());
+        }
+        let mut directories = Vec::new();
+        for path in paths {
+            let wd = inotify::add_watch(&watch, &path, DIRECTORY_CHANGES).ok()?;
+            let identity = identity_of(&path)?;
+            directories.push(Watched { path, identity, wd });
         }
         Some(Self {
             watch,
+            directories,
             state: Mutex::new(State {
                 on: true,
                 generation: 0,
@@ -158,8 +206,8 @@ impl PolicyCache {
     }
 
     /// The effective policy of `uid`, whose layer is `user_file`: the cached answer when the cache
-    /// can vouch for it, otherwise the answer of `load_now`, kept when no admin notice arrived
-    /// while it ran.
+    /// can vouch for it, otherwise the answer of `load_now`, kept when it is an effective policy,
+    /// every admin file is watched and no admin notice arrived while it ran.
     pub fn get(&self, uid: u32, user_file: &Path, load_now: impl FnOnce() -> Policy) -> Policy {
         let Ok(stamp) = stamp_of(user_file) else {
             self.forget(uid);
@@ -167,7 +215,7 @@ impl PolicyCache {
         };
         let generation = {
             let mut state = self.lock();
-            self.read_notices(&mut state);
+            self.check(&mut state);
             if !state.on {
                 drop(state);
                 return load_now();
@@ -179,10 +227,16 @@ impl PolicyCache {
             }
             state.generation
         };
+        // Before the load, so that a change of a file after it was read is noticed.
+        let files_watched = self.watch_admin_files();
         let policy = load_now();
         let mut state = self.lock();
-        self.read_notices(&mut state);
-        if state.on && state.generation == generation {
+        self.check(&mut state);
+        let keep = state.on
+            && state.generation == generation
+            && files_watched
+            && matches!(policy, Policy::Effective(_));
+        if keep {
             let entry = Entry {
                 stamp,
                 policy: Arc::new(policy.clone()),
@@ -203,8 +257,40 @@ impl PolicyCache {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads every pending notice: any notice drops every entry; a lost watch, or a descriptor
-    /// that cannot be read, turns the cache off.
+    /// Watches the inode of every entry in the admin directory (without following a link; adding a
+    /// watch that exists only renews it). Returns false when the directory cannot be listed or a
+    /// watch cannot be added: an answer loaded then is not kept.
+    fn watch_admin_files(&self) -> bool {
+        let Some(admin) = self.directories.first() else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(&admin.path) else {
+            return false;
+        };
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                inotify::add_watch(&self.watch, entry.path(), FILE_CHANGES).is_ok()
+            })
+        })
+    }
+
+    /// Turns the cache off when the admin directory or its parent is no longer the directory that
+    /// is watched, then reads the pending notices.
+    fn check(&self, state: &mut State) {
+        if state.on
+            && self
+                .directories
+                .iter()
+                .any(|d| identity_of(&d.path) != Some(d.identity))
+        {
+            state.on = false;
+            state.entries.clear();
+        }
+        self.read_notices(state);
+    }
+
+    /// Reads every pending notice: any notice drops every entry; a lost watch of a directory, an
+    /// overflowed queue, or a descriptor that cannot be read turns the cache off.
     fn read_notices(&self, state: &mut State) {
         let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.watch, &mut buffer);
@@ -213,7 +299,10 @@ impl PolicyCache {
                 Ok(event) => {
                     state.generation = state.generation.wrapping_add(1);
                     state.entries.clear();
-                    if event.events().intersects(LOST) {
+                    let directory = self.directories.iter().any(|d| d.wd == event.wd());
+                    if event.events().intersects(LOST_ALL)
+                        || (directory && event.events().intersects(LOST_DIRECTORY))
+                    {
                         state.on = false;
                     }
                 }
@@ -238,14 +327,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// A layer that asks for PINs of at least eight characters.
-    const EIGHT: &str = "[pin]
-min_length = 8
-";
+    const EIGHT: &str = "[pin]\nmin_length = 8\n";
 
     /// A layer that asks for PINs of at least ten characters.
-    const TEN: &str = "[pin]
-min_length = 10
-";
+    const TEN: &str = "[pin]\nmin_length = 10\n";
 
     /// A root with `policy.d` holding `10-site.toml` with `admin`, owned by the test's user, and a
     /// store over it. Returns the root's guard, the admin directory and the store.
@@ -416,5 +501,54 @@ min_length = 10
                 assert_eq!(store.loads(), n, "{lose}: the cache stays off");
             }
         }
+    }
+
+    #[test]
+    fn an_admin_file_written_through_a_hard_link_elsewhere_is_read_again() {
+        let (_root, admin, store) = setup(EIGHT);
+        let elsewhere = private_tempdir();
+        let alias = elsewhere.path().join("alias.toml");
+        fs::hard_link(admin.join("10-site.toml"), &alias).unwrap();
+        assert_eq!(min_length(&store.policy_of(1000)), 8);
+        assert_eq!(min_length(&store.policy_of(1000)), 8);
+        // In place, through the other name: the admin directory hears nothing of it.
+        fs::write(&alias, TEN).unwrap();
+        assert_eq!(min_length(&store.policy_of(1000)), 10);
+        assert_eq!(store.policy_of(1000), fresh(&store, &admin, 1000));
+    }
+
+    #[test]
+    fn a_retargeted_admin_directory_turns_the_cache_off() {
+        let root = private_tempdir();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        for dir in [&first, &second] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            write_admin(dir, "10-site.toml", EIGHT);
+        }
+        let admin = root.path().join("policy.d");
+        std::os::unix::fs::symlink(&first, &admin).unwrap();
+        let owner = fs::metadata(&admin).unwrap().uid();
+        let store = UserPolicyStore::new(root.path().join("users")).with_admin_layer(&admin, owner);
+        assert_eq!(min_length(&store.policy_of(1000)), 8);
+        // The link swapped atomically to the other directory.
+        let staging = root.path().join("policy.d.new");
+        std::os::unix::fs::symlink(&second, &staging).unwrap();
+        fs::rename(&staging, &admin).unwrap();
+        assert_eq!(min_length(&store.policy_of(1000)), 8);
+        write_admin(&second, "10-site.toml", TEN);
+        assert_eq!(min_length(&store.policy_of(1000)), 10);
+        let loads = store.loads();
+        store.policy_of(1000);
+        assert_eq!(store.loads(), loads + 1, "the cache is off");
+    }
+
+    #[test]
+    fn a_pin_only_answer_is_not_kept() {
+        let (_root, _admin, store) = setup("not = a policy\n");
+        assert!(matches!(store.policy_of(1000), Policy::PinOnly(_)));
+        assert!(matches!(store.policy_of(1000), Policy::PinOnly(_)));
+        assert_eq!(store.loads(), 2);
     }
 }
