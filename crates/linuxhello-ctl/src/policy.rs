@@ -102,7 +102,7 @@ pub fn run(
 }
 
 /// Reports a failure on `path`.
-fn fail_with(path: &Path, err: &mut dyn Write, e: &io::Error) -> u8 {
+pub(crate) fn fail_with(path: &Path, err: &mut dyn Write, e: &io::Error) -> u8 {
     let _ = writeln!(
         err,
         "{}: {e} (run as root if this is a permission error)",
@@ -112,7 +112,7 @@ fn fail_with(path: &Path, err: &mut dyn Write, e: &io::Error) -> u8 {
 }
 
 /// The name of the layer in the user's directory.
-const LAYER_FILE: &str = "policy.toml";
+pub(crate) const LAYER_FILE: &str = "policy.toml";
 
 /// Opens `<root>/<uid>` for reading as a directory without following a link, relative to `root`,
 /// which is itself opened without following a link. The state directory belongs to the less
@@ -123,13 +123,37 @@ const LAYER_FILE: &str = "policy.toml";
 ///
 /// `NotFound` when there is no such directory; anything else when it is a link, not a directory,
 /// or cannot be opened.
-fn open_user_directory(root: &Path, uid: u32) -> io::Result<OwnedFd> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = rustix::fs::open(root, flags, Mode::empty())?;
+pub(crate) fn open_user_directory(root: &Path, uid: u32) -> io::Result<OwnedFd> {
+    open_user_directory_in(&open_state_root(root)?, uid)
+}
+
+/// The flags every directory of the state tree is opened with: for reading, as a directory, without
+/// following a link.
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Opens the state directory `root` itself, without following a link.
+///
+/// # Errors
+///
+/// `NotFound` when there is no such directory; anything else when it is a link, not a directory, or
+/// cannot be opened.
+pub(crate) fn open_state_root(root: &Path) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::open(root, DIRECTORY_FLAGS, Mode::empty())?)
+}
+
+/// Opens the directory of `uid` below the opened state directory `root`, without following a link.
+///
+/// # Errors
+///
+/// As [`open_user_directory`].
+pub(crate) fn open_user_directory_in(root: &OwnedFd, uid: u32) -> io::Result<OwnedFd> {
     Ok(rustix::fs::openat(
-        &root,
+        root,
         uid.to_string(),
-        flags,
+        DIRECTORY_FLAGS,
         Mode::empty(),
     )?)
 }

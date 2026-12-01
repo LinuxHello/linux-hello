@@ -49,6 +49,7 @@ Semantics: [policy-semantics.md](../architecture/policy-semantics.md). Tests liv
 | A duration too large to count in seconds makes a policy file unparseable | `overflowing_duration_makes_file_unparseable` |
 | A policy file of any content is parsed or refused; the parser never panics | Fuzz target `policy_parse` ([crates/linuxhello-agent/fuzz](../../crates/linuxhello-agent/fuzz/fuzz_targets/policy_parse.rs)), CI job `fuzz` |
 | A relying-party pattern matches only what it names | `wildcard_does_not_match_apex`, `wildcard_does_not_match_lookalike_suffix`, `rp_ids_compared_case_insensitively` |
+| A cached policy is always the answer a fresh read of the files would give now: a changed, new, removed or renamed admin file (also one written through a hard link elsewhere), a changed owner or mode of a file or of the admin directory or its parent, and a user layer changed by the Agent or removed offline take effect at the next decision; a fault after a change still leaves only the PIN, and a PIN-only answer is never kept; when the admin directory cannot be watched, a watch is lost, or the admin directory's path names another directory (a retargeted link), every decision reads the files (#151) | `policy_query_parses_no_file_when_nothing_changed`, `changed_admin_file_takes_effect_without_restart`, `new_and_removed_admin_files_take_effect`, `an_admin_file_whose_owner_or_mode_changes_is_read_again`, `failed_reload_never_loosens_the_policy_in_force`, `a_user_layer_set_through_the_store_takes_effect_at_once`, `a_user_layer_removed_offline_takes_effect`, `without_a_watcher_every_query_reads_the_files`, `a_lost_watch_turns_the_cache_off`, `an_admin_file_written_through_a_hard_link_elsewhere_is_read_again`, `a_retargeted_admin_directory_turns_the_cache_off`, `a_pin_only_answer_is_not_kept` |
 
 ### Method state (Agent)
 
@@ -94,6 +95,7 @@ Semantics: [policy-semantics.md](../architecture/policy-semantics.md). Tests liv
 | A caller can read and change only its own user policy layer | `user_cannot_set_another_users_policy`, `user_policy_is_set_and_read_over_the_bus` |
 | A user policy that does not parse, or is over 64 KiB, is refused over D-Bus, with `InvalidPolicy` and the parser's message when it does not parse, and with `InvalidArgument` when it is over 64 KiB, and the stored layer stays | `unparseable_user_policy_is_refused_on_write`, `oversized_user_policy_is_refused_on_write` (`api.rs`), `user_policy_is_set_and_read_over_the_bus` |
 | A caller whose peer credentials cannot be read cannot read or set a user policy | `user_policy_without_peer_credentials_is_refused` |
+| `linuxhello-ctl purge --user` removes exactly that user's layer and PIN record, and the directory when it is then empty, offline; it touches no other uid, never follows a link, never claims success it did not have and is safe to repeat (#143) | `purge_removes_policy_and_key_blobs_of_one_user`, `purge_does_not_follow_a_link_in_place_of_a_file`, `purge_refuses_a_user_directory_that_is_a_link`, `purge_reports_a_failure_instead_of_claiming_success`, `purge_is_safe_to_repeat` (in `crates/linuxhello-ctl/src/purge.rs`) |
 
 ### Confinement of the Agent
 
