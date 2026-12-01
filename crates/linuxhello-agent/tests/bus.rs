@@ -1330,3 +1330,55 @@ fn a_watching_connection_hears_prompt_started_and_cannot_close_the_prompt() {
         );
     });
 }
+
+/// A key probe as slow as a TPM provider that takes its full limit: three seconds per answer.
+struct SlowProbe;
+
+impl linuxhello_agent::methods::pin::KeyProbe for SlowProbe {
+    fn key_loads(&self, _uid: u32) -> Option<bool> {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        Some(true)
+    }
+}
+
+/// R-20, #362: a status call that waits for the TPM provider holds up nobody else's call. Another
+/// connection opens a prompt while `GetStatus` waits for the key probe.
+#[test]
+fn a_slow_key_probe_does_not_hold_up_other_calls() {
+    use linuxhello_agent::bus::{serve_with_extras, Extras};
+    let daemon = Daemon::start();
+    let tmp = tempfile::tempdir().unwrap();
+    run(async {
+        let _service = serve_with_extras(
+            Builder::address(daemon.address.as_str()),
+            Config::new(vec![]),
+            Some(UserPolicyStore::new(tmp.path())),
+            Extras {
+                key_probe: Some(std::sync::Arc::new(SlowProbe)),
+                ..Extras::default()
+            },
+        )
+        .await
+        .expect("serve the Agent");
+        let (asker, opener) = (connect(&daemon).await, connect(&daemon).await);
+        let status = call(&asker, "GetStatus", &());
+        let other = async {
+            async_io::Timer::after(std::time::Duration::from_millis(300)).await;
+            let started = std::time::Instant::now();
+            call(
+                &opener,
+                "OpenPrompt",
+                &(pid("p1").as_str(), i64::from(my_uid())),
+            )
+            .await
+            .expect("open the prompt");
+            started.elapsed()
+        };
+        let (status, took) = futures_lite::future::zip(status, other).await;
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "OpenPrompt waited {took:?} for the status call"
+        );
+        status.expect("the status still comes");
+    });
+}

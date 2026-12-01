@@ -36,7 +36,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, UniqueName};
 use zbus::{connection, interface, Connection};
 
-use crate::api::{Api, ApiError, Caller, Notification, PeerName};
+use crate::api::{Api, ApiError, Caller, KeyAnswer, Notification, PeerName};
 use crate::audit::{Action, Audit, Event};
 use crate::methods::fingerprint::{Fprintd, FINGERS};
 use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
@@ -181,6 +181,17 @@ impl AgentService {
     /// state only by whole steps; the state is used as it is.
     fn api(&self) -> MutexGuard<'_, Api> {
         self.api.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the PIN key of `uid` still loads, asked of the key probe on a thread of its own and
+    /// never under the state lock, so that a slow TPM provider holds up no other call
+    /// (`a_slow_key_probe_does_not_hold_up_other_calls`, R-20, #362). `None`, "nobody can tell",
+    /// without a uid or a probe, or when [`MAX_PROBES`] are already being asked.
+    async fn key_answer(&self, uid: Option<u32>) -> KeyAnswer {
+        let (Some(uid), Some(probe)) = (uid, self.api().key_probe()) else {
+            return KeyAnswer::Known(None);
+        };
+        KeyAnswer::Known(off_thread(move || probe.key_loads(uid)).await.flatten())
     }
 
     /// Sends the `Closed` signal for every prompt that closed since the last call, to the peers
@@ -595,6 +606,48 @@ async fn watch_departures(connection: &Connection, callers: CallerCache) -> zbus
         })
         .map_err(|e| zbus::Error::Failure(e.to_string()))?;
     Ok(())
+}
+
+/// How many [`off_thread`] calls may run at once. A user who sends many status calls while the TPM
+/// provider is slow gets "nobody can tell" for the rest, not a thread each.
+const MAX_PROBES: usize = 4;
+
+/// How many [`off_thread`] calls are running.
+static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs `work` on a thread of its own and waits for it without blocking the bus thread: the thread
+/// closes its end of a socket pair when done, which wakes this one. `None` when [`MAX_PROBES`] are
+/// running, when no thread or socket can be had, or when `work` panicked.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use std::sync::atomic::Ordering;
+    /// Gives the place back when the wait ends, however it ends.
+    struct Place;
+    impl Drop for Place {
+        fn drop(&mut self) {
+            PROBES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    if PROBES.fetch_add(1, Ordering::SeqCst) >= MAX_PROBES {
+        PROBES.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    let _place = Place;
+    let (done, wake) = std::os::unix::net::UnixStream::pair().ok()?;
+    let wake = async_io::Async::new(wake).ok()?;
+    let slot = Arc::new(Mutex::new(None));
+    let put = Arc::clone(&slot);
+    std::thread::Builder::new()
+        .name("linuxhello-probe".into())
+        .spawn(move || {
+            let value = work();
+            *put.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            // Dropping `done` here, or in a panic's unwinding, wakes the waiter.
+            drop(done);
+        })
+        .ok()?;
+    let _ = wake.readable().await;
+    let value = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    value
 }
 
 /// The caller as the bus describes it: the uid of the sender's connection, or none when there is
@@ -1251,7 +1304,8 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api().get_status(caller).map_err(to_bus)
+        let key = self.key_answer(caller.uid).await;
+        self.api().get_status_with(caller, key).map_err(to_bus)
     }
 
     /// Returns the conditions of the prompt's user that may be shown at the prompt in `context`,
@@ -1264,8 +1318,10 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let subject = self.api().prompt_subject(&caller, prompt_id);
+        let key = self.key_answer(subject).await;
         self.api()
-            .get_prompt_status(caller, prompt_id, context)
+            .get_prompt_status_with(caller, prompt_id, context, key)
             .map_err(to_bus)
     }
 
@@ -1276,7 +1332,10 @@ impl AgentService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<(String, String, String, String)>, AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api().get_status_details(caller).map_err(to_bus)
+        let key = self.key_answer(caller.uid).await;
+        self.api()
+            .get_status_details_with(caller, key)
+            .map_err(to_bus)
     }
 
     /// Returns the policy that applies to the caller as TOML text, and the paths an
@@ -1313,5 +1372,53 @@ impl AgentService {
     ) -> Result<(), AgentError> {
         let caller = caller_of(connection, header.sender(), &self.callers).await;
         self.api().set_user_policy(caller, text).map_err(to_bus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{off_thread, MAX_PROBES};
+    use std::time::Duration;
+
+    #[test]
+    fn work_done_off_the_bus_thread_comes_back() {
+        assert_eq!(
+            futures_lite::future::block_on(off_thread(|| 41 + 1)),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn work_that_panics_is_nobody_can_tell() {
+        let answer: Option<u8> =
+            futures_lite::future::block_on(off_thread(|| panic!("the probe failed")));
+        assert_eq!(answer, None);
+    }
+
+    /// R-20, #362: a flood of status calls while the TPM provider is slow makes no more than
+    /// `MAX_PROBES` threads; the rest are answered "nobody can tell" at once.
+    #[test]
+    fn no_more_than_four_probes_run_at_once() {
+        // Six callers at once, each waiting on a probe that takes half a second.
+        let callers: Vec<_> = (0..MAX_PROBES + 2)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    futures_lite::future::block_on(off_thread(|| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        true
+                    }))
+                })
+            })
+            .collect();
+        let answers: Vec<Option<bool>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+        let ran = answers.iter().filter(|a| a.is_some()).count();
+        // At most four ran (another test of this module may hold a place for a moment).
+        assert!((1..=MAX_PROBES).contains(&ran), "{answers:?}");
+        assert!(
+            answers.contains(&None),
+            "the rest were refused: {answers:?}"
+        );
+        // Every place is given back: the next call runs.
+        assert_eq!(futures_lite::future::block_on(off_thread(|| 1)), Some(1));
     }
 }

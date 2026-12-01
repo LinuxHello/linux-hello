@@ -30,6 +30,16 @@ use crate::state::{Config, Error as StateError, Outcome, Peer, StateStore, Updat
 /// The longest D-Bus bus name, in bytes.
 const MAX_PEER_NAME: usize = 255;
 
+/// How a status call learns whether a user's PIN key still loads in the TPM (`tpm-cleared`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAnswer {
+    /// Ask the key probe, here and now. The probe may wait for the TPM provider.
+    Ask,
+    /// The answer the caller got from the probe before, outside the Agent's state lock (R-20,
+    /// #362): `Some(false)` when the key does not load, `None` when nobody could tell.
+    Known(Option<bool>),
+}
+
 /// Who is calling, as the bus told us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
@@ -1174,7 +1184,20 @@ impl Api {
     /// [`ApiError::Denied`] without a caller uid;
     /// [`ApiError::Unavailable`] if the user policy store is not configured.
     pub fn get_status(&self, caller: Caller) -> Result<Vec<(String, String, String)>, ApiError> {
-        let result = self.status_unaudited(&caller).map(|conditions| {
+        self.get_status_with(caller, KeyAnswer::Ask)
+    }
+
+    /// [`Api::get_status`] with `key` saying how to learn whether the caller's key loads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Api::get_status`].
+    pub fn get_status_with(
+        &self,
+        caller: Caller,
+        key: KeyAnswer,
+    ) -> Result<Vec<(String, String, String)>, ApiError> {
+        let result = self.status_unaudited(&caller, key).map(|conditions| {
             conditions
                 .into_iter()
                 .map(|c| (c.code, c.severity.as_wire().to_string(), c.sentence))
@@ -1194,8 +1217,21 @@ impl Api {
         &self,
         caller: Caller,
     ) -> Result<Vec<(String, String, String, String)>, ApiError> {
+        self.get_status_details_with(caller, KeyAnswer::Ask)
+    }
+
+    /// [`Api::get_status_details`] with `key` saying how to learn whether the caller's key loads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Api::get_status_details`].
+    pub fn get_status_details_with(
+        &self,
+        caller: Caller,
+        key: KeyAnswer,
+    ) -> Result<Vec<(String, String, String, String)>, ApiError> {
         let result = if caller.uid == Some(0) {
-            self.status_unaudited(&caller).map(|conditions| {
+            self.status_unaudited(&caller, key).map(|conditions| {
                 conditions
                     .into_iter()
                     .map(|c| {
@@ -1235,8 +1271,38 @@ impl Api {
         prompt_id: &str,
         context: &str,
     ) -> Result<Vec<(String, String, String)>, ApiError> {
-        let result = self.prompt_status_unaudited(&caller, prompt_id, context);
+        self.get_prompt_status_with(caller, prompt_id, context, KeyAnswer::Ask)
+    }
+
+    /// [`Api::get_prompt_status`] with `key` saying how to learn whether the prompt's user's key
+    /// loads.
+    ///
+    /// # Errors
+    ///
+    /// As [`Api::get_prompt_status`].
+    pub fn get_prompt_status_with(
+        &self,
+        caller: Caller,
+        prompt_id: &str,
+        context: &str,
+        key: KeyAnswer,
+    ) -> Result<Vec<(String, String, String)>, ApiError> {
+        let result = self.prompt_status_unaudited(&caller, prompt_id, context, key);
         self.audited(&caller, result)
+    }
+
+    /// The user of prompt `prompt_id`, when `caller` may ask for its status: the user whose key a
+    /// prompt status call asks about. `None` for any refusal, which the call itself then gives.
+    pub fn prompt_subject(&self, caller: &Caller, prompt_id: &str) -> Option<u32> {
+        let uid = caller.uid?;
+        let prompt = parse_prompt(prompt_id).ok()?;
+        let peer = Peer(caller.peer?.as_str().to_string());
+        self.store.subject_of(uid, &prompt, Some(&peer)).ok()?
+    }
+
+    /// The key probe, for a caller that asks it outside the Agent's state lock.
+    pub fn key_probe(&self) -> Option<Arc<dyn KeyProbe>> {
+        self.key_probe.clone()
     }
 
     /// The work of [`Api::get_prompt_status`], without the audit record.
@@ -1245,6 +1311,7 @@ impl Api {
         caller: &Caller,
         prompt_id: &str,
         context: &str,
+        key: KeyAnswer,
     ) -> Result<Vec<(String, String, String)>, ApiError> {
         use linuxhello_dbus::status::{
             context_unsatisfiable_on_the_bus, split_code, PIN_EXPIRED, PIN_EXPIRES_SOON,
@@ -1270,7 +1337,7 @@ impl Api {
                 || (signed_in && [PIN_EXPIRES_SOON, PIN_EXPIRED].contains(&split_code(code).0))
         };
         Ok(self
-            .status_items(subject)?
+            .status_items(subject, key)?
             .into_iter()
             .filter(|item| shown(&item.code))
             .map(|c| (c.code, c.severity.as_wire().to_string(), c.sentence))
@@ -1278,13 +1345,17 @@ impl Api {
     }
 
     /// The work of [`Api::get_status`], with the detail kept.
-    fn status_unaudited(&self, caller: &Caller) -> Result<Vec<StatusItem>, ApiError> {
+    fn status_unaudited(
+        &self,
+        caller: &Caller,
+        key: KeyAnswer,
+    ) -> Result<Vec<StatusItem>, ApiError> {
         let uid = caller.uid.ok_or(ApiError::Denied)?;
-        self.status_items(uid)
+        self.status_items(uid, key)
     }
 
     /// Every condition that affects user `uid`, with the detail kept.
-    fn status_items(&self, uid: u32) -> Result<Vec<StatusItem>, ApiError> {
+    fn status_items(&self, uid: u32, key: KeyAnswer) -> Result<Vec<StatusItem>, ApiError> {
         use crate::pinrecord::Expiry;
         use linuxhello_dbus::status::{
             context_unsatisfiable_on_the_bus, pin_expires_soon_code, pin_expires_soon_sentence,
@@ -1320,12 +1391,14 @@ impl Api {
                 });
             }
         }
-        if self
-            .key_probe
-            .as_ref()
-            .and_then(|probe| probe.key_loads(uid))
-            == Some(false)
-        {
+        let key_loads = match key {
+            KeyAnswer::Ask => self
+                .key_probe
+                .as_ref()
+                .and_then(|probe| probe.key_loads(uid)),
+            KeyAnswer::Known(answer) => answer,
+        };
+        if key_loads == Some(false) {
             items.push(StatusItem {
                 code: TPM_CLEARED.to_string(),
                 severity: Severity::Severe,
@@ -2203,6 +2276,28 @@ mod tests {
                 assert_eq!(status[0].0, "tpm-cleared");
                 assert_eq!(status[0].1, "severe");
             }
+        }
+    }
+
+    /// R-20, #362: an answer got from the probe before, outside the state lock, is the one the
+    /// status uses; the probe is not asked again.
+    #[test]
+    fn a_known_key_answer_is_used_and_the_probe_not_asked() {
+        for (known, expected) in [(Some(false), 1), (Some(true), 0), (None, 0)] {
+            let tmp = crate::private_tempdir();
+            let (store, _admin) = store_with_admin(&tmp);
+            // The probe would say the key is gone; the known answer wins.
+            let api = Api::new(Config::new(vec![]))
+                .with_user_policy_store(Some(store))
+                .with_key_probe(Some(std::sync::Arc::new(Fixed(Some(false)))));
+            let status = api
+                .get_status_with(status_caller(1000), KeyAnswer::Known(known))
+                .unwrap();
+            assert_eq!(status.len(), expected, "{known:?}: {status:?}");
+            let details = api
+                .get_status_details_with(status_caller(0), KeyAnswer::Known(known))
+                .unwrap();
+            assert_eq!(details.len(), expected, "{known:?}: {details:?}");
         }
     }
 
