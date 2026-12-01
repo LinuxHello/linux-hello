@@ -1,44 +1,91 @@
-//! Cache of caller credentials by unique bus name.
+//! Cache of caller credentials by unique bus name, so that a connection's uid and process id are
+//! asked of the bus once, not on every call (review finding R-20, #362).
 //!
-//! Collaborators: `crate::api::Caller`.
+//! It is safe because the bus daemon never gives a unique name to a second connection while it
+//! runs, and a connection's uid and process id do not change while it is open. The Agent drops an
+//! entry when its connection leaves the bus (`NameOwnerChanged`); an entry whose departure came
+//! before the lookup that stored it is harmless (its name can never call again) and goes when the
+//! cache is full. A failed lookup is not stored: the next call asks the bus again.
+//!
+//! Collaborators: `crate::bus` (`caller_of`, `caller_and_process`, `watch_departures`).
 
-use crate::api::Caller;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// Caller credentials by unique bus name; a unique name is never reused during the life of a bus.
-/// Until eviction on `NameOwnerChanged` is wired, the cache has no size limit: it must not be used in `AgentService` before that slice.
-#[derive(Debug, Default)]
+/// The most connections the cache holds. When it is full it is emptied, which costs only lookups;
+/// it bounds what connections that leave without the Agent hearing of it can take.
+pub const MAX_CALLERS: usize = 1024;
+
+/// What the bus said about one connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Credentials {
+    /// The uid of the connection's process.
+    pub uid: u32,
+    /// Its process id, when the bus gave one.
+    pub pid: Option<u32>,
+}
+
+/// Credentials by unique bus name, shared by the interface and the thread that hears departures.
+#[derive(Clone, Debug, Default)]
 pub struct CallerCache {
-    /// The mapping from unique bus names to their cached credentials.
-    entries: HashMap<String, Caller>,
+    /// The mapping from unique bus names to their credentials.
+    entries: Arc<Mutex<HashMap<String, Credentials>>>,
 }
 
 impl CallerCache {
     /// An empty cache.
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
+        Self::default()
+    }
+
+    /// The credentials of `name`: from the cache, or from `lookup`, whose answer is kept when it
+    /// has a uid. The lock is never held while `lookup` runs.
+    pub async fn resolve<F, Fut>(&self, name: &str, lookup: F) -> Option<Credentials>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Credentials>>,
+    {
+        if let Some(found) = self.get(name) {
+            return Some(found);
         }
+        let found = lookup().await?;
+        self.insert(name, found);
+        Some(found)
     }
 
-    /// The caller stored for `unique_name`, or `None` when there is no entry.
-    pub fn get(&self, unique_name: &str) -> Option<Caller> {
-        self.entries.get(unique_name).copied()
+    /// The credentials stored for `name`, or `None` when there is no entry.
+    pub fn get(&self, name: &str) -> Option<Credentials> {
+        self.lock().get(name).copied()
     }
 
-    /// Stores `caller` for `unique_name`, replacing any entry.
-    pub fn insert(&mut self, unique_name: &str, caller: Caller) {
-        self.entries.insert(unique_name.to_string(), caller);
+    /// Stores `credentials` for `name`, emptying the cache first when it is full.
+    pub fn insert(&self, name: &str, credentials: Credentials) {
+        let mut entries = self.lock();
+        if entries.len() >= MAX_CALLERS && !entries.contains_key(name) {
+            entries.clear();
+        }
+        entries.insert(name.to_string(), credentials);
     }
 
-    /// Drops the entry of `unique_name`; nothing happens when there is none.
-    pub fn evict(&mut self, unique_name: &str) {
-        self.entries.remove(unique_name);
+    /// Drops the entry of `name`, whose connection left the bus; nothing happens when there is none.
+    pub fn evict(&self, name: &str) {
+        self.lock().remove(name);
     }
 
-    /// Drops every entry.
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// How many connections are cached.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether no connection is cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The map; a panic elsewhere while it was held left nothing half-written, so it is used as is.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credentials>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -47,147 +94,98 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// Helper to simulate the interface lookup logic.
-    fn through(cache: &mut CallerCache, name: &str, lookups: &Cell<u32>, answer: Caller) -> Caller {
-        if let Some(cached) = cache.get(name) {
-            cached
-        } else {
+    /// The credentials of an ordinary user's process.
+    const USER: Credentials = Credentials {
+        uid: 1000,
+        pid: Some(42),
+    };
+
+    /// Resolves `name` through `cache` with a lookup that counts its calls and answers `answer`.
+    fn through(
+        cache: &CallerCache,
+        name: &str,
+        lookups: &Cell<u32>,
+        answer: Option<Credentials>,
+    ) -> Option<Credentials> {
+        futures_lite::future::block_on(cache.resolve(name, || async {
             lookups.set(lookups.get() + 1);
-            cache.insert(name, answer);
             answer
-        }
+        }))
     }
 
     #[test]
     fn credentials_are_looked_up_once_per_connection() {
-        let mut cache = CallerCache::new();
+        let cache = CallerCache::new();
         let lookups = Cell::new(0);
-        let answer = Caller {
-            uid: Some(1000),
-            peer: None,
-        };
-
-        // First three calls for ":1.3" should only trigger 1 lookup.
-        through(&mut cache, ":1.3", &lookups, answer);
-        through(&mut cache, ":1.3", &lookups, answer);
-        through(&mut cache, ":1.3", &lookups, answer);
-        assert_eq!(lookups.get(), 1);
-
-        // A new connection ":1.4" should trigger a second lookup.
-        through(
-            &mut cache,
-            ":1.4",
-            &lookups,
-            Caller {
-                uid: Some(1001),
-                peer: None,
-            },
+        for _ in 0..3 {
+            assert_eq!(through(&cache, ":1.3", &lookups, Some(USER)), Some(USER));
+        }
+        assert_eq!(
+            lookups.get(),
+            1,
+            "three calls of one connection, one lookup"
         );
-        assert_eq!(lookups.get(), 2);
+        let other = Credentials {
+            uid: 1001,
+            pid: None,
+        };
+        assert_eq!(through(&cache, ":1.4", &lookups, Some(other)), Some(other));
+        assert_eq!(lookups.get(), 2, "another connection is looked up");
+        // The cache answers with what was stored for that name, never another's.
+        assert_eq!(through(&cache, ":1.3", &lookups, Some(other)), Some(USER));
     }
 
     #[test]
-    fn a_caller_without_credentials_is_cached_as_refused() {
-        let mut cache = CallerCache::new();
+    fn a_failed_lookup_is_not_kept() {
+        let cache = CallerCache::new();
         let lookups = Cell::new(0);
-        let refused = Caller {
-            uid: None,
-            peer: None,
-        };
-
-        // Insert a refused caller.
-        cache.insert(":1.3", refused);
-
-        // get(":1.3") should return the cached None, not trigger a lookup.
-        // We use a manual get here to verify the cache state.
-        assert_eq!(
-            cache.get(":1.3"),
-            Some(Caller {
-                uid: None,
-                peer: None
-            })
-        );
-
-        // A completely new name should still return None (no entry).
-        assert_eq!(cache.get(":1.9"), None);
-        assert_eq!(lookups.get(), 0);
+        assert_eq!(through(&cache, ":1.3", &lookups, None), None);
+        assert!(cache.is_empty(), "no uid, nothing stored");
+        // The bus answers the next time: that answer is used and kept.
+        assert_eq!(through(&cache, ":1.3", &lookups, Some(USER)), Some(USER));
+        assert_eq!(lookups.get(), 2);
+        assert_eq!(cache.get(":1.3"), Some(USER));
     }
 
     #[test]
     fn cached_credentials_are_dropped_when_the_peer_leaves() {
-        let mut cache = CallerCache::new();
+        let cache = CallerCache::new();
         let lookups = Cell::new(0);
-
-        through(
-            &mut cache,
-            ":1.3",
-            &lookups,
-            Caller {
-                uid: Some(1000),
-                peer: None,
-            },
-        );
-        through(
-            &mut cache,
-            ":1.4",
-            &lookups,
-            Caller {
-                uid: Some(1001),
-                peer: None,
-            },
-        );
-        assert_eq!(lookups.get(), 2);
-
-        // Evict ":1.3".
+        through(&cache, ":1.3", &lookups, Some(USER));
+        through(&cache, ":1.4", &lookups, Some(USER));
         cache.evict(":1.3");
         assert_eq!(cache.get(":1.3"), None);
-        // ":1.4" should still be there.
-        assert_eq!(
-            cache.get(":1.4"),
-            Some(Caller {
-                uid: Some(1001),
-                peer: None
-            })
-        );
-
-        // Re-lookup ":1.3" should increment lookups.
-        through(
-            &mut cache,
-            ":1.3",
-            &lookups,
-            Caller {
-                uid: Some(1000),
-                peer: None,
-            },
-        );
-        assert_eq!(lookups.get(), 3);
-
-        // Evicting twice should not panic.
+        assert_eq!(cache.get(":1.4"), Some(USER), "only the one that left goes");
+        through(&cache, ":1.3", &lookups, Some(USER));
+        assert_eq!(lookups.get(), 3, "a name with no entry is asked again");
         cache.evict(":1.4");
         cache.evict(":1.4");
     }
 
     #[test]
-    fn clear_drops_every_entry() {
-        let mut cache = CallerCache::new();
-        cache.insert(
-            ":1.1",
-            Caller {
-                uid: Some(1),
-                peer: None,
-            },
+    fn the_cache_never_holds_more_than_its_limit() {
+        let cache = CallerCache::new();
+        for n in 0..(MAX_CALLERS * 3) {
+            cache.insert(&format!(":1.{n}"), USER);
+            assert!(cache.len() <= MAX_CALLERS);
+        }
+        // The newest entry is always there after an insert.
+        assert_eq!(
+            cache.get(&format!(":1.{}", MAX_CALLERS * 3 - 1)),
+            Some(USER)
         );
-        cache.insert(
-            ":1.2",
-            Caller {
-                uid: Some(2),
-                peer: None,
-            },
+    }
+
+    #[test]
+    fn a_clone_shares_the_entries() {
+        let cache = CallerCache::new();
+        let watcher = cache.clone();
+        cache.insert(":1.7", USER);
+        watcher.evict(":1.7");
+        assert_eq!(
+            cache.get(":1.7"),
+            None,
+            "the departure thread's eviction is seen"
         );
-
-        cache.clear();
-
-        assert_eq!(cache.get(":1.1"), None);
-        assert_eq!(cache.get(":1.2"), None);
     }
 }

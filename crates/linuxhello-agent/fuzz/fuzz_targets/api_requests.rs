@@ -4,7 +4,9 @@
 //! opener, and for a prompt that root opened the subject user and the configured prompt hosts, can
 //! read it or be told about changes; and no user can fill the store.
 //!
-//! The input is read as records of three bytes. The target keeps a model of the prompts it has
+//! The input is read as records of three bytes. The caller's bus name, which the audit trail
+//! records and which decides nothing, is chosen by the input too: none, a unique name, or the
+//! unique name of another record, so the rules are checked with and without one (#375). The target keeps a model of the prompts it has
 //! opened, updated only from the results it sees, and asserts after every call:
 //!
 //! 1. a caller with no uid is refused by every method;
@@ -19,7 +21,7 @@
 use std::collections::HashMap;
 
 use libfuzzer_sys::fuzz_target;
-use linuxhello_agent::api::{Api, ApiError, Caller};
+use linuxhello_agent::api::{Api, ApiError, Caller, PeerName};
 use linuxhello_agent::state::Config;
 
 /// The prompts opened so far: (opener uid, prompt id) to the subject uid.
@@ -46,12 +48,16 @@ fuzz_target!(|data: &[u8]| {
     for record in data.chunks_exact(3) {
         let (b0, b1, b2) = (record[0], record[1], record[2]);
         let who = CALLERS[usize::from(b0 % 6)];
-        let caller = Caller {
-            uid: who,
-            peer: None,
-        };
         let id = format!("{b2:064x}");
         let peer = format!(":1.{}", b2 % 20);
+        let caller = Caller {
+            uid: who,
+            peer: match (b0 / 6) % 3 {
+                0 => None,
+                1 => PeerName::new(&peer),
+                _ => PeerName::new(&format!(":1.{}", b1 % 20)),
+            },
+        };
         let subject = match b2 % 3 {
             0 => None,
             1 => who,

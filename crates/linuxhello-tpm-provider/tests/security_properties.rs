@@ -1,9 +1,11 @@
-//! Placeholder tests for the security properties that the TPM credential provider (C4 container `tpmProvider`) owns.
+//! Tests, and placeholder tests, for the security properties that the TPM credential provider (C4 container `tpmProvider`) owns.
 //!
-//! Each test is named after its property in `docs/security/properties.md` and is
-//! `#[ignore]`d with the reason it cannot be written yet. A placeholder is not a passing
+//! Each test is named after its property in `docs/security/properties.md`. A test that cannot be
+//! written yet is `#[ignore]`d with the reason. A placeholder is not a passing
 //! test: it panics if it is run. Remove the `#[ignore]`, write the test and watch it fail
 //! before writing the code it tests.
+
+use linuxhello_tpm_provider::wire::AUTH_BYTES;
 
 /// P-03: see `docs/security/properties.md`.
 #[test]
@@ -42,16 +44,38 @@ fn signature_without_user_presence_is_refused() {
 
 /// P-16: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: spike #11: changing the root key's authorisation in place is unverified"]
+#[ignore = "placeholder, blocked: no child key exists yet; device-bound passkeys wait for the virtual CTAP authenticator (ADR-0005)"]
 fn pin_change_keeps_child_keys_loadable() {
     unimplemented!("P-16: write this test when it is unblocked");
 }
 
-/// P-16: see `docs/security/properties.md`.
+/// P-16: after a PIN change the changed record opens with the new PIN and not with the old one,
+/// while a copy of the record made before the change still opens with the old PIN (the old key blob
+/// stays valid in the TPM; spike #142). On a software TPM; skipped without `swtpm`.
 #[test]
-#[ignore = "placeholder, blocked: spike #11: changing the root key's authorisation in place is unverified"]
 fn old_pin_is_refused_after_a_change() {
-    unimplemented!("P-16: write this test when it is unblocked");
+    let Some(soft) = linuxhello_tpm_provider::testing::SoftTpm::start() else {
+        return;
+    };
+    let mut tpm = soft.open();
+    let (old, new) = ([1_u8; AUTH_BYTES], [2_u8; AUTH_BYTES]);
+    let before = tpm.enrol(&old).expect("enrol");
+    let after = tpm.change_auth(&before, &old, &new).expect("change");
+    assert_eq!(
+        tpm.verify(&after, &new).ok(),
+        Some(true),
+        "the new PIN opens"
+    );
+    assert_eq!(
+        tpm.verify(&after, &old).ok(),
+        Some(false),
+        "the old PIN does not"
+    );
+    assert_eq!(
+        tpm.verify(&before, &old).ok(),
+        Some(true),
+        "a copy made before the change still opens with the old PIN"
+    );
 }
 
 /// P-18: see `docs/security/properties.md`.
@@ -68,9 +92,21 @@ fn malformed_ctap_request_is_refused() {
     unimplemented!("P-22: write this test when it is unblocked");
 }
 
-/// P-24: see `docs/security/properties.md`.
+/// P-24: the provider, started here without its AppArmor profile, refuses to start, says why, and
+/// does so before it opens the TPM or binds its socket.
 #[test]
-#[ignore = "placeholder, not blocked: the start-up check exists (`src/main.rs`); no test of it is written yet"]
 fn tpm_provider_refuses_to_start_without_enforced_apparmor_profile() {
-    unimplemented!("P-24: write this test");
+    let started = std::time::Instant::now();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_linuxhello-tpm-provider"))
+        .env_clear()
+        .output()
+        .expect("run the provider");
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("refusing to start") && said.contains("AppArmor"),
+        "{said}"
+    );
+    assert!(!said.contains("TPM is not available"), "{said}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

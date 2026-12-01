@@ -24,7 +24,7 @@
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use argon2::{Algorithm, Argon2, Block, Params as Argon2Params, Version};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfkc_quick, IsNormalized, UnicodeNormalization};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The bytes of the salt: random, one per user, kept with the user's root-key record.
@@ -108,13 +108,24 @@ impl Stretched {
 }
 
 /// The NFKC normal form of `pin`, in a buffer that is wiped on drop and never grows; the number of
-/// bytes in use.
+/// bytes in use. A PIN that is already in normal form, which every PIN of digits and ASCII letters
+/// is, is copied as it is: it never goes through the normaliser, whose own buffer of pending
+/// characters is not wiped (`a_pin_in_normal_form_skips_the_normaliser`, review finding R-28,
+/// #370). Only a PIN typed in another form, such as full-width digits, still does.
 fn normalise(pin: &[u8]) -> Result<(Zeroizing<[u8; NORMALISED_BYTES]>, usize), KdfError> {
     let text = std::str::from_utf8(pin).map_err(|_| KdfError::NotText)?;
     if text.is_empty() {
         return Err(KdfError::NotText);
     }
     let mut buffer = Zeroizing::new([0_u8; NORMALISED_BYTES]);
+    if already_normal(text) {
+        let used = text.len();
+        buffer
+            .get_mut(..used)
+            .ok_or(KdfError::TooLong)?
+            .copy_from_slice(text.as_bytes());
+        return Ok((buffer, used));
+    }
     let mut used = 0;
     for c in text.nfkc() {
         let width = c.len_utf8();
@@ -125,6 +136,12 @@ fn normalise(pin: &[u8]) -> Result<(Zeroizing<[u8; NORMALISED_BYTES]>, usize), K
         used += width;
     }
     Ok((buffer, used))
+}
+
+/// Whether `text` is certainly in NFKC already, by Unicode's quick check, which looks at one
+/// character at a time and keeps none. "Maybe" counts as no, and the normaliser decides.
+fn already_normal(text: &str) -> bool {
+    is_nfkc_quick(text.chars()) == IsNormalized::Yes
 }
 
 /// How many stretchings may run at once, in the whole Agent. Each one allocates up to
