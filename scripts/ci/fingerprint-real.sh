@@ -148,6 +148,8 @@ for action in net.reactivated.fprint.device.verify net.reactivated.fprint.device
   check "polkit_lets_the_agent_use_$action" 'sudo -u linuxhello pkcheck --action-id '$action' --process $AGENT_PID'
 done
 check "polkit_does_not_let_another_user_pick_whose_finger_is_checked" '! sudo -u lh pkcheck --action-id net.reactivated.fprint.device.setusername --process $$'
+# The Agent's user outside the Agent's unit, as a helper of its own would be (R-30, #372).
+check "polkit_does_not_let_the_agents_user_outside_its_unit_pick_a_finger" "! sudo -u linuxhello sh -c 'pkcheck --action-id net.reactivated.fprint.device.setusername --process \$\$'"
 
 check "the_profile_denied_nothing_the_real_service_needed" '! sudo journalctl -k --no-pager --since "@$T0" 2>/dev/null | grep -E "apparmor=\"DENIED\".*linuxhello-agent" | head -3 | grep .'
 
