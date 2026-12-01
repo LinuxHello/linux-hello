@@ -612,6 +612,72 @@ fn a_signal_from_another_sender_is_ignored() {
     server.join().unwrap();
 }
 
+/// P-21: the module reports success only for the user being authenticated. It opens the prompt for
+/// that user's uid and for no other, and a success the Agent reports for another prompt (another
+/// user's sign-in going on at the same time) is not taken for its own.
+#[test]
+fn pam_success_for_another_user_is_not_success() {
+    let (dir, path, listener) = listen();
+    let server = fake_agent(listener, |peer| {
+        let open = peer.read();
+        assert_eq!(open.member.as_deref(), Some("OpenPrompt"));
+        assert_eq!(
+            open.body.get(1),
+            Some(&Value::I64(1000)),
+            "the prompt is opened for the user being authenticated"
+        );
+        peer.reply(&open, vec![]);
+        // GetPromptStatus (nothing to tell), Subscribe, Authenticate.
+        for _ in 0..3 {
+            let call = peer.read();
+            let body = if call.member.as_deref() == Some("GetPromptStatus") {
+                vec![Value::Triples(vec![])]
+            } else {
+                vec![]
+            };
+            peer.reply(&call, body);
+        }
+        let text = |t: &str| Value::Str(t.to_string());
+        peer.send(&signal(
+            "ActiveMethods",
+            ":1.5",
+            vec![text("PROMPT"), Value::Strs(vec!["fingerprint".into()])],
+        ));
+        // The Agent itself reports a success, but for another prompt; then this prompt's refusal.
+        peer.send(&signal(
+            "Result",
+            ":1.5",
+            vec![text("OTHER"), text("success"), text(""), Value::U32(0)],
+        ));
+        peer.send(&signal(
+            "Result",
+            ":1.5",
+            vec![
+                text("PROMPT"),
+                text("failure"),
+                text("not-recognised"),
+                Value::U32(0),
+            ],
+        ));
+        let close = peer.read();
+        assert_eq!(close.member.as_deref(), Some("ClosePrompt"));
+        peer.reply(&close, vec![]);
+    });
+    let mut agent = BusAgent::connect(&path, &FAST).unwrap();
+    let code = run(
+        &mut agent,
+        &mut SocketPin(&dir.path().join("pin")),
+        &mut Person::default(),
+        "PROMPT",
+        1000,
+        "sudo",
+        &FAST,
+        Instant::now(),
+    );
+    assert_eq!(code, Code::Denied);
+    server.join().unwrap();
+}
+
 fn condition(code: &str, severity: &str, sentence: &str) -> (String, String, String) {
     (code.into(), severity.into(), sentence.into())
 }

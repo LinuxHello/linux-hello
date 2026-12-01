@@ -2,6 +2,7 @@
 //! results equal or different, and what is refused.
 
 use super::*;
+use unicode_normalization::UnicodeNormalization;
 
 /// A salt of the bytes 0 to 15, made when it is needed. (A written-out array is read by CodeQL as a
 /// hard-coded salt in production code; this is a test value, and a known answer needs a fixed one.)
@@ -262,4 +263,118 @@ fn a_pin_in_normal_form_that_does_not_fit_is_refused() {
     assert_eq!(normalise(long.as_bytes()).err(), Some(KdfError::TooLong));
     let fits = "1".repeat(NORMALISED_BYTES);
     assert_eq!(normalise(fits.as_bytes()).unwrap().1, NORMALISED_BYTES);
+}
+
+/// The Agent's own NFKC, run on `text`, as a string.
+fn own_nfkc(text: &str) -> Result<String, KdfError> {
+    let mut chars = Zeroizing::new([0_u32; MAX_DECOMPOSED]);
+    let count = nfkc_into(text, &mut chars)?;
+    Ok(chars[..count]
+        .iter()
+        .map(|&c| char::from_u32(c).unwrap())
+        .collect())
+}
+
+/// R-28, #370: the Agent normalises a PIN itself, in buffers it wipes, and gets exactly the NFKC
+/// form that Unicode defines and `unicode-normalization` computes: for every character that is not
+/// in normal form on its own,
+/// and for many strings mixed from combining marks, Hangul jamo and compatibility characters.
+#[test]
+fn the_normal_form_is_the_one_unicode_defines() {
+    for code in 0..=0x10_FFFF_u32 {
+        // Only a PIN that is not already in normal form is normalised by the Agent.
+        let Some(c) = char::from_u32(code).filter(|c| !already_normal(&c.to_string())) else {
+            continue;
+        };
+        let text = c.to_string();
+        let expected: String = text.nfkc().collect();
+        assert_eq!(own_nfkc(&text).unwrap(), expected, "U+{code:04X}");
+    }
+    let pool: Vec<char> = [
+        'a',
+        'e',
+        'A',
+        'o',
+        'u',
+        '1',
+        'i',
+        's',
+        'k',
+        '\u{300}',
+        '\u{301}',
+        '\u{302}',
+        '\u{303}',
+        '\u{308}',
+        '\u{30a}',
+        '\u{323}',
+        '\u{327}',
+        '\u{328}',
+        '\u{331}',
+        '\u{344}',
+        '\u{345}',
+        '\u{35c}',
+        '\u{5b0}',
+        '\u{5bc}',
+        '\u{5c1}',
+        '\u{e48}',
+        '\u{f71}',
+        '\u{f72}',
+        '\u{f80}',
+        '\u{1100}',
+        '\u{1161}',
+        '\u{11a8}',
+        '\u{ac00}',
+        '\u{ac01}',
+        '\u{3099}',
+        '\u{309a}',
+        '\u{304b}',
+        '\u{30cf}',
+        '\u{ff76}',
+        '\u{ff9e}',
+        '\u{2460}',
+        '\u{fb01}',
+        '\u{fdfa}',
+        '\u{1e9b}',
+        '\u{212b}',
+        '\u{2126}',
+        '\u{ff11}',
+        '\u{3000}',
+        '\u{1d400}',
+        '\u{1f1}',
+        '\u{17f}',
+        '\u{1fbe}',
+        '\u{385}',
+        '\u{2adc}',
+        '\u{1d15e}',
+        '\u{1d165}',
+        '\u{1d16d}',
+        '\u{11099}',
+        '\u{110ba}',
+        '\u{0627}',
+        '\u{0653}',
+    ]
+    .to_vec();
+    // A fixed seed: the same strings on every run.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        usize::try_from(state >> 33).unwrap()
+    };
+    for _ in 0..200_000 {
+        let length = 1 + next() % 8;
+        let text: String = (0..length).map(|_| pool[next() % pool.len()]).collect();
+        let expected: String = text.nfkc().collect();
+        assert_eq!(own_nfkc(&text).unwrap(), expected, "{text:?}");
+    }
+}
+
+/// A decomposition that does not fit the Agent's buffer is refused, not cut.
+#[test]
+fn a_decomposition_that_does_not_fit_is_refused() {
+    let long = "\u{fdfa}".repeat(MAX_DECOMPOSED / 18 + 1);
+    assert_eq!(own_nfkc(&long), Err(KdfError::TooLong));
+    let fits = "\u{fdfa}".repeat(MAX_DECOMPOSED / 18);
+    assert!(own_nfkc(&fits).is_ok());
 }

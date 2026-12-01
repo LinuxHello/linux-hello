@@ -427,6 +427,51 @@ fn the_polkit_rule_allows_the_agent_exactly_three_fingerprint_actions() {
     );
 }
 
+/// R-30, #372: the polkit rule answers yes only to the Agent's own service. A process that runs as
+/// the Agent's user in another unit (a helper such as Howdy's, #272), outside any system unit, or
+/// able to gain privileges gets no answer from the rule, and polkit's default (no) applies. The rule
+/// is run by node against a stand-in for polkit's objects; without node the test is skipped.
+#[test]
+fn the_polkit_rule_answers_only_the_agents_own_service() {
+    let rule = Path::new(SECURITY).join("polkit/50-linuxhello-agent.rules");
+    let script = format!(
+        r#"
+        let rule;
+        const polkit = {{ Result: {{ YES: "yes" }}, addRule: (f) => {{ rule = f; }} }};
+        eval(require("fs").readFileSync({path:?}, "utf8"));
+        const agent = {{ user: "linuxhello", system_unit: "linuxhello-agent.service", no_new_privileges: true }};
+        const cases = [
+          [agent, "yes"],
+          [{{ ...agent, system_unit: "linuxhello-howdy.service" }}, "none"],
+          [{{ ...agent, system_unit: "user-988.service" }}, "none"],
+          [{{ user: "linuxhello" }}, "none"],
+          [{{ ...agent, no_new_privileges: false }}, "none"],
+          [{{ ...agent, user: "anna" }}, "none"],
+        ];
+        for (const action of ["net.reactivated.fprint.device.verify",
+                              "net.reactivated.fprint.device.setusername",
+                              "net.reactivated.fprint.device.enroll"]) {{
+          for (const [subject, want] of cases) {{
+            const got = rule({{ id: action }}, subject) ?? "none";
+            if (got !== want) {{
+              console.log(action + " " + JSON.stringify(subject) + ": " + got + ", not " + want);
+              process.exitCode = 1;
+            }}
+          }}
+        }}
+        if ((rule({{ id: "org.freedesktop.login1.reboot" }}, agent) ?? "none") !== "none") {{
+          console.log("another action is answered");
+          process.exitCode = 1;
+        }}
+        "#,
+        path = rule.to_str().expect("a path")
+    );
+    let Some((ok, output)) = run_tool("node", &["-e", &script]) else {
+        return;
+    };
+    assert!(ok, "{output}");
+}
+
 #[test]
 fn agent_profile_parses() {
     let profile = Path::new(SECURITY).join("apparmor/linuxhello-agent");
