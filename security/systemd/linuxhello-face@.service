@@ -1,0 +1,74 @@
+# One face check for the Agent (ADR-0023, amendment of 2026-12-01; #272, review finding R-08).
+# Install as /usr/lib/systemd/system/linuxhello-face@.service; linuxhello-face.socket starts it,
+# once for each connection, with the connection as standard input and output.
+#
+# Howdy, the face recognition program, runs here and not in the Agent's unit: it reads pictures from
+# a camera before anyone has signed in, and must not reach what the Agent holds. This unit has the
+# camera and nothing of the Agent's: no system bus, no state directory with the PIN records, no TPM
+# provider socket, no network. Fails closed: the unit does not start unless the helper's AppArmor
+# profile is loaded in enforce mode (AGENTS.md invariant 3), and the helper checks it again.
+[Unit]
+Description=Linux Hello face check
+Documentation=https://github.com/LinuxHello/linux-hello
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-face-helper (enforce)" /sys/kernel/security/apparmor/profiles'
+ExecStart=/usr/libexec/linuxhello/linuxhello-face-helper
+AppArmorProfile=linuxhello-face-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Root, but with no capability at all: Howdy keeps its face models readable by root only, and the
+# owner of a file needs no capability to read it. Everything else root could do is taken away
+# below and by the profile.
+User=root
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# A check that hangs must not hold the camera: the helper gives Howdy 60 seconds, the unit 90.
+RuntimeMaxSec=90
+# Howdy is a Python program that loads face models; nothing of it goes to swap.
+MemoryMax=1G
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=256
+LimitCORE=0
+UMask=0077
+
+# The camera, and no other device.
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+# Nothing of the Agent's, nor the bus, even if the profile were wrong.
+InaccessiblePaths=-/var/lib/linuxhello -/run/linuxhello -/run/linuxhello-tpm -/run/dbus -/etc/linuxhello
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RemoveIPC=yes
+PrivateIPC=yes
+KeyringMode=private
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# The three NUMA memory-placement calls of @resources, given back: the numerical libraries under
+# Howdy's Python call mbind while loading (seen on Ubuntu 26.04, Python 3.14). Without them the
+# kernel kills the script (SIGSYS) and a face never succeeds. They only place the calling process's
+# own memory on NUMA nodes.
+SystemCallFilter=mbind get_mempolicy set_mempolicy

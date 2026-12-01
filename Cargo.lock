@@ -401,6 +401,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "linuxhello-face-helper"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "linuxhello-kpxc-bridge"
 version = "0.0.0"
 dependencies = [

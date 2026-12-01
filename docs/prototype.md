@@ -100,7 +100,7 @@ This is what to expect today. The first run on real hardware was in an Ubuntu 26
 | :-- | :-- |
 | PIN | Built, and tested on a software TPM in the test machines. In the hardware run it signed in at the Linux Hello login screen. |
 | Fingerprint | Built, and tested against a stand-in for fprintd. In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; that is fixed in `main` (#421) and waits for a new run on the reader. |
-| Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service had killed Howdy before it could look, which is fixed in `main` (#420). It needs `--face` when you install. |
+| Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service had killed Howdy before it could look, which is fixed in `main` (#420). It needs `--face` when you install. Howdy now runs in a service of its own, the face helper (#272); that change is tested in CI with a stand-in for Howdy, and waits for a new run with a real camera. |
 
 Each run on another computer can still find something the test machine did not, so a failure is a finding, not a mistake on your part.
 
@@ -111,7 +111,7 @@ sudo apt install build-essential pkg-config clang libclang-dev libtss2-dev libpa
 rustup target add --toolchain 1.99.1 x86_64-unknown-linux-musl
 ```
 
-The first line installs the compilers and the development files of the TSS2 library (the library that talks to the TPM) and of PAM (Pluggable Authentication Modules, the system that `sudo` and the login screens use to check a person). `acl` gives `setfacl`, which `--face` uses. The second line adds the target for static programs to the Rust version this repository uses (`rust-toolchain.toml`). Install Rust itself with [rustup](https://rustup.rs) if you do not have it.
+The first line installs the compilers and the development files of the TSS2 library (the library that talks to the TPM) and of PAM (Pluggable Authentication Modules, the system that `sudo` and the login screens use to check a person). `acl` gives `setfacl`, which the installer uses to take away an access entry that earlier versions put on Howdy's face models. The second line adds the target for static programs to the Rust version this repository uses (`rust-toolchain.toml`). Install Rust itself with [rustup](https://rustup.rs) if you do not have it.
 
 ### 2. The fingerprint, on its own
 
@@ -155,7 +155,7 @@ scripts/prototype/install.sh --lock-screen --console --face
 linuxhello-ctl pin set
 ```
 
-`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` lets Howdy use the camera from inside the Agent. In detail, `--face` makes two changes. A file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` lets the Agent's service open video devices and gives it the `video` group. And if the Agent's user cannot read Howdy's face models (in `/etc/howdy/models` for Howdy 3, `/lib/security/howdy/models` for older versions), an access-control entry lets it; with Howdy 3 in the test machine the models were readable already. Both are for this prototype only: later, Howdy gets a helper service with its own rights (the plan for a Howdy helper unit, #272), and the Agent keeps no camera access.
+`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` switches on the face helper. The face helper is a small service that runs Howdy for the Agent: for each face check, systemd (the service manager) starts it in a service of its own, `linuxhello-face@.service`, which may use the camera and read Howdy's face models and nothing else. The Agent only connects to its socket, `/run/linuxhello-face/face.sock`, sends the name of the account, and reads Howdy's answer. So Howdy, which looks at pictures before anyone has signed in, cannot reach the Agent's PIN records, the TPM or the system bus (#272). Without `--face` the socket is off and the face method is unavailable. An earlier version of the installer let Howdy run inside the Agent's own service instead, through a file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` and an access entry on Howdy's models; installing again removes both.
 
 What `--lock-screen` changes, in detail. KDE's lock screen asks up to three PAM services at the same time: `kde` for the password, `kde-fingerprint` for a finger, and from Plasma 6.8 `kde-face` for the face. Each service is a file that lists the PAM modules to run. Plasma's own `kde-fingerprint` runs `pam_fprintd`, which takes the fingerprint reader for as long as the screen is locked, so the Agent, which runs the fingerprint for Linux Hello, could not use it. The installer therefore does three things:
 
@@ -201,7 +201,7 @@ One thing to watch on the lock screen: it should show no fingerprint row of Plas
 
 ```sh
 linuxhello-ctl status
-journalctl -u linuxhello-agent -u linuxhello-tpm-provider -b --no-pager > lh-journal.txt
+journalctl -u linuxhello-agent -u linuxhello-tpm-provider -u 'linuxhello-face@*' -b --no-pager > lh-journal.txt
 sudo journalctl -k -b --no-pager | grep 'apparmor="DENIED"' | grep linuxhello > lh-denials.txt
 ```
 
@@ -211,13 +211,13 @@ With the change for #426 (in review), the Agent's log says for every attempt whi
 
 ```text
 linuxhello-agent: attempt: methods [Face, Fingerprint, Pin] can run, 1 needed
-linuxhello-agent: face: the compare script ended with exit status: 11
+linuxhello-agent: face: the face helper answered 11
 linuxhello-agent: method Face ended Failure(NotRecognised) after 5118 ms
 linuxhello-agent: method Fingerprint ended Success after 14272 ms
 linuxhello-agent: attempt ended Success (reason None, retry after 0 s)
 ```
 
-Exit status 11 is Howdy's "no face matched in time"; a line that says `signal` instead of `exit status` means Howdy was stopped, for example by the system call filter above. A denial is the most likely finding: the profile rules for fprintd and Howdy were written without a real reader and camera. The log files name your computer and your user name, so share them privately, not in a public issue.
+Answer 11 is Howdy's exit status for "no face matched in time"; answer 255 means Howdy could not run or was stopped, for example by the system call filter above. The face helper's own log is in its service: `journalctl -u 'linuxhello-face@*' -b`. A denial is the most likely finding: the profile rules for fprintd and Howdy were written without a real reader and camera. The log files name your computer and your user name, so share them privately, not in a public issue.
 
 ## When something goes wrong
 

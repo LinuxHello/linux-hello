@@ -1,15 +1,59 @@
-//! Tests of the face method on stand-ins for Howdy: shell scripts that exit with a given code.
+//! Tests of the face method against a stand-in for the face helper: a socket on a thread that reads
+//! the name and answers as told.
 
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use linuxhello_dbus::PromptReason;
 
 use super::*;
 
-/// A method that runs `/bin/sh -c script`, available because `/bin/sh` is there.
-fn sh(script: &str) -> FaceMethod {
-    FaceMethod::with_command("/bin/sh", vec!["-c".into(), script.into()], "/bin/sh")
+/// What the stand-in does after it read the name.
+#[derive(Clone, Copy)]
+enum Reply {
+    /// Answers with this byte.
+    Byte(u8),
+    /// Closes without an answer.
+    Nothing,
+    /// Waits until the Agent hangs up, and reports when it did.
+    Wait,
+}
+
+/// A stand-in helper for one connection; returns its socket and a channel that gets the name it
+/// read and, for [`Reply::Wait`], the moment the Agent hung up.
+fn helper(
+    reply: Reply,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    mpsc::Receiver<(String, Instant)>,
+) {
+    let dir = crate::private_tempdir();
+    let socket = dir.path().join("face.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut name = String::new();
+        reader.read_line(&mut name).unwrap();
+        let mut stream = stream;
+        match reply {
+            Reply::Byte(byte) => {
+                stream.write_all(&[byte]).unwrap();
+            }
+            Reply::Nothing => {}
+            Reply::Wait => {
+                let mut rest = String::new();
+                let _ = reader.read_line(&mut rest);
+            }
+        }
+        let _ = tell.send((name, Instant::now()));
+    });
+    (dir, socket, told)
 }
 
 #[test]
@@ -23,83 +67,59 @@ fn howdys_exit_codes_are_mapped() {
         (13, MethodEnd::Unavailable),
         (255, MethodEnd::Unavailable),
     ] {
-        let mut method = sh(&format!("exit {code}"));
-        assert_eq!(method.run(&Cancel::default()), expected, "exit {code}");
+        let (_dir, socket, _) = helper(Reply::Byte(code));
+        let mut method = FaceMethod::with_socket("anna", &socket);
+        assert_eq!(method.run(&Cancel::default()), expected, "answer {code}");
     }
 }
 
 #[test]
-fn a_child_that_is_killed_by_a_signal_is_unavailable() {
-    let mut method = sh("kill -9 $$");
-    assert_eq!(method.run(&Cancel::default()), MethodEnd::Unavailable);
+fn the_helper_is_sent_the_account_name_and_a_newline_only() {
+    let (_dir, socket, told) = helper(Reply::Byte(0));
+    let mut method = FaceMethod::with_socket("anna", &socket);
+    assert_eq!(method.run(&Cancel::default()), MethodEnd::Success);
+    assert_eq!(told.recv().unwrap().0, "anna\n");
 }
 
 #[test]
-fn a_program_that_cannot_start_is_unavailable() {
-    let mut method = FaceMethod::with_command("/nonexistent/howdy", vec![], "/bin/sh");
+fn a_helper_that_closes_without_an_answer_or_is_not_there_is_unavailable() {
+    let (_dir, socket, _) = helper(Reply::Nothing);
+    let mut method = FaceMethod::with_socket("anna", &socket);
     assert_eq!(method.run(&Cancel::default()), MethodEnd::Unavailable);
-}
-
-#[test]
-fn cancelling_ends_the_child() {
     let dir = crate::private_tempdir();
-    let marker = dir.path().join("still-running");
-    // Touches the marker every 50 ms for as long as it lives.
-    let script = format!(
-        "while true; do touch {}; sleep 0.05; done",
-        marker.display()
+    let mut absent = FaceMethod::with_socket("anna", dir.path().join("face.sock"));
+    assert!(!absent.available());
+    assert_eq!(absent.run(&Cancel::default()), MethodEnd::Unavailable);
+}
+
+#[test]
+fn the_method_is_available_only_when_the_helpers_socket_is_there() {
+    let (_dir, socket, _) = helper(Reply::Byte(0));
+    assert!(FaceMethod::with_socket("anna", &socket).available());
+    let real = FaceMethod::new("anna");
+    assert_eq!(
+        real.socket,
+        std::path::Path::new("/run/linuxhello-face/face.sock")
     );
-    let mut method = sh(&script);
+    assert_eq!(real.username, "anna");
+}
+
+#[test]
+fn cancelling_hangs_up_on_the_helper_at_once() {
+    let (_dir, socket, told) = helper(Reply::Wait);
+    let mut method = FaceMethod::with_socket("anna", &socket);
     let cancel = Cancel::default();
     let flag = cancel.clone();
     let handle = std::thread::spawn(move || method.run(&flag));
     std::thread::sleep(Duration::from_millis(300));
-    assert!(marker.exists(), "the child was running");
-    let started = Instant::now();
+    let cancelled = Instant::now();
     cancel.cancel();
     assert_eq!(handle.join().unwrap(), MethodEnd::Cancelled);
+    // The helper sees the hang-up, which is what makes it end Howdy.
+    let (_, hung_up) = told.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        hung_up.duration_since(cancelled) < Duration::from_secs(1),
         "{:?}",
-        started.elapsed()
-    );
-    // The child is gone: the marker stops being touched.
-    std::fs::remove_file(&marker).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!marker.exists(), "the child still ran after the cancel");
-}
-
-#[test]
-fn the_child_gets_an_empty_environment_and_no_input() {
-    let dir = crate::private_tempdir();
-    let out = dir.path().join("env");
-    // Records the variables it sees and succeeds only if standard input is empty.
-    let script = format!("env > {}; test -z \"$(cat)\"", out.display());
-    let mut method = sh(&script);
-    assert_eq!(method.run(&Cancel::default()), MethodEnd::Success);
-    let seen = std::fs::read_to_string(&out).unwrap();
-    // Whatever the Agent itself runs with does not reach the child.
-    assert!(!seen.contains("HOME="), "{seen}");
-    assert!(!seen.contains("USER="), "{seen}");
-    assert!(seen.contains("PATH=/usr/bin:/bin"), "{seen}");
-}
-
-#[test]
-fn the_method_is_available_only_when_howdy_is_there() {
-    let dir = crate::private_tempdir();
-    let script: PathBuf = dir.path().join("compare.py");
-    let method = FaceMethod::with_command("/bin/true", vec![], &script);
-    assert!(!method.available());
-    std::fs::write(&script, "").unwrap();
-    assert!(method.available());
-    // The real command line is fixed, and names the account and nothing else.
-    let real = FaceMethod::new("anna");
-    assert_eq!(real.command.0, Path::new("/usr/bin/python3"));
-    assert_eq!(
-        real.command.1,
-        [
-            "/lib/security/howdy/compare.py".to_string(),
-            "anna".to_string()
-        ]
+        hung_up.duration_since(cancelled)
     );
 }

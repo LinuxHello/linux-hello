@@ -1,0 +1,24 @@
+# The face helper's socket (ADR-0023, amendment of 2026-12-01; #272). Install as
+# /usr/lib/systemd/system/linuxhello-face.socket and enable it.
+#
+# The Agent checks a face by connecting here and sending an account name; systemd starts one
+# linuxhello-face@.service for each connection, and that runs Howdy in a unit and an AppArmor
+# profile of its own. Only root and the Agent's group may connect, so no other program can make the
+# camera look for a face.
+[Unit]
+Description=Linux Hello face helper socket
+Documentation=https://github.com/LinuxHello/linux-hello
+
+[Socket]
+ListenStream=/run/linuxhello-face/face.sock
+SocketUser=root
+SocketGroup=linuxhello
+SocketMode=0660
+DirectoryMode=0755
+# One service instance per connection, with the connection as its standard input and output.
+Accept=yes
+# A sign-in runs one face check at a time; a few at once cover several seats and sudo. More waits.
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

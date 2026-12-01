@@ -260,7 +260,7 @@ jobs:
           set -euo pipefail
           run=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && paths="$(git diff --name-only --no-renames HEAD^1 HEAD)"; then
-            if ! printf '%s\n' "$paths" | grep -Eq '^(security/|crates/linuxhello-(agent|dbus)/|Cargo\.(lock|toml)$|rust-toolchain\.toml$|scripts/ci/confinement\.sh$|\.github/workflows/ci\.yml$)'; then
+            if ! printf '%s\n' "$paths" | grep -Eq '^(security/|crates/linuxhello-(agent|dbus|face-helper)/|Cargo\.(lock|toml)$|rust-toolchain\.toml$|scripts/ci/confinement\.sh$|\.github/workflows/ci\.yml$)'; then
               run=false
             fi
           fi
@@ -276,7 +276,7 @@ jobs:
         run: rustup target add --toolchain "$(grep '^channel' rust-toolchain.toml | cut -d'"' -f2)" x86_64-unknown-linux-musl
       - name: Build the static Agent
         if: steps.scope.outputs.run == 'true'
-        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p linuxhello-agent
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-face-helper
       - name: Install the Agent as a package would and check the confinement
         if: steps.scope.outputs.run == 'true'
         run: bash scripts/ci/confinement.sh

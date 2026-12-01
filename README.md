@@ -38,6 +38,7 @@ Homepage: [linuxhello.github.io](https://linuxhello.github.io/).
 | `crates/linuxhello-dbus` | Shared D-Bus interface names and types |
 | `crates/linuxhello-agent` | Agent: unlock state, auth state, routing policy, PIN, enrolment, reset |
 | `crates/pam-linuxhello` | PAM module: parallel face, fingerprint and PIN |
+| `crates/linuxhello-face-helper` | Face helper: runs Howdy for the Agent in a service of its own, with the camera and nothing of the Agent's |
 | `crates/linuxhello-tpm-provider` | Device-bound passkeys: TPM keys behind the virtual CTAP authenticator |
 | `crates/linuxhello-kpxc-bridge` | Portable passkeys from KeePassXC, behind the virtual CTAP authenticator |
 | `crates/linuxhello-ctl` | CLI |
