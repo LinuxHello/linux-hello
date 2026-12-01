@@ -290,6 +290,46 @@ fn a_prompt_without_reports_is_closed_by_the_next_call() {
     });
 }
 
+#[test]
+fn a_stale_prompt_closed_by_any_state_changing_call_is_announced_at_once() {
+    // Every call that closes stale prompts sends their `Closed` at once, not only when some later
+    // call happens to flush (R-20, #362). `Authenticate`, `SetPin`, `ChangePin` and `Reset` used to
+    // close the prompt and keep quiet; the subscriber waited for the next unrelated call.
+    for member in ["Authenticate", "SetPin", "ChangePin", "Reset"] {
+        let daemon = Daemon::start();
+        run(async {
+            let config = Config {
+                max_idle: std::time::Duration::from_millis(300),
+                ..Config::new(vec![])
+            };
+            let _service = serve(Builder::address(daemon.address.as_str()), config)
+                .await
+                .expect("serve the Agent");
+            let (owner, follower) = (connect(&daemon).await, connect(&daemon).await);
+            let stale = pid("stale");
+            call(&owner, "OpenPrompt", &(stale.as_str(), i64::from(my_uid())))
+                .await
+                .expect("open the prompt");
+            let mut heard = signals(&follower, "Closed").await;
+            call(&follower, "Subscribe", &(stale.as_str(),))
+                .await
+                .expect("subscribe");
+            async_io::Timer::after(std::time::Duration::from_millis(600)).await;
+            // The call itself may be refused (no such prompt, no PIN service in this test); what
+            // matters is that the stale prompt's subscriber is told before anything else happens.
+            let other = pid("other");
+            let _ = match member {
+                "Authenticate" => call(&owner, member, &(other.as_str(), "login")).await,
+                _ => call(&owner, member, &(other.as_str(),)).await,
+            };
+            let note = next_within(&mut heard, 2000).await;
+            let note = note.unwrap_or_else(|| panic!("{member} closed the prompt silently"));
+            let (prompt,): (String,) = note.body().deserialize().expect("the body");
+            assert_eq!(prompt, stale, "{member}");
+        });
+    }
+}
+
 /// An audit sink that keeps what it is given.
 #[derive(Clone, Default)]
 struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Event>>>);

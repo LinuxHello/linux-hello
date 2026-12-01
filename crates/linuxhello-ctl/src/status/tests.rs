@@ -518,3 +518,77 @@ fn an_unknown_caller_is_a_condition_not_a_clean_result() {
     );
     assert!(!out.contains("no conditions"));
 }
+
+/// Seconds since the Unix epoch now, by the system clock.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Writes the Agent's lockout file beside the state directory with `records` as
+/// `(uid, failures, locked_until)`, mode 0600.
+fn lockout_file(tree: &Tree, records: &[(u32, u32, u64)]) -> PathBuf {
+    let mut text = String::new();
+    for (uid, failures, until) in records {
+        text.push_str(&format!(
+            "[[record]]\nuid = {uid}\nfailures = {failures}\nlockouts = 1\nlocked_until = {until}\n"
+        ));
+    }
+    let path = tree.tmp.path().join("pinlock.toml");
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+#[test]
+fn status_for_a_user_whose_pin_is_locked_says_for_how_long() {
+    let tree = tree();
+    lockout_file(&tree, &[(1000, 0, now() + 500), (1001, 0, now() + 5000)]);
+    let (code, out, _) = go(&tree, &tree.users, &["status", "--user", "anna"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        out, "pin-locked  warning  Your PIN is locked for 9 more minutes.\n",
+        "only anna's own lock, in whole minutes"
+    );
+}
+
+#[test]
+fn a_lockout_that_has_ended_is_not_a_condition() {
+    let tree = tree();
+    lockout_file(&tree, &[(1000, 1, now().saturating_sub(10))]);
+    let (_, out, _) = go(&tree, &tree.users, &["status", "--user", "1000"]);
+    assert_eq!(out, "no conditions\n");
+}
+
+#[test]
+fn doctor_names_each_locked_user() {
+    let tree = sound_tree();
+    lockout_file(&tree, &[(1000, 0, now() + 120), (1002, 0, now() + 60)]);
+    let (code, out, _) = go_on(&FakeHost::all_ok(), &tree, &tree.users, &["doctor"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("[uid 1000] pin-locked  warning  Your PIN is locked for 2 more minutes."),
+        "{out}"
+    );
+    assert!(
+        out.contains("[uid 1002] pin-locked  warning  Your PIN is locked for 1 more minute."),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_lockout_file_that_cannot_be_trusted_is_reported_as_damaged_not_as_no_lock() {
+    let tree = tree();
+    let path = lockout_file(&tree, &[(1000, 0, now() + 500)]);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let (_, out, _) = go(&tree, &tree.users, &["status", "--user", "anna"]);
+    assert_eq!(
+        out,
+        format!(
+            "pin-lock-damaged  severe  {}\n",
+            linuxhello_dbus::status::PIN_LOCK_DAMAGED_SENTENCE
+        )
+    );
+}

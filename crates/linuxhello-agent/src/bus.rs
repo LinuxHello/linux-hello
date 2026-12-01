@@ -176,9 +176,12 @@ impl AgentService {
     }
 
     /// Moves the Agent's clock forward and closes the prompts that have had no report for too
-    /// long, before a call changes state.
-    fn tick(&mut self) {
+    /// long, before a call changes state, and tells their subscribers at once: a prompt closed
+    /// here is never left unannounced until some later call flushes
+    /// (`a_stale_prompt_closed_by_any_state_changing_call_is_announced_at_once`, R-20, #362).
+    async fn tick(&mut self, connection: &Connection) {
         self.api.advance(self.started.elapsed());
+        self.flush(connection).await;
     }
 
     /// A service with a user policy store.
@@ -259,7 +262,7 @@ impl AgentService {
         header: &Header<'_>,
         connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let (Some(pin_change), Some(lock), Some(updates)) = (
             self.pin_change.clone(),
@@ -729,7 +732,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let subject = match subject_uid {
             -1 => None,
             uid => Some(u32::try_from(uid).map_err(|_| to_bus(ApiError::InvalidArgument))?),
@@ -757,7 +760,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let values: Vec<&str> = values.iter().map(String::as_str).collect();
         let result = self.api.report_state(caller, prompt_id, signal, &values);
@@ -825,7 +828,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let sender = header
             .sender()
@@ -844,7 +847,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let sender = header
             .sender()
@@ -863,7 +866,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let result = self.api.close_prompt(caller, prompt_id);
         self.flush(connection).await;
@@ -889,7 +892,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         // The process id is the bus daemon's word about the caller, not the caller's own: it is what
         // logind is asked about when the context needs a seat.
         let (caller, process) = caller_and_process(connection, header.sender()).await;
@@ -1017,7 +1020,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         if !FINGERS.contains(&finger) {
             return Err(to_bus(ApiError::InvalidArgument));
         }
@@ -1103,7 +1106,7 @@ impl AgentService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
-        self.tick();
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender()).await;
         let (Some(pin_change), Some(lock), Some(updates)) = (
             self.pin_change.clone(),

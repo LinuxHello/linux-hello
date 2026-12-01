@@ -357,3 +357,68 @@ fn every_outcome_is_said_in_words_and_only_success_exits_zero() {
     assert_eq!(describe("failure", "", 0, false).1, 1);
     assert_eq!(describe("something new", "", 0, false).1, 1);
 }
+
+/// `read_pin` over the bytes a terminal would send.
+fn typed(bytes: &[u8]) -> Option<Vec<u8>> {
+    read_pin(&mut &bytes[..]).map(|pin| pin.to_vec())
+}
+
+#[test]
+fn a_pin_typed_at_the_terminal_ends_at_enter() {
+    assert_eq!(typed(b"1234\n"), Some(b"1234".to_vec()));
+    assert_eq!(typed(b"1234\r"), Some(b"1234".to_vec()));
+    assert_eq!(
+        typed(b"1234"),
+        Some(b"1234".to_vec()),
+        "end of input ends it too"
+    );
+}
+
+#[test]
+fn nothing_after_enter_is_read() {
+    let input = b"1234\nsecond";
+    let mut reader = &input[..];
+    assert_eq!(
+        read_pin(&mut reader).map(|p| p.to_vec()),
+        Some(b"1234".to_vec())
+    );
+    assert_eq!(reader, b"second", "the bytes after Enter stay unread");
+}
+
+#[test]
+fn ctrl_c_while_typing_a_pin_cancels_and_returns_nothing() {
+    assert_eq!(typed(b"12\x0334\n"), None);
+    assert_eq!(typed(b"\x03"), None);
+}
+
+#[test]
+fn ctrl_d_on_an_empty_line_cancels() {
+    assert_eq!(typed(b"\x04"), None);
+}
+
+#[test]
+fn backspace_removes_the_last_character_whole() {
+    assert_eq!(typed(b"125\x7f3\n"), Some(b"123".to_vec()));
+    assert_eq!(typed(b"12\x08\x083\n"), Some(b"3".to_vec()));
+    assert_eq!(
+        typed(b"\x7f\x7f1\n"),
+        Some(b"1".to_vec()),
+        "backspace on nothing is nothing"
+    );
+    // "1é" then Backspace: both bytes of é go.
+    assert_eq!(typed("1é\x7f2\n".as_bytes()), Some(b"12".to_vec()));
+}
+
+#[test]
+fn a_pin_longer_than_the_agent_accepts_is_refused_not_cut() {
+    let mut long = vec![b'7'; PIN_BYTES];
+    long.push(b'\n');
+    assert_eq!(
+        typed(&long).map(|p| p.len()),
+        Some(PIN_BYTES),
+        "the limit itself fits"
+    );
+    let mut longer = vec![b'7'; PIN_BYTES + 1];
+    longer.push(b'\n');
+    assert_eq!(typed(&longer), None);
+}

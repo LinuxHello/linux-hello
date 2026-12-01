@@ -167,3 +167,27 @@ fn a_loads_request_survives_encoding_and_is_exactly_one_request() {
     assert!(decode_request(&longer).is_none());
     assert!(decode_request(&body[..body.len() - 1]).is_none());
 }
+
+#[test]
+fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
+    for request in [
+        Request::Limits,
+        Request::Loads { blobs: blobs() },
+        Request::Enrol { auth: auth(1) },
+        Request::Verify {
+            blobs: blobs(),
+            auth: auth(2),
+        },
+        Request::ChangeAuth {
+            blobs: blobs(),
+            old: auth(3),
+            new: auth(4),
+        },
+    ] {
+        let reserved = request_length(&request);
+        let body = encode_request(&request).unwrap();
+        // Every byte was reserved up front, and no more were needed: the buffer was never moved.
+        assert_eq!(body.len(), reserved);
+        assert_eq!(body.capacity(), reserved);
+    }
+}
