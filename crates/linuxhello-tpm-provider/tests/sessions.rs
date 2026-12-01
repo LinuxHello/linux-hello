@@ -4,6 +4,9 @@
 //! service sends. A control first shows that the method sees what it should: a plain password
 //! session puts the value into the stream. Then enrolling, checking and changing a PIN through the
 //! key service must leave neither the old nor the new value in it.
+//!
+//! A second proxy reads which key each session's salt is encrypted to: a check and a change must
+//! use the root key named by the record, not the primary the TPM's answer named (R-25, #367).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -187,4 +190,154 @@ fn tpm_sessions_keep_both_values_of_a_change_off_the_interface() {
             "the {name} value of a change crossed in clear"
         );
     }
+}
+
+/// Reads one TPM command or response from `stream`: the 10-byte header, whose bytes 2 to 6 are the
+/// size of the whole frame, then the rest. `None` when the stream ends.
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut frame = vec![0_u8; 10];
+    stream.read_exact(&mut frame).ok()?;
+    let size = u32::from_be_bytes(frame[2..6].try_into().unwrap()) as usize;
+    frame.resize(size.max(10), 0);
+    stream.read_exact(&mut frame[10..]).ok()?;
+    Some(frame)
+}
+
+/// The big-endian number of four bytes at `at` in `frame`.
+fn word(frame: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(frame[at..at + 4].try_into().unwrap())
+}
+
+/// The command codes this test reads, from the TPM 2.0 specification, part 2.
+const CREATE_PRIMARY: u32 = 0x131;
+const LOAD: u32 = 0x157;
+const START_AUTH_SESSION: u32 = 0x176;
+/// The handle that names no key.
+const TPM_RH_NULL: u32 = 0x4000_0007;
+
+/// What a client and a TPM said, command by command, as a proxy on the TPM interface sees it.
+#[derive(Clone, Default)]
+struct Dialogue(Arc<Mutex<Vec<Exchange>>>);
+
+/// One command and the TPM's answer to it.
+type Exchange = (Vec<u8>, Vec<u8>);
+
+/// What the dialogue says about the keys that salted sessions.
+#[derive(Debug, Default, PartialEq)]
+struct Salts {
+    /// Sessions whose salt was encrypted to the storage primary, whose public area is the one the
+    /// TPM's answer to `CreatePrimary` named.
+    to_the_primary: usize,
+    /// Sessions whose salt was encrypted to the key loaded just before, whose public area is the one
+    /// the client gave in `Load`, from the record on disk.
+    to_the_loaded_key: usize,
+    /// Sessions with no salt: the ones that load a key, which carry no authorisation value.
+    unsalted: usize,
+    /// Sessions salted to any other key.
+    other: usize,
+}
+
+impl Dialogue {
+    /// A proxy in front of `soft` that keeps every command with its answer; returns its TCTI string.
+    fn start(&self, soft: &SoftTpm) -> String {
+        let (target, log) = (soft.port, self.0.clone());
+        loop {
+            let data = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = data.local_addr().unwrap().port();
+            let Ok(control) = TcpListener::bind(("127.0.0.1", port + 1)) else {
+                continue;
+            };
+            forward(control, target + 1, |_| {});
+            thread::spawn(move || {
+                for mut client in data.incoming().flatten() {
+                    let mut server = TcpStream::connect(("127.0.0.1", target)).unwrap();
+                    while let Some(command) = read_frame(&mut client) {
+                        server.write_all(&command).unwrap();
+                        let Some(answer) = read_frame(&mut server) else {
+                            break;
+                        };
+                        log.lock().unwrap().push((command, answer.clone()));
+                        if client.write_all(&answer).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            return format!("swtpm:host=127.0.0.1,port={port}");
+        }
+    }
+
+    /// Forgets everything said so far.
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    /// Which key salted each session started since the last [`Self::clear`]. A command's first
+    /// handle is at byte 10, and so is the handle a successful `CreatePrimary` or `Load` returns.
+    fn salts(&self, primary: u32) -> Salts {
+        let mut salts = Salts::default();
+        let mut loaded = None;
+        for (command, answer) in self.0.lock().unwrap().iter() {
+            let succeeded = word(answer, 6) == 0;
+            match word(command, 6) {
+                LOAD if succeeded => loaded = Some(word(answer, 10)),
+                START_AUTH_SESSION => match word(command, 10) {
+                    TPM_RH_NULL => salts.unsalted += 1,
+                    key if key == primary => salts.to_the_primary += 1,
+                    key if Some(key) == loaded => salts.to_the_loaded_key += 1,
+                    _ => salts.other += 1,
+                },
+                _ => {}
+            }
+        }
+        salts
+    }
+
+    /// The handle of the storage primary the client made.
+    fn primary(&self) -> u32 {
+        let log = self.0.lock().unwrap();
+        let (_, answer) = log
+            .iter()
+            .find(|(command, answer)| word(command, 6) == CREATE_PRIMARY && word(answer, 6) == 0)
+            .expect("the client made a primary");
+        word(answer, 10)
+    }
+}
+
+#[test]
+fn a_check_and_a_change_salt_their_session_to_the_key_the_record_names() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let dialogue = Dialogue::default();
+    let mut tpm = linuxhello_tpm_provider::testing::open_when_ready(&dialogue.start(&soft));
+    let primary = dialogue.primary();
+    // The control: a new key is made in a session salted to the primary, because there is no record
+    // yet that could name the key to trust. It shows that the proxy reads the sessions right.
+    dialogue.clear();
+    let blobs = tpm.enrol(&OLD).unwrap();
+    assert_eq!(
+        dialogue.salts(primary),
+        Salts {
+            to_the_primary: 1,
+            ..Salts::default()
+        },
+        "the control: an enrolment salts one session to the primary"
+    );
+    // A check and a change salt their session to the root key loaded from the record. An active
+    // interposer on the TPM interface could have answered `CreatePrimary` with a key of its own and
+    // opened a salt encrypted to it; it cannot answer `Load` with another key, because the TPM stack
+    // compares the loaded key's name with the public area it was given (R-25, #367).
+    dialogue.clear();
+    assert_eq!(tpm.verify(&blobs, &OLD), Ok(true));
+    assert_eq!(tpm.verify(&blobs, &WRONG), Ok(false));
+    let changed = tpm.change_auth(&blobs, &OLD, &NEW).unwrap();
+    assert_eq!(
+        dialogue.salts(primary),
+        Salts {
+            to_the_loaded_key: 3,
+            unsalted: 3,
+            ..Salts::default()
+        },
+        "a check or a change salted its session to a key the record does not name"
+    );
+    assert_eq!(tpm.verify(&changed, &NEW), Ok(true));
 }

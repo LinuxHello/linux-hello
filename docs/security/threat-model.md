@@ -160,6 +160,7 @@ The columns *Actor*, *Entry point* and *Asset* use the ids above. *Answered by* 
 | T19 | **No evidence.** An unlock, signature, PIN change or reset leaves no record, or the record holds a secret | All | journald | A10 | P-27, P-13 |
 | T20 | **Supply chain.** A malicious crate, workflow or release file | M5 | CI, release | A11 | **Implemented**: the quality gate, `cargo-deny`, `cargo-audit` and release provenance ([README](README.md#properties)) |
 | T21 | **A helper lies.** Howdy, fprintd or KeePassXC returns a false match or assertion | M6 | Match results, KeePassXC protocol | A3, A6 | P-06, P-07 (a helper's answer alone releases nothing) |
+| T22 | **TPM bus interposer.** A device clipped onto the wires between the processor and a discrete TPM chip records the traffic, or answers in the TPM's place, to learn the value derived from the PIN. Recording alone learns nothing: every value travels in an encrypted session. An active interposer could answer the command that makes the storage primary with a key of its own and open a session salted to it; checks and changes of a PIN are therefore salted to the user's root key, whose public half comes from the record on disk and not from the TPM's answer. Enrolment, made once and before any record exists, still trusts the TPM's answer (review finding R-25, #367) | M4 | The TPM interface | A1, A4 | P-33 |
 
 ## Open questions
 
