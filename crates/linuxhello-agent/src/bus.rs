@@ -619,19 +619,27 @@ static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 /// closes its end of a socket pair when done, which wakes this one. `None` when [`MAX_PROBES`] are
 /// running, when no thread or socket can be had, or when `work` panicked.
 async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    use std::sync::atomic::Ordering;
+    off_thread_counted(&PROBES, work).await
+}
+
+/// [`off_thread`], counting the running calls in `running`.
+async fn off_thread_counted<T: Send + 'static>(
+    running: &'static std::sync::atomic::AtomicUsize,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     /// Gives the place back when the wait ends, however it ends.
-    struct Place;
+    struct Place(&'static AtomicUsize);
     impl Drop for Place {
         fn drop(&mut self) {
-            PROBES.fetch_sub(1, Ordering::SeqCst);
+            self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    if PROBES.fetch_add(1, Ordering::SeqCst) >= MAX_PROBES {
-        PROBES.fetch_sub(1, Ordering::SeqCst);
+    if running.fetch_add(1, Ordering::SeqCst) >= MAX_PROBES {
+        running.fetch_sub(1, Ordering::SeqCst);
         return None;
     }
-    let _place = Place;
+    let _place = Place(running);
     let (done, wake) = std::os::unix::net::UnixStream::pair().ok()?;
     let wake = async_io::Async::new(wake).ok()?;
     let slot = Arc::new(Mutex::new(None));
@@ -1377,21 +1385,24 @@ impl AgentService {
 
 #[cfg(test)]
 mod tests {
-    use super::{off_thread, MAX_PROBES};
+    use super::{off_thread_counted, MAX_PROBES};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     #[test]
     fn work_done_off_the_bus_thread_comes_back() {
-        assert_eq!(
-            futures_lite::future::block_on(off_thread(|| 41 + 1)),
-            Some(42)
-        );
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let answer = futures_lite::future::block_on(off_thread_counted(&RUNNING, || 41 + 1));
+        assert_eq!(answer, Some(42));
     }
 
     #[test]
     fn work_that_panics_is_nobody_can_tell() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
         let answer: Option<u8> =
-            futures_lite::future::block_on(off_thread(|| panic!("the probe failed")));
+            futures_lite::future::block_on(off_thread_counted(&RUNNING, || {
+                panic!("the probe failed")
+            }));
         assert_eq!(answer, None);
     }
 
@@ -1399,11 +1410,12 @@ mod tests {
     /// `MAX_PROBES` threads; the rest are answered "nobody can tell" at once.
     #[test]
     fn no_more_than_four_probes_run_at_once() {
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
         // Six callers at once, each waiting on a probe that takes half a second.
         let callers: Vec<_> = (0..MAX_PROBES + 2)
             .map(|_| {
                 std::thread::spawn(|| {
-                    futures_lite::future::block_on(off_thread(|| {
+                    futures_lite::future::block_on(off_thread_counted(&RUNNING, || {
                         std::thread::sleep(Duration::from_millis(500));
                         true
                     }))
@@ -1411,14 +1423,13 @@ mod tests {
             })
             .collect();
         let answers: Vec<Option<bool>> = callers.into_iter().map(|c| c.join().unwrap()).collect();
-        let ran = answers.iter().filter(|a| a.is_some()).count();
-        // At most four ran (another test of this module may hold a place for a moment).
-        assert!((1..=MAX_PROBES).contains(&ran), "{answers:?}");
-        assert!(
-            answers.contains(&None),
-            "the rest were refused: {answers:?}"
+        assert_eq!(
+            answers.iter().filter(|a| a.is_some()).count(),
+            MAX_PROBES,
+            "{answers:?}"
         );
         // Every place is given back: the next call runs.
-        assert_eq!(futures_lite::future::block_on(off_thread(|| 1)), Some(1));
+        let next = futures_lite::future::block_on(off_thread_counted(&RUNNING, || 1));
+        assert_eq!(next, Some(1));
     }
 }
