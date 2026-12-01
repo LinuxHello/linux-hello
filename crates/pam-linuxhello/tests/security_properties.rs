@@ -1,9 +1,7 @@
-//! Placeholder tests for the security properties that the PAM module (C4 container `pamModule`) owns.
-//!
-//! Each test is named after its property in `docs/security/properties.md` and is
-//! `#[ignore]`d with the reason it cannot be written yet. A placeholder is not a passing
-//! test: it panics if it is run. Remove the `#[ignore]`, write the test and watch it fail
-//! before writing the code it tests.
+//! Tests of the security properties that the PAM module (C4 container `pamModule`) owns, each named
+//! after its property in `docs/security/properties.md`. P-21 is tested next to the client it
+//! concerns (`pam_success_for_another_user_is_not_success` in `src/client/tests.rs`), and the
+//! entry points inside a real Linux-PAM in `tests/pam_host.rs`.
 
 /// P-20: see `docs/security/properties.md`. With no bus, or a bus on which nobody owns the Agent's
 /// name, the module answers unavailable, never success.
@@ -42,13 +40,6 @@ fn pam_never_succeeds_when_agent_is_unreachable() {
             assert_eq!(code, Code::Unavailable, "{bus} {context}");
         }
     }
-}
-
-/// P-21: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, not blocked: the entry points exist (`src/entry.rs`); the test needs a PAM host and is not written yet"]
-fn pam_success_for_another_user_is_not_success() {
-    unimplemented!("P-21: write this test");
 }
 
 /// Every `.rs` file under `dir`.
