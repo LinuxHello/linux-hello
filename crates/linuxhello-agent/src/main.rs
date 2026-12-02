@@ -19,13 +19,14 @@ use std::time::Duration;
 use linuxhello_agent::audit::Audit;
 use linuxhello_agent::bus::logind::LogindProbe;
 use linuxhello_agent::bus::polkit::Polkit;
-use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Fingerprints, PinChange};
+use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
+use linuxhello_agent::methods::face::{FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
 use linuxhello_agent::methods::pin::{
     CachedKeyProbe, KeyAwareVerifier, KeyProbe, PinInbox, PinMethod, PinVerifier,
 };
-use linuxhello_agent::methods::{face::FaceMethod, username_of};
+use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
@@ -211,6 +212,12 @@ async fn run() -> zbus::Result<()> {
         // The finger calls of the settings page.
         fingerprints: Some(Fingerprints {
             fprintd: Fprintd::default(),
+            username_of: Arc::new(account_name),
+            verifier: Arc::clone(&verifier_for_fingers),
+        }),
+        // The face calls of the settings page, through the face helper (#315).
+        faces: Some(Faces {
+            helper: FaceHelper::default(),
             username_of: Arc::new(account_name),
             verifier: verifier_for_fingers,
         }),

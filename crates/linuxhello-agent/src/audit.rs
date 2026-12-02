@@ -80,6 +80,10 @@ pub enum Action {
     Reset,
     /// A fingerprint was enrolled.
     Enrolment,
+    /// A face model was recorded (ADR-0027, point 3; #315).
+    FaceEnrolment,
+    /// The settings page's face test: one recognition attempt that signs nobody in.
+    FaceTest,
 }
 
 impl Action {
@@ -91,6 +95,8 @@ impl Action {
             Self::PinChange => "pin_change",
             Self::Reset => "reset",
             Self::Enrolment => "enrolment",
+            Self::FaceEnrolment => "face_enrolment",
+            Self::FaceTest => "face_test",
         }
     }
 
@@ -102,6 +108,8 @@ impl Action {
             Self::PinChange => "PIN change ended",
             Self::Reset => "reset ended",
             Self::Enrolment => "fingerprint enrolment ended",
+            Self::FaceEnrolment => "face enrolment ended",
+            Self::FaceTest => "face test ended",
         }
     }
 }
