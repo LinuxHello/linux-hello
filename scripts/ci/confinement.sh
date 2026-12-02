@@ -219,11 +219,23 @@ check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flo
 stub 11
 check "a_face_that_howdy_rejects_is_a_failure_with_a_reason" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "RESULT failure .not-recognised"'
 # Where Howdy runs: in an instance of the face unit, under the helper's profile, for the account
-# being signed in, and not in the Agent's unit. The stand-in accepts only if all of that is true.
-stub_py 'import sys' 'cgroup = open("/proc/self/cgroup").read()' 'label = open("/proc/self/attr/current").read()' \
-  'ok = "linuxhello-face@" in cgroup and "linuxhello-agent" not in cgroup and label.startswith("linuxhello-face-helper")' \
-  'sys.exit(0 if ok and sys.argv[1] == "lh" and sys.flags.isolated else 11)'
-check "howdy_runs_in_the_face_unit_under_the_helpers_profile" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+# being signed in, and not in the Agent's unit. The stand-in checks its label, its argument and its
+# isolated mode, then waits three seconds; meanwhile the check reads its control group from outside,
+# because the helper's profile does not let Howdy read /proc/self/cgroup, which Howdy does not need.
+stub_py 'import sys, time' 'label = open("/proc/self/attr/current").read()' \
+  'ok = label.startswith("linuxhello-face-helper") and sys.argv[1] == "lh" and sys.flags.isolated' \
+  'time.sleep(3)' 'sys.exit(0 if ok else 11)'
+face_unit_check() {
+  sudo -u lh python3 /tmp/auth_flow.py $LHUID > /tmp/face_unit.out 2>&1 &
+  local flow=$! pid="" cgroup
+  for _ in $(seq 50); do pid=$(pgrep -f -n '/lib/security/howdy/compare.py' || true); [ -n "$pid" ] && break; sleep 0.1; done
+  [ -n "$pid" ] || { echo "the stand-in never ran"; wait $flow; return 1; }
+  cgroup=$(sudo cat /proc/$pid/cgroup)
+  wait $flow
+  case $cgroup in *linuxhello-agent*) echo "Howdy runs in the Agent's unit: $cgroup"; return 1 ;; *linuxhello-face@*) ;; *) echo "Howdy runs outside the face unit: $cgroup"; return 1 ;; esac
+  grep -q "^RESULT success" /tmp/face_unit.out || { cat /tmp/face_unit.out; return 1; }
+}
+check "howdy_runs_in_the_face_unit_under_the_helpers_profile" face_unit_check
 # What Howdy cannot reach: the Agent's state with the PIN records, the TPM provider's socket, the
 # system bus and the network. The stand-in accepts only if every one of them is refused.
 stub_py 'import os, socket, sys' 'def refused(attempt):' '    try:' '        attempt()' '        return False' '    except OSError:' '        return True' \
