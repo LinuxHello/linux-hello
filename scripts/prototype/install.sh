@@ -11,7 +11,7 @@
 #   scripts/prototype/install.sh --console       also enable for login on a text console (/etc/pam.d/login)
 #   scripts/prototype/install.sh --greeter       also install the Linux Hello Greeter, the login screen
 #                                                for greetd, and enable for greetd's login (/etc/pam.d/login)
-#   scripts/prototype/install.sh --face          let Howdy, which the Agent starts, use the camera
+#   scripts/prototype/install.sh --face          switch on the face helper, which runs Howdy with the camera
 #   scripts/prototype/install.sh --settings      also install Linux Hello's page in System Settings
 #   scripts/prototype/install.sh --no-build      install what target/ already holds
 #
@@ -99,7 +99,7 @@ musl=$root/target/x86_64-unknown-linux-musl/release
 rel=$root/target/release
 if [[ $build == yes ]]; then
   step "building (release): the Agent and the CLI static, the provider and the PAM module for this system"
-  cargo build --release --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl
+  cargo build --release --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl -p linuxhello-face-helper
   cargo build --release -p linuxhello-tpm-provider -p pam-linuxhello
 fi
 plasma=$root/plasma/target/release
@@ -118,7 +118,7 @@ if [[ $greeter == yes && $build == yes ]]; then
   (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release)
   QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
 fi
-for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
+for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$musl/linuxhello-face-helper" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
   [[ -f "$f" ]] || die "$f not found (run without --no-build)"
 done
 if ldd "$rel/linuxhello-tpm-provider" | grep -q "not found"; then
@@ -134,41 +134,42 @@ sudo systemd-sysusers "$sec/systemd/linuxhello.sysusers"
 if id -nG linuxhello 2>/dev/null | tr ' ' '\n' | grep -qx tss; then sudo gpasswd -d linuxhello tss >/dev/null; fi
 sudo install -D -m755 "$musl/linuxhello-agent" /usr/libexec/linuxhello/linuxhello-agent
 sudo install -D -m755 "$rel/linuxhello-tpm-provider" /usr/libexec/linuxhello/linuxhello-tpm-provider
+sudo install -D -m755 "$musl/linuxhello-face-helper" /usr/libexec/linuxhello/linuxhello-face-helper
 sudo install -D -m755 "$musl/linuxhello-ctl" /usr/bin/linuxhello-ctl
 sudo install -D -m644 "$root/plasma/autostart/linuxhello-notify.desktop" /etc/xdg/autostart/linuxhello-notify.desktop
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Agent1.conf
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.service" /usr/share/dbus-1/system-services/io.github.LinuxHello.Agent1.service
 sudo install -m644 "$sec/apparmor/linuxhello-agent" /etc/apparmor.d/linuxhello-agent
 sudo install -m644 "$sec/apparmor/linuxhello-tpm-provider" /etc/apparmor.d/linuxhello-tpm-provider
+sudo install -m644 "$sec/apparmor/linuxhello-face-helper" /etc/apparmor.d/linuxhello-face-helper
+sudo install -m644 "$sec/apparmor/linuxhello-face-enrol" /etc/apparmor.d/linuxhello-face-enrol
 sudo install -D -m644 "$sec/polkit/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
 sudo install -D -m644 "$sec/polkit/io.github.LinuxHello.policy" /usr/share/polkit-1/actions/io.github.LinuxHello.policy
 sudo install -m644 "$sec/systemd/linuxhello-agent.service" /usr/lib/systemd/system/linuxhello-agent.service
 sudo install -m644 "$sec/systemd/linuxhello-tpm-provider.service" /usr/lib/systemd/system/linuxhello-tpm-provider.service
+sudo install -m644 "$sec/systemd/linuxhello-face.socket" /usr/lib/systemd/system/linuxhello-face.socket
+sudo install -m644 "$sec/systemd/linuxhello-face@.service" "/usr/lib/systemd/system/linuxhello-face@.service"
+sudo install -m644 "$sec/systemd/linuxhello-face-enrol.socket" /usr/lib/systemd/system/linuxhello-face-enrol.socket
+sudo install -m644 "$sec/systemd/linuxhello-face-enrol@.service" "/usr/lib/systemd/system/linuxhello-face-enrol@.service"
 security_dir=/usr/lib/x86_64-linux-gnu/security
 sudo install -D -m644 "$rel/libpam_linuxhello.so" "$security_dir/pam_linuxhello.so"
 
-# The face method runs Howdy's compare script as a child of the Agent, inside the Agent's unit. The
-# unit admits no device but the TPM, and Howdy keeps its face models for root, so without these two
-# changes a face is never checked. Both are for this prototype only; a helper unit for Howdy with its
-# own rights replaces them (#272).
+# The face method: the Agent asks the face helper over its sockets, and systemd runs the helper and
+# Howdy in units of their own, with the camera and Howdy's models (#272): one that checks a face and
+# writes nothing, one that records and deletes face models (#315). --face switches both sockets on;
+# without it the face method is unavailable. An earlier install let Howdy run inside the
+# Agent's unit, with a drop-in and an ACL on the models for the Agent's user: both are taken away.
 face_dropin=/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf
 howdy=/lib/security/howdy
+sudo rm -f "$face_dropin"
+for models in "$howdy/models" /etc/howdy/models; do
+  if [[ -d $models ]] && command -v setfacl >/dev/null; then
+    sudo setfacl -R -x u:linuxhello "$models" 2>/dev/null || true
+  fi
+done
 if [[ $face == yes ]]; then
-  step "letting Howdy use the camera (--face)"
+  step "switching the face helper on (--face)"
   [[ -f $howdy/compare.py ]] || echo "   warning: $howdy/compare.py not found: install Howdy first, or the face method stays unavailable"
-  printf '%s\n' "$MARK: lets Howdy, which the Agent starts, open the camera" '[Service]' \
-    'DeviceAllow=char-video4linux rw' 'SupplementaryGroups=video' \
-    | sudo install -D -m644 /dev/stdin "$face_dropin"
-  # Howdy 2 keeps the face models under its own directory, Howdy 3 in /etc/howdy/models.
-  for models in "$howdy/models" /etc/howdy/models; do
-    if [[ -d $models ]] && ! sudo -u linuxhello test -r "$models"; then
-      command -v setfacl >/dev/null || die "setfacl is needed to let the Agent read Howdy's models (sudo apt install acl)"
-      sudo setfacl -R -m u:linuxhello:rX "$models"
-      echo "   $models: readable by the Agent's user (an ACL; uninstall.sh removes it)"
-    fi
-  done
-else
-  sudo rm -f "$face_dropin"
 fi
 
 # --greeter: the account greetd runs the greeter as (`user` of [default_session], `_greetd` on
@@ -187,12 +188,17 @@ if [[ $greeter == yes ]]; then
 fi
 
 step "loading the profiles and starting the services"
-sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider
+sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
 sudo systemctl reload dbus
 sudo systemctl try-restart polkit || true
 sudo systemctl daemon-reload
 sudo systemctl enable linuxhello-tpm-provider linuxhello-agent >/dev/null 2>&1
 sudo systemctl restart linuxhello-tpm-provider
+if [[ $face == yes ]]; then
+  sudo systemctl enable --now linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1
+else
+  sudo systemctl disable --now linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1 || true
+fi
 sleep 1
 sudo systemctl restart linuxhello-agent
 for _ in $(seq 10); do

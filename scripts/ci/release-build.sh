@@ -25,6 +25,7 @@ case "$prefix" in
   pam)          crate=pam-linuxhello ;;
   tpm-provider) crate=linuxhello-tpm-provider ;;
   kpxc-bridge)  crate=linuxhello-kpxc-bridge ;;
+  face-helper)  crate=linuxhello-face-helper ;;
   *) echo "Unknown tag prefix '$prefix' in '$tag'" >&2; exit 1 ;;
 esac
 

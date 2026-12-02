@@ -255,17 +255,18 @@ fn agent_profile_grants_no_capability_and_denies_tracing() {
 }
 
 #[test]
-fn agent_profile_grants_the_camera_and_no_other_device() {
+fn agent_profile_grants_no_device() {
     let rules = profile_rules();
     let devices: Vec<&String> = rules.iter().filter(|r| r.starts_with("/dev/")).collect();
-    // The camera is for the face method (Howdy inherits this profile); the TPM is not here.
-    assert_eq!(devices, ["/dev/video[0-9]* rw,"]);
+    // Neither the camera (Howdy runs in the face helper's unit, #272) nor the TPM (R-09, #351).
+    assert!(devices.is_empty(), "{devices:?}");
 }
 
-/// The Agent starts the Python interpreter, for Howdy, and no other program; the child inherits the
-/// profile, so everything the profile denies is denied to Howdy too.
+/// The Agent starts no program at all: Howdy runs in the face helper's units, which the Agent only
+/// reaches through their two sockets (ADR-0023, amendments of 2026-12-01 and 2026-12-02; #272,
+/// #315, R-08).
 #[test]
-fn the_agent_may_start_python_for_howdy_and_no_other_program() {
+fn the_agent_starts_no_program_and_reaches_howdy_only_through_the_face_helper() {
     let rules = profile_rules();
     let executes: Vec<&String> = rules
         .iter()
@@ -275,13 +276,21 @@ fn the_agent_may_start_python_for_howdy_and_no_other_program() {
                 .any(|m| r.contains(m))
         })
         .collect();
-    assert_eq!(executes, ["/usr/bin/python3{,.[0-9]*} ix,"]);
-    // Nothing that Howdy inherits lets it out: no network but the bus socket, no home directory.
-    assert!(rules.contains(&"deny network inet,".to_string()));
-    assert!(rules.iter().any(|r| r.starts_with("deny /home/**")));
-    // The camera, and only the camera, among the devices: Howdy cannot reach the TPM.
-    let devices: Vec<&String> = rules.iter().filter(|r| r.starts_with("/dev/")).collect();
-    assert_eq!(devices, ["/dev/video[0-9]* rw,"]);
+    assert!(executes.is_empty(), "{executes:?}");
+    assert!(!rules
+        .iter()
+        .any(|r| r.contains("python") || r.contains("howdy")));
+    let sockets: Vec<&String> = rules
+        .iter()
+        .filter(|r| r.contains("/run/linuxhello-face/"))
+        .collect();
+    assert_eq!(
+        sockets,
+        [
+            "/run/linuxhello-face/face.sock rw,",
+            "/run/linuxhello-face/enrol.sock rw,"
+        ]
+    );
 }
 
 /// The statements of the AppArmor profile that begin with `prefix`, with their continuation

@@ -38,6 +38,7 @@ use zbus::{connection, interface, Connection};
 
 use crate::api::{Api, ApiError, Caller, KeyAnswer, Notification, PeerName};
 use crate::audit::{Action, Audit, Event};
+use crate::methods::face::FaceHelper;
 use crate::methods::fingerprint::{Fprintd, FINGERS};
 use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
 use crate::methods::pin::{KeyProbe, PinInbox, PinVerifier};
@@ -119,6 +120,8 @@ pub struct AgentService {
     updates: Option<Sender<AgentUpdate>>,
     /// What `ListFingerprints` and `DeleteFingerprint` use; without it they are `Unavailable`.
     fingerprints: Option<Fingerprints>,
+    /// What the face calls use; without it they are `Unavailable`.
+    faces: Option<Faces>,
     /// What `Reset` asks before it resets a user's own enrolment; without it `Reset` is
     /// `Unavailable` for anyone but root.
     polkit: Option<Polkit>,
@@ -143,6 +146,17 @@ pub struct Fingerprints {
     pub verifier: Arc<dyn PinVerifier>,
 }
 
+/// The management of the face for the settings page (ADR-0027, point 3; #315).
+#[derive(Clone)]
+pub struct Faces {
+    /// The face helper, which runs Howdy.
+    pub helper: FaceHelper,
+    /// The account name of a uid, which the helper is asked about; `None` for a uid without one.
+    pub username_of: Arc<dyn Fn(u32) -> Option<String> + Send + Sync>,
+    /// What checks the person's PIN before `EnrolFace` records a face.
+    pub verifier: Arc<dyn PinVerifier>,
+}
+
 impl AgentService {
     /// A service over an empty state store with the given settings.
     pub fn new(config: Config) -> Self {
@@ -156,6 +170,7 @@ impl AgentService {
             auth_deadline: AUTH_DEADLINE,
             updates: None,
             fingerprints: None,
+            faces: None,
             polkit: None,
             session_probe: None,
             callers: CallerCache::new(),
@@ -172,6 +187,17 @@ impl AgentService {
         let username =
             (fingerprints.username_of)(uid).ok_or_else(|| to_bus(ApiError::Unavailable))?;
         Ok((fingerprints, username))
+    }
+
+    /// The face management and the account name of `caller`, for the face calls.
+    fn faces_of(&self, caller: &Caller) -> Result<(Faces, String), AgentError> {
+        let uid = caller.uid.ok_or_else(|| to_bus(ApiError::Denied))?;
+        let faces = self
+            .faces
+            .clone()
+            .ok_or_else(|| to_bus(ApiError::Unavailable))?;
+        let username = (faces.username_of)(uid).ok_or_else(|| to_bus(ApiError::Unavailable))?;
+        Ok((faces, username))
     }
 
     /// The request layer and its state. The Agent's own lock, not the bus interface's: it is held
@@ -238,6 +264,7 @@ impl AgentService {
             auth_deadline: AUTH_DEADLINE,
             updates: None,
             fingerprints: None,
+            faces: None,
             polkit: None,
             session_probe: None,
             callers: CallerCache::new(),
@@ -448,6 +475,8 @@ pub struct Extras {
     pub methods: Option<MethodFactory>,
     /// What `ListFingerprints` and `DeleteFingerprint` use; without it they are `Unavailable`.
     pub fingerprints: Option<Fingerprints>,
+    /// What the face calls use; without it they are `Unavailable`.
+    pub faces: Option<Faces>,
     /// What `Reset` asks before a user resets their own enrolment.
     pub polkit: Option<Polkit>,
     /// How long an authentication may take; a minute by default.
@@ -475,6 +504,7 @@ pub async fn serve_with_extras(
     .with_pin_lock(extras.pin_lock);
     service.pin_change = extras.pin_change;
     service.fingerprints = extras.fingerprints;
+    service.faces = extras.faces;
     service.polkit = extras.polkit;
     service.session_probe = extras.session_probe;
     service.api = Mutex::new(
@@ -1292,6 +1322,150 @@ impl AgentService {
             .delete(&username, finger)
             .await
             .map_err(|_| to_bus(ApiError::Unavailable))
+    }
+
+    /// Returns whether the caller has at least one face model; only ever the caller's own
+    /// (ADR-0027, point 3). `Unavailable` without the face helper or without Howdy.
+    async fn has_face(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, AgentError> {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (faces, username) = self.faces_of(&caller)?;
+        faces
+            .helper
+            .has(&username)
+            .await
+            .map_err(|_| to_bus(ApiError::Unavailable))
+    }
+
+    /// Deletes every face model of the caller; a caller without one changes nothing. No PIN is
+    /// needed: removing a way in lets nobody in (ADR-0027, point 3,
+    /// `a_caller_deletes_only_its_own_face`).
+    async fn delete_face(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (faces, username) = self.faces_of(&caller)?;
+        faces
+            .helper
+            .clear(&username)
+            .await
+            .map_err(|_| to_bus(ApiError::Unavailable))
+    }
+
+    /// Starts one recognition attempt for the caller's own face on a prompt the caller opened for
+    /// itself; the end is `Result` (`success`, or `failure` with `not-recognised` or `too-dark`).
+    /// It needs no PIN because it signs nobody in (ADR-0027, point 3,
+    /// `a_face_test_signs_nobody_in`). Returns at once.
+    async fn test_face(
+        &self,
+        prompt_id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        self.tick(connection).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (faces, username) = self.faces_of(&caller)?;
+        let updates = self
+            .updates
+            .clone()
+            .ok_or_else(|| to_bus(ApiError::Unavailable))?;
+        let start = self
+            .api()
+            .begin_face_test(caller, prompt_id)
+            .map_err(to_bus)?;
+        std::thread::spawn(move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                faces.helper.test(&username, &start.stop)
+            }));
+            let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
+            let _ = updates.send(AgentUpdate {
+                uid: start.opener_uid,
+                prompt: start.prompt,
+                generation: start.generation,
+                update: Update::Result(outcome),
+            });
+        });
+        Ok(())
+    }
+
+    /// Starts recording a face model for the caller on a prompt the caller opened for itself: the
+    /// Agent first waits for the caller's PIN on the PIN socket and checks it, counted like any
+    /// other, and only then asks the face helper to record (`face_enrolment_asks_for_the_pin_first`).
+    /// The step `waiting` (look at the camera) is an `EnrolProgress` signal and the end is
+    /// `Result`: `success`, or `failure` with `no-face` or `too-dark`. A new model is added next to
+    /// those that exist. Returns at once. Without a PIN set it is `InvalidArgument` (ADR-0027,
+    /// points 3 and 4).
+    async fn enrol_face(
+        &self,
+        prompt_id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        self.tick(connection).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (faces, username) = self.faces_of(&caller)?;
+        let (Some(pin_change), Some(lock), Some(updates)) = (
+            self.pin_change.clone(),
+            self.lock.clone(),
+            self.updates.clone(),
+        ) else {
+            return Err(to_bus(ApiError::Unavailable));
+        };
+        let has_pin = caller
+            .uid
+            .is_some_and(|uid| pin_change.enrolment.has_pin(uid));
+        // The same checks as `EnrolFingerprint`: the caller's own prompt, a PIN set, one job at a
+        // time.
+        let start = {
+            let mut api = self.api();
+            let start = api
+                .begin_pin_change(caller, prompt_id, true, has_pin)
+                .map_err(to_bus)?;
+            api.set_job_action(start.opener_uid, &start.prompt, Action::FaceEnrolment);
+            start
+        };
+        // Registered before the call returns, so that a PIN sent right after it is not lost.
+        let Some(wait) = pin_change.inbox.wait_for_prompt(PinTarget {
+            opener: start.opener_uid,
+            prompt: start.prompt.clone(),
+        }) else {
+            return Err(self.end_unwaited(&start.prompt, start.opener_uid));
+        };
+        std::thread::spawn(move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let check = CheckJob {
+                    subject: start.subject,
+                    wait: PIN_WAIT,
+                    lock: &lock,
+                    verifier: &*faces.verifier,
+                    clock: wall_clock_seconds,
+                };
+                if let Err(outcome) = run_check(&check, &wait, &start.stop) {
+                    return outcome;
+                }
+                drop(wait);
+                let _ = updates.send(AgentUpdate {
+                    uid: start.opener_uid,
+                    prompt: start.prompt.clone(),
+                    generation: start.generation,
+                    update: Update::Progress(linuxhello_dbus::EnrolStep::Waiting, 0, 0),
+                });
+                faces.helper.enrol(&username, &start.stop)
+            }));
+            let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
+            let _ = updates.send(AgentUpdate {
+                uid: start.opener_uid,
+                prompt: start.prompt,
+                generation: start.generation,
+                update: Update::Result(outcome),
+            });
+        });
+        Ok(())
     }
 
     /// Returns whether the caller has a PIN, and when it was set or last changed in seconds since

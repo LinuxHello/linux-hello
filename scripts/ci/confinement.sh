@@ -12,8 +12,8 @@
 # The maintainer's VM run of the same checks (make vm-test-agent in the workstation repository)
 # stays for Ubuntu 26.04 and other releases.
 #
-# Needs: the static binary of the Agent (cargo build --release --target x86_64-unknown-linux-musl
-# -p linuxhello-agent), sudo, systemd, AppArmor, python3-dbus and python3-gi.
+# Needs: the static binaries of the Agent and the face helper (cargo build --release --target
+# x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-face-helper), sudo, systemd, AppArmor, python3-dbus and python3-gi.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -26,7 +26,10 @@ fi
 root=$PWD
 sec=$root/security
 bin=$root/target/x86_64-unknown-linux-musl/release/linuxhello-agent
-for f in "$bin" "$sec/dbus/io.github.LinuxHello.Agent1.conf" "$sec/dbus/io.github.LinuxHello.Agent1.service" "$sec/systemd/linuxhello-agent.service" \
+face_bin=$root/target/x86_64-unknown-linux-musl/release/linuxhello-face-helper
+for f in "$bin" "$face_bin" "$sec/systemd/linuxhello-face.socket" "$sec/systemd/linuxhello-face@.service" \
+         "$sec/systemd/linuxhello-face-enrol.socket" "$sec/systemd/linuxhello-face-enrol@.service" \
+         "$sec/apparmor/linuxhello-face-helper" "$sec/apparmor/linuxhello-face-enrol" "$sec/dbus/io.github.LinuxHello.Agent1.conf" "$sec/dbus/io.github.LinuxHello.Agent1.service" "$sec/systemd/linuxhello-agent.service" \
          "$sec/systemd/linuxhello.sysusers" "$sec/apparmor/linuxhello-agent"; do
   [[ -f "$f" ]] || { echo "$f not found" >&2; exit 2; }
 done
@@ -54,10 +57,19 @@ sudo install -D -m644 $sec/polkit/io.github.LinuxHello.policy /usr/share/polkit-
 sudo systemctl restart polkit; sleep 1
 sudo install -m644 $sec/systemd/linuxhello-agent.service /usr/lib/systemd/system/linuxhello-agent.service
 sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent
+# The face helper (ADR-0023, amendments of 2026-12-01 and 2026-12-02; #272, #315): its binary, and
+# for each of its two roles a profile, a socket and a unit.
+sudo install -D -m755 $face_bin /usr/libexec/linuxhello/linuxhello-face-helper
+for p in linuxhello-face-helper linuxhello-face-enrol; do sudo install -m644 $sec/apparmor/$p /etc/apparmor.d/$p; done
+for u in linuxhello-face.socket linuxhello-face@.service linuxhello-face-enrol.socket linuxhello-face-enrol@.service; do
+  sudo install -m644 "$sec/systemd/$u" "/usr/lib/systemd/system/$u"
+done
+sudo apparmor_parser -r /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
 sudo systemctl reload dbus; sudo systemctl daemon-reload
 sudo apt-get install -y --no-install-recommends python3-dbus python3-gi >/dev/null 2>&1
 sudo systemctl stop linuxhello-agent 2>/dev/null; sudo systemctl reset-failed linuxhello-agent 2>/dev/null
 T0=$(date +%s)
+sudo systemctl restart linuxhello-face.socket linuxhello-face-enrol.socket
 sudo systemctl start linuxhello-agent
 for _ in 1 2 3 4 5 6 7 8 9 10; do busctl --system list --no-pager 2>/dev/null | grep -q "^$N " && break; sleep 1; done
 
@@ -191,15 +203,17 @@ check "authenticate_refuses_an_unknown_context" 'call lh $N $P $N Authenticate s
 # checked with pkcheck where fprintd's actions exist (scripts/ci/fingerprint-real.sh).
 check "polkit_loads_the_agents_rule_without_an_error" 'systemctl is-active polkit >/dev/null && sudo journalctl -u polkit --no-pager --since "-5min" > /tmp/polkit.log && ! grep -Eqi "error|syntax" /tmp/polkit.log'
 
-# The face method runs Howdy as a child under its own profile. Howdy is not installed in the test VM,
-# so a stand-in plays its compare script: the interpreter and the path are the real ones, and the
-# script only exits with the code Howdy would (0 a match, 11 no match). The checks show that the
-# Agent starts the child, that the child's profile lets Python run it, and that its exit code
-# decides the result.
+# The face method: the Agent asks the face helper over its socket, and the helper runs Howdy in a
+# unit and a profile of its own (ADR-0023, amendment of 2026-12-01; #272). Howdy is not installed on
+# the runner, so a stand-in plays its compare script: the interpreter and the path are the real ones,
+# and the script exits with the code Howdy would (0 a match, 11 no match). The checks show that the
+# helper starts it, that the helper's profile lets Python run it, that its exit code decides the
+# result, and where it runs.
 stub() { sudo install -d -m755 /lib/security/howdy; printf '#!/usr/bin/python3\nimport sys\nsys.exit(%s)\n' "$1" | sudo tee /lib/security/howdy/compare.py >/dev/null; sudo chmod 644 /lib/security/howdy/compare.py; }
-# The user's own layer, set by the checks above, switches biometrics off; take it away for these two
-# checks and put it back after them.
-# Login by face alone, so that these two checks give the same result whether or not fprintd is
+stub_py() { sudo install -d -m755 /lib/security/howdy; printf '%s\n' '#!/usr/bin/python3' "$@" | sudo tee /lib/security/howdy/compare.py >/dev/null; sudo chmod 644 /lib/security/howdy/compare.py; }
+check "the_face_socket_belongs_to_root_and_the_agents_group" '[ "$(sudo stat -c "%U %G %a" /run/linuxhello-face/face.sock)" = "root linuxhello 660" ]'
+check "another_user_cannot_ask_for_a_face_check" '! sudo -u lh python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"/run/linuxhello-face/face.sock\")" 2>/dev/null'
+# Login by face alone, so that these checks give the same result whether or not fprintd is
 # installed in the machine (a real fprintd would wait for a finger, and a stand-in for a face would
 # then not end the sign-in); that is a stricter layer than the default and is accepted.
 call lh $N $P $N SetUserPolicy s $'[context.login]\nmethods = ["face"]\nfactors = 1\n' >/dev/null
@@ -207,17 +221,76 @@ stub 0
 check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
 stub 11
 check "a_face_that_howdy_rejects_is_a_failure_with_a_reason" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "RESULT failure .not-recognised"'
+# Where Howdy runs: in an instance of the face unit, under the helper's profile, for the account
+# being signed in, and not in the Agent's unit. The stand-in imports a module from its own directory,
+# as Howdy's compare script does (snapshot, recorders.video_capture); checks its label, its argument,
+# and that Python ignores PYTHON* variables and the user's packages; then waits three seconds.
+# Meanwhile the check reads its control group from outside, because the helper's profile does not
+# let Howdy read /proc/self/cgroup, which Howdy does not need.
+stub_py 'import sys, time' 'import sibling' 'label = open("/proc/self/attr/current").read()' \
+  'ok = label.startswith("linuxhello-face-helper") and sys.argv[1] == "lh" and sys.flags.ignore_environment and sys.flags.no_user_site' \
+  'time.sleep(3)' 'sys.exit(0 if ok else 11)'
+printf 'SIBLING = True\n' | sudo tee /lib/security/howdy/sibling.py >/dev/null
+face_unit_check() {
+  sudo -u lh python3 /tmp/auth_flow.py $LHUID > /tmp/face_unit.out 2>&1 &
+  local flow=$! pid="" cgroup
+  for _ in $(seq 50); do pid=$(pgrep -f -n '/lib/security/howdy/compare.py' || true); [[ -n $pid ]] && break; sleep 0.1; done
+  [[ -n $pid ]] || { echo "the stand-in never ran"; wait $flow; return 1; }
+  cgroup=$(sudo cat /proc/$pid/cgroup)
+  wait $flow
+  case $cgroup in *linuxhello-agent*) echo "Howdy runs in the Agent's unit: $cgroup"; return 1 ;; *linuxhello-face@*) ;; *) echo "Howdy runs outside the face unit: $cgroup"; return 1 ;; esac
+  grep -q "^RESULT success" /tmp/face_unit.out || { cat /tmp/face_unit.out; return 1; }
+}
+check "howdy_runs_in_the_face_unit_under_the_helpers_profile" face_unit_check
+# What Howdy cannot reach: the Agent's state with the PIN records, the TPM provider's socket, the
+# system bus and the network. The stand-in accepts only if every one of them is refused.
+stub_py 'import os, socket, sys' 'def refused(attempt):' '    try:' '        attempt()' '        return False' '    except OSError:' '        return True' \
+  'def connect(path):' '    s = socket.socket(socket.AF_UNIX); s.connect(path)' \
+  'checks = [lambda: os.listdir("/var/lib/linuxhello"), lambda: connect("/run/linuxhello-tpm/tpm.sock"),' \
+  '          lambda: connect("/run/dbus/system_bus_socket"), lambda: connect("/run/linuxhello/pin.sock"),' \
+  '          lambda: socket.create_connection(("1.1.1.1", 53), timeout=2), lambda: open("/etc/shadow").read()]' \
+  'sys.exit(0 if all(refused(c) for c in checks) else 11)'
+check "howdy_cannot_reach_the_agents_state_its_sockets_the_bus_or_the_network" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
 # Howdy's Python libraries place memory on NUMA nodes while loading (mbind, get_mempolicy,
 # set_mempolicy). A stand-in that makes the three calls and then accepts must still end in a success:
-# if the unit's system call filter forbids one of them, the kernel kills the child with SIGSYS and the
+# if the face unit's system call filter forbids one of them, the kernel kills the child with SIGSYS and the
 # method is unavailable instead (#420).
-sudo install -d -m755 /lib/security/howdy
-printf '%s\n' '#!/usr/bin/python3' 'import ctypes, sys' 'libc = ctypes.CDLL(None, use_errno=True)' \
+stub_py 'import ctypes, sys' 'libc = ctypes.CDLL(None, use_errno=True)' \
   'for number in (237, 238, 239):  # mbind, set_mempolicy, get_mempolicy on x86-64' \
-  '    libc.syscall(number, 0, 0, 0, 0, 0, 0)' 'sys.exit(0)' \
-  | sudo tee /lib/security/howdy/compare.py >/dev/null
-sudo chmod 644 /lib/security/howdy/compare.py
+  '    libc.syscall(number, 0, 0, 0, 0, 0, 0)' 'sys.exit(0)'
 check "a_face_check_that_places_memory_is_not_killed_by_the_filter" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+# The face check writes no face model (#315): a stand-in that can write one, or make the folder,
+# rejects; one that is refused accepts, and the sign-in succeeds.
+stub_py 'import os, sys' 'def refused(attempt):' '    try:' '        attempt()' '        return False' '    except OSError:' '        return True' \
+  'ok = refused(lambda: open("/lib/security/howdy/models/" + sys.argv[1] + ".dat", "w"))' \
+  'ok = ok and refused(lambda: os.mkdir("/lib/security/howdy/models/x"))' 'sys.exit(0 if ok else 11)'
+sudo install -d -m755 /lib/security/howdy/models
+check "the_face_check_cannot_write_a_face_model" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+sudo rmdir /lib/security/howdy/models
+# Recording and deleting (#315), through the helper's second socket, as root, which may connect
+# (the Agent's calls for it come later). A stand-in plays Howdy's cli.py: it records only if it runs
+# in the recording unit under its own profile, was asked by SUDO_USER and -U for the name sent, and
+# cannot reach the Agent's state, its sockets, the bus or the network.
+ask() { sudo python3 -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode() + b"\n"); s.settimeout(60)
+d = s.recv(1); print(d[0] if d else "none")' "$1" "$2"; }
+stub 0
+printf '%s\n' '#!/usr/bin/python3' 'import json, os, socket, sys' 'def refused(attempt):' '    try:' '        attempt()' '        return False' '    except OSError:' '        return True' \
+  'def connect(path):' '    s = socket.socket(socket.AF_UNIX); s.connect(path)' \
+  'label = open("/proc/self/attr/current").read()' 'name = sys.argv[-1]' \
+  'ok = label.startswith("linuxhello-face-enrol") and sys.argv[1:4] == ["add", "-y", "-U"] and os.environ.get("SUDO_USER") == name' \
+  'ok = ok and all(refused(c) for c in [lambda: os.listdir("/var/lib/linuxhello"), lambda: connect("/run/linuxhello-tpm/tpm.sock"),' \
+  '    lambda: connect("/run/dbus/system_bus_socket"), lambda: socket.create_connection(("1.1.1.1", 53), timeout=2), lambda: open("/etc/shadow").read()])' \
+  'if not ok: print("No face detected, aborting"); sys.exit(1)' \
+  'json.dump([{"id": 0}], open("/lib/security/howdy/models/" + name + ".dat", "w")); print("Scan complete")' \
+  | sudo tee /lib/security/howdy/cli.py >/dev/null
+check "the_recording_socket_belongs_to_root_and_the_agents_group" '[ "$(sudo stat -c "%U %G %a" /run/linuxhello-face/enrol.sock)" = "root linuxhello 660" ]'
+check "another_user_cannot_ask_for_a_recording" '! sudo -u lh python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"/run/linuxhello-face/enrol.sock\")" 2>/dev/null'
+check "the_check_socket_refuses_to_record" '[ "$(ask /run/linuxhello-face/face.sock "add lh")" = none ] && [ ! -e /lib/security/howdy/models/lh.dat ]'
+check "a_recording_runs_in_the_recording_unit_and_writes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "add lh")" = 0 ] && sudo test -s /lib/security/howdy/models/lh.dat'
+check "has_says_the_user_has_a_face_model" '[ "$(ask /run/linuxhello-face/face.sock "has lh")" = 0 ]'
+check "the_recording_socket_refuses_to_check" '[ "$(ask /run/linuxhello-face/enrol.sock "check lh")" = none ]'
+check "clearing_deletes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "clear lh")" = 0 ] && [ ! -e /lib/security/howdy/models/lh.dat ] && [ "$(ask /run/linuxhello-face/face.sock "has lh")" = 1 ]'
 sudo rm -rf /lib/security/howdy
 call lh $N $P $N SetUserPolicy s $'[methods]\nbiometrics_allowed = false\n' >/dev/null
 check "the_layer_is_a_private_file_of_the_agents_user" '[ "$(sudo stat -c "%U %a" /var/lib/linuxhello/users/$LHUID/policy.toml)" = "linuxhello 600" ]'
