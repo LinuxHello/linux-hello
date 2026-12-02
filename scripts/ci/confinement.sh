@@ -231,8 +231,8 @@ printf 'SIBLING = True\n' | sudo tee /lib/security/howdy/sibling.py >/dev/null
 face_unit_check() {
   sudo -u lh python3 /tmp/auth_flow.py $LHUID > /tmp/face_unit.out 2>&1 &
   local flow=$! pid="" cgroup
-  for _ in $(seq 50); do pid=$(pgrep -f -n '/lib/security/howdy/compare.py' || true); [ -n "$pid" ] && break; sleep 0.1; done
-  [ -n "$pid" ] || { echo "the stand-in never ran"; wait $flow; return 1; }
+  for _ in $(seq 50); do pid=$(pgrep -f -n '/lib/security/howdy/compare.py' || true); [[ -n $pid ]] && break; sleep 0.1; done
+  [[ -n $pid ]] || { echo "the stand-in never ran"; wait $flow; return 1; }
   cgroup=$(sudo cat /proc/$pid/cgroup)
   wait $flow
   case $cgroup in *linuxhello-agent*) echo "Howdy runs in the Agent's unit: $cgroup"; return 1 ;; *linuxhello-face@*) ;; *) echo "Howdy runs outside the face unit: $cgroup"; return 1 ;; esac
