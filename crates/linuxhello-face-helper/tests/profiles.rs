@@ -94,10 +94,7 @@ fn the_connection_is_the_helpers_standard_input_and_output() {
     let s = service();
     assert_eq!(only(&s, "StandardInput"), "socket");
     assert_eq!(only(&s, "StandardOutput"), "socket");
-    assert_eq!(
-        only(&s, "ExecStart"),
-        "/usr/libexec/linuxhello/linuxhello-face-helper"
-    );
+    assert_eq!(only(&s, "ExecStart"), HELPER);
 }
 
 #[test]
@@ -204,6 +201,15 @@ fn the_helper_profile_parses() {
     assert!(ok, "apparmor_parser refused the profile: {output}");
 }
 
+/// Where the face unit starts the helper.
+const HELPER: &str = "/usr/libexec/linuxhello/linuxhello-face-helper";
+
+/// Whether `path` is an executable file on this machine.
+fn installed(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 #[test]
 fn the_face_units_pass_systemd_analyze_verify() {
     let dir = Path::new(SECURITY).join("systemd");
@@ -229,12 +235,15 @@ fn the_face_units_pass_systemd_analyze_verify() {
             return;
         }
     };
-    // The binary is not installed on the machine that runs the test, which is the one message
-    // that must be there; every other message about these units is a defect.
-    assert!(
-        output.contains("linuxhello-face-helper is not executable"),
-        "the instance was not loaded: {output}"
-    );
+    // Where the helper is not installed, the instance's missing binary is the one message that must
+    // be there, and it shows that the instance was loaded. Where it is installed (the prototype
+    // installer ran), a clean output is right. Every other message about these units is a defect.
+    if !installed(HELPER) {
+        assert!(
+            output.contains("linuxhello-face-helper is not executable"),
+            "the instance was not loaded: {output}"
+        );
+    }
     let defects: Vec<&str> = output
         .lines()
         .filter(|l| l.contains("linuxhello-face") && !l.contains("is not executable"))
