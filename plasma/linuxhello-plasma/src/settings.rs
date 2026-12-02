@@ -15,6 +15,13 @@
 //! (`recording_a_face_sends_the_pin_only_over_the_pin_socket`), `testFace()` runs `TestFace` on a
 //! prompt with no PIN, and `deleteFace()` calls `DeleteFace`. How each ended is `faceResult`.
 //!
+//! The fingers (#323): `refresh()` also asks `ListFingerprints`; `enrolFinger(finger, pin)` runs
+//! `EnrolFingerprint` on a prompt with the PIN on the PIN socket and shows each `EnrolProgress` step
+//! in `fingerProgress` (`each_touch_of_a_finger_recording_reaches_the_page`);
+//! `deleteFinger(finger)` calls `DeleteFingerprint`. "I forgot my PIN" is `reset()`: `Reset` on a
+//! prompt, which makes polkit ask the person for the account password (ADR-0003, ADR-0027 point 5);
+//! no PIN is sent (`a_reset_sends_no_pin`).
+//!
 //! Every call runs on a thread of its own and hands its answer to Qt's thread; the page never waits
 //! on the bus. It starts no program (ADR-0026).
 //!
@@ -72,6 +79,16 @@ pub struct AgentSettingsRust {
     /// The last face action: empty, `recording`, `testing`, `deleting`, then `recorded`,
     /// `recognised`, `deleted`, or why it failed (`failure: no-face`, `Unavailable`, …).
     pub(crate) face_result: QString,
+    /// The enrolled fingers by `fprintd`'s names, `["right-index-finger", …]`; `null` when the
+    /// Agent cannot say (no fingerprint reader or no `fprintd`), and the finger section is hidden.
+    pub(crate) fingers_json: QString,
+    /// The last finger action: empty, `recording`, `deleting`, then `recorded`, `deleted`, or why
+    /// it failed (`failure: duplicate`, …).
+    pub(crate) finger_result: QString,
+    /// The last step of a finger recording, `{"step": "lift", "done": 2, "needed": 0}`, or empty.
+    pub(crate) finger_progress: QString,
+    /// The last reset: empty, `resetting`, `reset`, or why not (`cancelled: `, `failure: …`).
+    pub(crate) reset_result: QString,
 }
 
 /// What `refresh` read, as JSON texts for QML, and the first error met.
@@ -90,6 +107,8 @@ pub(crate) struct Snapshot {
     /// See [`AgentSettingsRust::face_json`]. A refusal here is not a page error: a machine without
     /// Howdy has no face sheet, and the rest of the page works.
     pub(crate) face: String,
+    /// See [`AgentSettingsRust::fingers_json`]; a refusal here is not a page error either.
+    pub(crate) fingers: String,
     /// The name of the first error, or empty.
     pub(crate) error: String,
 }
@@ -179,6 +198,10 @@ pub(crate) async fn read_all(connection: &Connection) -> Snapshot {
         Ok(has) => json!({ "has": has }).to_string(),
         Err(_) => "null".to_string(),
     };
+    snapshot.fingers = match read::<Vec<String>>(connection, "ListFingerprints").await {
+        Ok(fingers) => json!(fingers).to_string(),
+        Err(_) => "null".to_string(),
+    };
     snapshot
 }
 
@@ -245,7 +268,16 @@ pub(crate) async fn pin_flow(
         "SetPin"
     };
     let pins: Vec<Zeroizing<Vec<u8>>> = current.into_iter().chain(std::iter::once(new)).collect();
-    prompt_flow(connection, socket, uid, "pin", member, &pins).await
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "pin",
+        (member, None),
+        &pins,
+        &mut |_, _, _| {},
+    )
+    .await
 }
 
 /// Records a face model for the caller: `EnrolFace` on a prompt, with the caller's PIN on the PIN
@@ -262,7 +294,16 @@ pub(crate) async fn enrol_face_flow(
     uid: u32,
     pin: Zeroizing<Vec<u8>>,
 ) -> Result<(), String> {
-    prompt_flow(connection, socket, uid, "face", "EnrolFace", &[pin]).await
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "face",
+        ("EnrolFace", None),
+        &[pin],
+        &mut |_, _, _| {},
+    )
+    .await
 }
 
 /// Tests the caller's face once: `TestFace` on a prompt, with no PIN. `Ok(())` when the face was
@@ -276,7 +317,16 @@ pub(crate) async fn test_face_flow(
     socket: &Path,
     uid: u32,
 ) -> Result<(), String> {
-    prompt_flow(connection, socket, uid, "face", "TestFace", &[]).await
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "face",
+        ("TestFace", None),
+        &[],
+        &mut |_, _, _| {},
+    )
+    .await
 }
 
 /// Deletes every face model of the caller.
@@ -291,10 +341,76 @@ pub(crate) async fn delete_face(connection: &Connection) -> Result<(), String> {
         .map_err(|e| error_name(&e))
 }
 
-/// Runs `member` on a new prompt of the caller's that `purpose` names, sends each of `pins` on the
-/// PIN socket after an `ExpectPin`, and waits for the prompt's `Result`. `Ok(())` for `success`;
-/// otherwise the Agent's error name, or the result and its reason. The prompt is closed in every
-/// case.
+/// Records one of the caller's fingers: `EnrolFingerprint` on a prompt, with the caller's PIN on
+/// the PIN socket first, as the Agent asks (ADR-0027, point 2). Each `EnrolProgress` step goes to
+/// `on_step` as `(step, done, needed)`. `Ok(())` for `success`; otherwise as for [`pin_flow`]
+/// (`failure: duplicate`, `failure: not-recognised` for a wrong PIN).
+///
+/// # Errors
+///
+/// As described; never the PIN.
+pub(crate) async fn enrol_finger_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    finger: &str,
+    pin: Zeroizing<Vec<u8>>,
+    on_step: &mut (dyn FnMut(&str, u32, u32) + Send),
+) -> Result<(), String> {
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "finger",
+        ("EnrolFingerprint", Some(finger)),
+        &[pin],
+        on_step,
+    )
+    .await
+}
+
+/// Deletes one of the caller's fingers.
+///
+/// # Errors
+///
+/// The Agent's error name, such as `InvalidArgument` or `Unavailable`.
+pub(crate) async fn delete_finger(connection: &Connection, finger: &str) -> Result<(), String> {
+    call(connection, "DeleteFingerprint", &(finger,))
+        .await
+        .map(|_| ())
+        .map_err(|e| error_name(&e))
+}
+
+/// The reset after a forgotten PIN (ADR-0003, ADR-0027 point 5): `Reset` on a prompt; polkit asks
+/// the person for the account password in its own dialog, and the page sends no PIN. `Ok(())` when
+/// the PIN and the keys it opened are gone, so that a new PIN can be set.
+///
+/// # Errors
+///
+/// As for [`pin_flow`]: `cancelled: ` when the person closed polkit's dialog, `failure:
+/// not-recognised` when polkit said no.
+pub(crate) async fn reset_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "reset",
+        ("Reset", None),
+        &[],
+        &mut |_, _, _| {},
+    )
+    .await
+}
+
+/// Runs `member` (with the argument after the prompt id, if any) on a new prompt of the caller's
+/// that `purpose` names, sends each of `pins` on the PIN socket after an `ExpectPin`, hands each
+/// `EnrolProgress` step of the prompt to `on_step`, and waits for the prompt's `Result`. `Ok(())`
+/// for `success`; otherwise the Agent's error name, or the result and its reason. The prompt is
+/// closed in every case.
 ///
 /// # Errors
 ///
@@ -304,8 +420,9 @@ async fn prompt_flow(
     socket: &Path,
     uid: u32,
     purpose: &str,
-    member: &str,
+    (member, argument): (&str, Option<&str>),
     pins: &[Zeroizing<Vec<u8>>],
+    on_step: &mut (dyn FnMut(&str, u32, u32) + Send),
 ) -> Result<(), String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -313,11 +430,10 @@ async fn prompt_flow(
     let session = format!("{}-{nanos}", std::process::id());
     let prompt = PromptId::derive("linuxhello-settings", purpose, &session);
     let id = prompt.as_str();
-    // Listen before anything starts, so that the outcome cannot be missed.
+    // Listen before anything starts, so that neither a step nor the outcome can be missed.
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface(AGENT_INTERFACE)
-        .member("Result")
         .build()
         .map_err(|_| "Unavailable".to_string())?;
     let mut heard = MessageStream::for_match_rule(rule, connection, None)
@@ -330,9 +446,11 @@ async fn prompt_flow(
         call(connection, "Subscribe", &(id,))
             .await
             .map_err(|e| error_name(&e))?;
-        call(connection, member, &(id,))
-            .await
-            .map_err(|e| error_name(&e))?;
+        match argument {
+            Some(argument) => call(connection, member, &(id, argument)).await,
+            None => call(connection, member, &(id,)).await,
+        }
+        .map_err(|e| error_name(&e))?;
         for pin in pins {
             call(connection, "ExpectPin", &(id,))
                 .await
@@ -343,14 +461,29 @@ async fn prompt_flow(
         }
         let waiting = async {
             while let Some(Ok(message)) = heard.next().await {
-                if let Ok((prompt, result, reason, _seconds)) =
-                    message
-                        .body()
-                        .deserialize::<(String, String, String, u32)>()
-                {
-                    if prompt == id {
-                        return Some((result, reason));
+                let header = message.header();
+                let signal = header.member().map(|m| m.as_str().to_string());
+                match signal.as_deref() {
+                    Some("Result") => {
+                        if let Ok((prompt, result, reason, _seconds)) = message
+                            .body()
+                            .deserialize::<(String, String, String, u32)>()
+                        {
+                            if prompt == id {
+                                return Some((result, reason));
+                            }
+                        }
                     }
+                    Some("EnrolProgress") => {
+                        if let Ok((prompt, step, done, needed)) =
+                            message.body().deserialize::<(String, String, u32, u32)>()
+                        {
+                            if prompt == id {
+                                on_step(&step, done, needed);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             None
@@ -392,6 +525,7 @@ impl AgentSettings {
                         policy: "null".into(),
                         user_policy: String::new(),
                         face: "null".into(),
+                        fingers: "null".into(),
                         error: "Unavailable".into(),
                     },
                 }
@@ -411,6 +545,9 @@ impl AgentSettings {
                     .as_mut()
                     .set_user_policy(QString::from(&snapshot.user_policy));
                 object.as_mut().set_face_json(QString::from(&snapshot.face));
+                object
+                    .as_mut()
+                    .set_fingers_json(QString::from(&snapshot.fingers));
                 object.as_mut().set_error(QString::from(&snapshot.error));
             });
         });
@@ -476,29 +613,101 @@ impl AgentSettings {
     /// ended in `faceResult` (`recorded`, or why not).
     pub fn enrol_face(self: Pin<&mut Self>, pin: &QString) {
         let pin = Zeroizing::new(pin.to_string().into_bytes());
-        self.run_face("recording", "recorded", move |connection, socket| {
-            Box::pin(async move { enrol_face_flow(connection, socket, my_uid(), pin).await })
-        });
+        self.run_action(
+            Self::set_face_result,
+            "recording",
+            "recorded",
+            move |connection, socket| {
+                Box::pin(async move { enrol_face_flow(connection, socket, my_uid(), pin).await })
+            },
+        );
     }
 
     /// Tests the caller's face once; `faceResult` becomes `recognised`, or why not.
     pub fn test_face(self: Pin<&mut Self>) {
-        self.run_face("testing", "recognised", |connection, socket| {
-            Box::pin(async move { test_face_flow(connection, socket, my_uid()).await })
-        });
+        self.run_action(
+            Self::set_face_result,
+            "testing",
+            "recognised",
+            |connection, socket| {
+                Box::pin(async move { test_face_flow(connection, socket, my_uid()).await })
+            },
+        );
     }
 
     /// Deletes the caller's face models; `faceResult` becomes `deleted`, or why not.
     pub fn delete_face(self: Pin<&mut Self>) {
-        self.run_face("deleting", "deleted", |connection, _socket| {
-            Box::pin(async move { delete_face(connection).await })
-        });
+        self.run_action(
+            Self::set_face_result,
+            "deleting",
+            "deleted",
+            |connection, _socket| Box::pin(async move { delete_face(connection).await }),
+        );
     }
 
-    /// Runs one face action on a thread of its own: `faceResult` is `running` while it runs, then
-    /// `done` or why it failed, and the page reads everything again.
-    fn run_face<F>(mut self: Pin<&mut Self>, running: &'static str, done: &'static str, action: F)
-    where
+    /// Records one of the caller's fingers after the PIN; each step goes to `fingerProgress`, the
+    /// end to `fingerResult` (`recorded`, or why not).
+    pub fn enrol_finger(mut self: Pin<&mut Self>, finger: &QString, pin: &QString) {
+        let finger = finger.to_string();
+        let pin = Zeroizing::new(pin.to_string().into_bytes());
+        self.as_mut().set_finger_progress(QString::default());
+        let steps = self.qt_thread();
+        self.run_action(
+            Self::set_finger_result,
+            "recording",
+            "recorded",
+            move |connection, socket| {
+                Box::pin(async move {
+                    let mut on_step = move |step: &str, done: u32, needed: u32| {
+                        let text =
+                            json!({"step": step, "done": done, "needed": needed}).to_string();
+                        let _ = steps.queue(move |mut object| {
+                            object
+                                .as_mut()
+                                .set_finger_progress(QString::from(text.as_str()));
+                        });
+                    };
+                    enrol_finger_flow(connection, socket, my_uid(), &finger, pin, &mut on_step)
+                        .await
+                })
+            },
+        );
+    }
+
+    /// Deletes one of the caller's fingers; `fingerResult` becomes `deleted`, or why not.
+    pub fn delete_finger(self: Pin<&mut Self>, finger: &QString) {
+        let finger = finger.to_string();
+        self.run_action(
+            Self::set_finger_result,
+            "deleting",
+            "deleted",
+            move |connection, _socket| {
+                Box::pin(async move { delete_finger(connection, &finger).await })
+            },
+        );
+    }
+
+    /// Starts the reset after a forgotten PIN; `resetResult` becomes `reset`, or why not.
+    pub fn reset(self: Pin<&mut Self>) {
+        self.run_action(
+            Self::set_reset_result,
+            "resetting",
+            "reset",
+            |connection, socket| {
+                Box::pin(async move { reset_flow(connection, socket, my_uid()).await })
+            },
+        );
+    }
+
+    /// Runs one action on a thread of its own: the result property that `set_result` sets is
+    /// `running` while it runs, then `done` or why it failed, and the page reads everything again.
+    fn run_action<F>(
+        mut self: Pin<&mut Self>,
+        set_result: fn(Pin<&mut Self>, QString),
+        running: &'static str,
+        done: &'static str,
+        action: F,
+    ) where
         F: for<'a> FnOnce(
                 &'a Connection,
                 &'a Path,
@@ -507,7 +716,7 @@ impl AgentSettings {
             > + Send
             + 'static,
     {
-        self.as_mut().set_face_result(QString::from(running));
+        set_result(self.as_mut(), QString::from(running));
         let qt = self.qt_thread();
         std::thread::spawn(move || {
             let socket = PathBuf::from(PIN_SOCKET);
@@ -520,9 +729,7 @@ impl AgentSettings {
                 Err(why) => why,
             };
             let _ = qt.queue(move |mut object| {
-                object
-                    .as_mut()
-                    .set_face_result(QString::from(text.as_str()));
+                set_result(object.as_mut(), QString::from(text.as_str()));
                 object.as_mut().refresh();
             });
         });
