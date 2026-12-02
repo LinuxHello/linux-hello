@@ -50,6 +50,8 @@ pub mod qobject {
         #[qproperty(QString, user_policy)]
         #[qproperty(QString, error)]
         #[qproperty(QString, pin_result)]
+        #[qproperty(QString, face_json)]
+        #[qproperty(QString, face_result)]
         type AgentSettings = super::AgentSettingsRust;
 
         #[qinvokable]
@@ -63,6 +65,15 @@ pub mod qobject {
 
         #[qinvokable]
         fn change_pin(self: Pin<&mut AgentSettings>, current_pin: &QString, new_pin: &QString);
+
+        #[qinvokable]
+        fn enrol_face(self: Pin<&mut AgentSettings>, pin: &QString);
+
+        #[qinvokable]
+        fn test_face(self: Pin<&mut AgentSettings>);
+
+        #[qinvokable]
+        fn delete_face(self: Pin<&mut AgentSettings>);
     }
 
     impl cxx_qt::Threading for AgentSettings {}
