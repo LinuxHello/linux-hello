@@ -21,8 +21,10 @@
 //! What the helper refuses: a name that is not sent within [`NAME_LIMIT`], longer than [`MAX_NAME`]
 //! bytes, or with a character that cannot be in an account name (`valid_name`); anything sent after
 //! the name. Howdy is run with a fixed command line, an empty environment and no input or output,
-//! and Python is started isolated (`-I`), so it reads no environment variable and no file from the
-//! current or the user's directory.
+//! and Python is started with `-E -s`, so it reads no `PYTHON*` environment variable and no package
+//! from the user's directory. It is not started isolated (`-I`): that would also drop the script's
+//! own directory from the import path, and Howdy's compare script imports its sibling modules
+//! (`snapshot`, `recorders.video_capture`) from there. That directory is root's.
 //!
 //! C4 container: `faceHelper` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
@@ -71,12 +73,15 @@ pub struct Howdy {
 }
 
 impl Howdy {
-    /// Howdy's own compare script, run by an isolated Python: `/usr/bin/python3 -I
-    /// /lib/security/howdy/compare.py <name>`.
+    /// Howdy's own compare script: `/usr/bin/python3 -E -s /lib/security/howdy/compare.py <name>`.
     pub fn installed() -> Self {
         Self {
             program: PathBuf::from(PYTHON),
-            arguments: vec!["-I".to_string(), COMPARE_SCRIPT.to_string()],
+            arguments: vec![
+                "-E".to_string(),
+                "-s".to_string(),
+                COMPARE_SCRIPT.to_string(),
+            ],
             presence: PathBuf::from(COMPARE_SCRIPT),
         }
     }

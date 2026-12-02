@@ -219,12 +219,15 @@ check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flo
 stub 11
 check "a_face_that_howdy_rejects_is_a_failure_with_a_reason" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "RESULT failure .not-recognised"'
 # Where Howdy runs: in an instance of the face unit, under the helper's profile, for the account
-# being signed in, and not in the Agent's unit. The stand-in checks its label, its argument and its
-# isolated mode, then waits three seconds; meanwhile the check reads its control group from outside,
-# because the helper's profile does not let Howdy read /proc/self/cgroup, which Howdy does not need.
-stub_py 'import sys, time' 'label = open("/proc/self/attr/current").read()' \
-  'ok = label.startswith("linuxhello-face-helper") and sys.argv[1] == "lh" and sys.flags.isolated' \
+# being signed in, and not in the Agent's unit. The stand-in imports a module from its own directory,
+# as Howdy's compare script does (snapshot, recorders.video_capture); checks its label, its argument,
+# and that Python ignores PYTHON* variables and the user's packages; then waits three seconds.
+# Meanwhile the check reads its control group from outside, because the helper's profile does not
+# let Howdy read /proc/self/cgroup, which Howdy does not need.
+stub_py 'import sys, time' 'import sibling' 'label = open("/proc/self/attr/current").read()' \
+  'ok = label.startswith("linuxhello-face-helper") and sys.argv[1] == "lh" and sys.flags.ignore_environment and sys.flags.no_user_site' \
   'time.sleep(3)' 'sys.exit(0 if ok else 11)'
+printf 'SIBLING = True\n' | sudo tee /lib/security/howdy/sibling.py >/dev/null
 face_unit_check() {
   sudo -u lh python3 /tmp/auth_flow.py $LHUID > /tmp/face_unit.out 2>&1 &
   local flow=$! pid="" cgroup

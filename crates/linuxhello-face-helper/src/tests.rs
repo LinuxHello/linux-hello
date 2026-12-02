@@ -81,13 +81,15 @@ fn howdy_is_asked_about_the_name_sent_and_nothing_else() {
 }
 
 #[test]
-fn the_real_command_is_an_isolated_python_running_howdys_compare_script() {
+fn the_real_command_is_a_python_without_environment_or_user_packages_running_howdys_compare_script()
+{
     let howdy = Howdy::installed();
     assert_eq!(howdy.program, std::path::Path::new("/usr/bin/python3"));
     assert_eq!(
         howdy.arguments,
         [
-            "-I".to_string(),
+            "-E".to_string(),
+            "-s".to_string(),
             "/lib/security/howdy/compare.py".to_string()
         ]
     );

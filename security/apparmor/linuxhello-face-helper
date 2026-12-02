@@ -26,7 +26,7 @@ profile linuxhello-face-helper /usr/libexec/linuxhello/linuxhello-face-helper fl
   deny unix (connect, send) peer=(addr=@**),
   deny unix (listen) addr=@**,
 
-  # Howdy: its compare script run by an isolated Python, which inherits this profile.
+  # Howdy: its compare script run by Python (-E -s), which inherits this profile.
   /usr/bin/python3{,.[0-9]*} ix,
   include <abstractions/python>
   /{usr/,}lib/security/howdy/ r,
