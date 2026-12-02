@@ -1,0 +1,26 @@
+# The face helper's recording socket (ADR-0023, amendment of 2026-12-02; #315). Install as
+# /usr/lib/systemd/system/linuxhello-face-enrol.socket and enable it next to linuxhello-face.socket.
+#
+# The Agent records or deletes a user's face models by connecting here, after the person typed
+# their PIN on the settings page (ADR-0027, point 3). systemd starts one
+# linuxhello-face-enrol@.service for each connection. This is a socket of its own, apart from the
+# face check's, because only the unit behind it may write Howdy's face models: the unit that checks
+# a face at sign-in, with a camera picture nobody vetted, can change nobody's model. Only root and
+# the Agent's group may connect.
+[Unit]
+Description=Linux Hello face recording socket
+Documentation=https://github.com/LinuxHello/linux-hello
+
+[Socket]
+ListenStream=/run/linuxhello-face/enrol.sock
+SocketUser=root
+SocketGroup=linuxhello
+SocketMode=0660
+DirectoryMode=0755
+# One service instance per connection, with the connection as its standard input and output.
+Accept=yes
+# One recording at a time: the camera has one owner. More waits.
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

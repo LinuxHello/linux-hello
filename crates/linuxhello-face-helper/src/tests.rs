@@ -13,16 +13,27 @@ fn sh(script: &str) -> Howdy {
     Howdy::with_command("/bin/sh", vec!["-c".into(), script.into()], "/bin/sh")
 }
 
-/// The helper serving one connection on a thread; returns the Agent's end and the helper's outcome.
-fn helper(howdy: Howdy) -> (UnixStream, JoinHandle<Outcome>) {
+/// The helper serving one connection in `role` on a thread; returns the Agent's end and the
+/// helper's outcome.
+fn helper_in(role: Role, howdy: Howdy) -> (UnixStream, JoinHandle<Outcome>) {
     let (agent, mut own) = UnixStream::pair().unwrap();
-    let handle = std::thread::spawn(move || serve(&mut own, &howdy));
+    let handle = std::thread::spawn(move || serve(&mut own, &howdy, role));
     (agent, handle)
 }
 
-/// What the helper answers to `sent`: the bytes it wrote before closing, and its outcome.
+/// The helper in the role `check`.
+fn helper(howdy: Howdy) -> (UnixStream, JoinHandle<Outcome>) {
+    helper_in(Role::Check, howdy)
+}
+
+/// What the helper in the role `check` answers to `sent`.
 fn exchange(howdy: Howdy, sent: &[u8]) -> (Vec<u8>, Outcome) {
-    let (mut agent, handle) = helper(howdy);
+    exchange_in(Role::Check, howdy, sent)
+}
+
+/// What the helper in `role` answers to `sent`: the bytes it wrote before closing, and its outcome.
+fn exchange_in(role: Role, howdy: Howdy, sent: &[u8]) -> (Vec<u8>, Outcome) {
+    let (mut agent, handle) = helper_in(role, howdy);
     agent.write_all(sent).unwrap();
     let outcome = handle.join().unwrap();
     agent
@@ -36,7 +47,7 @@ fn exchange(howdy: Howdy, sent: &[u8]) -> (Vec<u8>, Outcome) {
 #[test]
 fn howdys_exit_code_is_the_one_byte_answer() {
     for code in [0_u8, 10, 11, 12, 1, 254] {
-        let (answer, outcome) = exchange(sh(&format!("exit {code}")), b"anna\n");
+        let (answer, outcome) = exchange(sh(&format!("exit {code}")), b"check anna\n");
         assert_eq!(answer, [code], "exit {code}");
         assert_eq!(outcome, Outcome::Answered(code));
     }
@@ -44,10 +55,10 @@ fn howdys_exit_code_is_the_one_byte_answer() {
 
 #[test]
 fn a_howdy_ended_by_a_signal_or_that_cannot_start_is_not_run() {
-    let (answer, _) = exchange(sh("kill -9 $$"), b"anna\n");
+    let (answer, _) = exchange(sh("kill -9 $$"), b"check anna\n");
     assert_eq!(answer, [NOT_RUN]);
     let missing = Howdy::with_command("/nonexistent/python3", vec![], "/bin/sh");
-    assert_eq!(exchange(missing, b"anna\n").0, [NOT_RUN]);
+    assert_eq!(exchange(missing, b"check anna\n").0, [NOT_RUN]);
     // And when Howdy is not installed, nothing is started.
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("ran");
@@ -56,7 +67,7 @@ fn a_howdy_ended_by_a_signal_or_that_cannot_start_is_not_run() {
         vec!["-c".into(), format!("touch {}", marker.display())],
         dir.path().join("compare.py"),
     );
-    assert_eq!(exchange(absent, b"anna\n").0, [NOT_RUN]);
+    assert_eq!(exchange(absent, b"check anna\n").0, [NOT_RUN]);
     assert!(!marker.exists());
 }
 
@@ -69,29 +80,40 @@ fn howdy_is_asked_about_the_name_sent_and_nothing_else() {
         "{{ echo \"name=$0\"; env; test -z \"$(cat)\" && echo stdin-empty; pwd; }} > {}",
         out.display()
     );
-    assert_eq!(exchange(sh(&script), b"anna\n").0, [0]);
+    assert_eq!(exchange(sh(&script), b"check anna\n").0, [0]);
     let seen = std::fs::read_to_string(&out).unwrap();
     assert!(seen.contains("name=anna\n"), "{seen}");
     assert!(seen.contains("stdin-empty"), "{seen}");
     assert!(seen.contains("PATH=/usr/bin:/bin"), "{seen}");
     assert!(seen.ends_with("/\n"), "the working directory is /: {seen}");
+    // Howdy's cli.py refuses to run without SUDO_USER, so it is set, to the name asked about.
+    assert!(seen.lines().any(|l| l == "SUDO_USER=anna"), "{seen}");
     for variable in ["HOME=", "USER=", "PYTHONPATH=", "LD_PRELOAD="] {
-        assert!(!seen.contains(variable), "{variable} reached Howdy: {seen}");
+        assert!(
+            !seen.lines().any(|l| l.starts_with(variable)),
+            "{variable} reached Howdy: {seen}"
+        );
     }
 }
 
 #[test]
-fn the_real_command_is_a_python_without_environment_or_user_packages_running_howdys_compare_script()
-{
+fn the_real_commands_are_python_without_environment_or_user_packages_running_howdys_scripts() {
     let howdy = Howdy::installed();
-    assert_eq!(howdy.program, std::path::Path::new("/usr/bin/python3"));
+    let python = std::path::Path::new("/usr/bin/python3");
+    assert_eq!(howdy.check.program, python);
     assert_eq!(
-        howdy.arguments,
-        [
-            "-E".to_string(),
-            "-s".to_string(),
-            "/lib/security/howdy/compare.py".to_string()
-        ]
+        howdy.check.arguments,
+        ["-E", "-s", "/lib/security/howdy/compare.py"]
+    );
+    assert_eq!(howdy.add.program, python);
+    assert_eq!(
+        howdy.add.arguments,
+        ["-E", "-s", "/lib/security/howdy/cli.py", "add", "-y", "-U"]
+    );
+    assert_eq!(howdy.models, std::path::Path::new(MODELS));
+    assert_eq!(
+        howdy.model_of("anna"),
+        std::path::Path::new("/lib/security/howdy/models/anna.dat")
     );
     assert_eq!(howdy.presence, std::path::Path::new(COMPARE_SCRIPT));
 }
@@ -136,12 +158,15 @@ fn a_name_that_is_not_one_runs_nothing_and_gets_no_answer() {
     let marker = dir.path().join("ran");
     let script = format!("touch {}", marker.display());
     for sent in [
-        &b"--help\n"[..],
-        b"../root\n",
-        b"anna",
+        &b"check --help\n"[..],
+        b"check ../root\n",
+        b"check anna",
+        b"check  anna\n",
+        b"check\n",
+        b"anna\n",
         b"",
         b"\n",
-        &[b'a'; MAX_NAME + 1],
+        &[b'a'; MAX_LINE + 1],
     ] {
         let (answer, outcome) = exchange(sh(&script), sent);
         assert_eq!(outcome, Outcome::Refused, "{sent:?}");
@@ -177,7 +202,7 @@ fn when_the_agent_hangs_up_howdy_is_ended_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("still-running");
     let (mut agent, handle) = helper(long_running(&marker));
-    agent.write_all(b"anna\n").unwrap();
+    agent.write_all(b"check anna\n").unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(marker.exists(), "Howdy was running");
     let started = Instant::now();
@@ -199,14 +224,180 @@ fn bytes_after_the_name_end_howdy_too() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("still-running");
     let (mut agent, handle) = helper(long_running(&marker));
-    agent.write_all(b"anna\n").unwrap();
+    agent.write_all(b"check anna\n").unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    agent.write_all(b"bob\n").unwrap();
+    agent.write_all(b"check bob\n").unwrap();
     assert_eq!(handle.join().unwrap(), Outcome::AgentLeft);
     std::fs::remove_file(&marker).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         !marker.exists(),
         "Howdy still ran after the protocol was broken"
+    );
+}
+
+#[test]
+fn a_verb_of_the_other_role_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let script = format!("touch {}", marker.display());
+    for (role, sent) in [
+        (Role::Check, &b"add anna\n"[..]),
+        (Role::Check, b"clear anna\n"),
+        (Role::Enrol, b"check anna\n"),
+        (Role::Enrol, b"has anna\n"),
+        (Role::Check, b"remove anna\n"),
+        (Role::Enrol, b"ADD anna\n"),
+    ] {
+        let model = dir.path().join("models/anna.dat");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, b"[1]").unwrap();
+        let howdy = sh(&script).with_models(dir.path().join("models"));
+        let (answer, outcome) = exchange_in(role, howdy, sent);
+        assert_eq!(outcome, Outcome::Refused, "{role:?} {sent:?}");
+        assert!(answer.is_empty(), "{sent:?}");
+        assert!(
+            model.exists(),
+            "a refused request removed the model: {sent:?}"
+        );
+    }
+    assert!(
+        !marker.exists(),
+        "Howdy ran for a request of the other role"
+    );
+}
+
+#[test]
+fn has_says_whether_the_user_has_a_model_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir(&models).unwrap();
+    let has = |name: &str| {
+        let howdy = sh("exit 0").with_models(&models);
+        exchange(howdy, format!("has {name}\n").as_bytes()).0
+    };
+    assert_eq!(has("anna"), [NO_MODEL]);
+    std::fs::write(models.join("anna.dat"), b"").unwrap();
+    assert_eq!(has("anna"), [NO_MODEL], "an empty file holds no model");
+    std::fs::write(models.join("anna.dat"), b"[{\"id\": 0}]").unwrap();
+    assert_eq!(has("anna"), [DONE]);
+    assert_eq!(has("bob"), [NO_MODEL], "only the named user's file counts");
+}
+
+#[test]
+fn clearing_deletes_only_that_users_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir(&models).unwrap();
+    std::fs::write(models.join("anna.dat"), b"[1]").unwrap();
+    std::fs::write(models.join("bob.dat"), b"[2]").unwrap();
+    let howdy = sh("exit 1").with_models(&models);
+    assert_eq!(
+        exchange_in(Role::Enrol, howdy, b"clear anna\n"),
+        (vec![DONE], Outcome::Answered(DONE))
+    );
+    assert!(!models.join("anna.dat").exists());
+    assert!(models.join("bob.dat").exists());
+}
+
+#[test]
+fn clearing_twice_is_done_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let howdy = || sh("exit 1").with_models(dir.path().join("models"));
+    assert_eq!(exchange_in(Role::Enrol, howdy(), b"clear anna\n").0, [DONE]);
+    assert_eq!(exchange_in(Role::Enrol, howdy(), b"clear anna\n").0, [DONE]);
+}
+
+#[test]
+fn without_howdy_nothing_is_read_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().join("models");
+    std::fs::create_dir(&models).unwrap();
+    std::fs::write(models.join("anna.dat"), b"[1]").unwrap();
+    let absent = || {
+        Howdy::with_command("/bin/sh", vec![], dir.path().join("compare.py")).with_models(&models)
+    };
+    assert_eq!(exchange(absent(), b"has anna\n").0, [NOT_RUN]);
+    assert_eq!(
+        exchange_in(Role::Enrol, absent(), b"clear anna\n").0,
+        [NOT_RUN]
+    );
+    assert_eq!(
+        exchange_in(Role::Enrol, absent(), b"add anna\n").0,
+        [NOT_RUN]
+    );
+    assert!(models.join("anna.dat").exists());
+}
+
+/// What the helper answers to `add anna` when Howdy prints `printed` and exits with `code`.
+fn recording(printed: &str, code: u8) -> Vec<u8> {
+    let script = format!("printf '%s\\n' '{printed}'; exit {code}");
+    exchange_in(Role::Enrol, sh(&script), b"add anna\n").0
+}
+
+#[test]
+fn a_recording_answers_done_when_howdy_succeeds() {
+    assert_eq!(recording("Scan complete", 0), [DONE]);
+}
+
+#[test]
+fn a_recording_without_a_face_says_so() {
+    // The texts of Howdy 2.6.1's cli/add.py.
+    assert_eq!(recording("No face detected, aborting", 1), [NO_FACE]);
+    assert_eq!(recording("Multiple faces detected, aborting", 1), [NO_FACE]);
+}
+
+#[test]
+fn a_recording_in_the_dark_says_so() {
+    assert_eq!(
+        recording(
+            "All frames were too dark, please check dark_threshold in config",
+            1
+        ),
+        [TOO_DARK]
+    );
+    assert_eq!(
+        recording("Camera saw only black frames - is IR emitter working?", 1),
+        [TOO_DARK]
+    );
+}
+
+#[test]
+fn a_recording_that_fails_otherwise_is_failed() {
+    assert_eq!(recording("Please run this command as root", 1), [FAILED]);
+    assert_eq!(recording("", 3), [FAILED]);
+    let (answer, _) = exchange_in(Role::Enrol, sh("kill -9 $$"), b"add anna\n");
+    assert_eq!(answer, [NOT_RUN]);
+}
+
+#[test]
+fn howdy_is_asked_to_record_for_the_name_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("seen");
+    let script = format!("echo \"name=$0 sudo=$SUDO_USER\" > {}", out.display());
+    assert_eq!(
+        exchange_in(Role::Enrol, sh(&script), b"add anna\n").0,
+        [DONE]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "name=anna sudo=anna\n"
+    );
+}
+
+#[test]
+fn a_recording_that_prints_a_lot_does_not_block() {
+    let started = Instant::now();
+    let script = "head -c 300000 /dev/zero | tr '\\0' x; echo; echo 'No face detected'; exit 1";
+    let (answer, _) = exchange_in(Role::Enrol, sh(script), b"add anna\n");
+    assert_eq!(
+        answer,
+        [NO_FACE],
+        "the end of the output, with the reason, is kept"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
     );
 }

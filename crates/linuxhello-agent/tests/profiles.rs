@@ -262,8 +262,9 @@ fn agent_profile_grants_no_device() {
     assert!(devices.is_empty(), "{devices:?}");
 }
 
-/// The Agent starts no program at all: Howdy runs in the face helper's unit, which the Agent only
-/// reaches through its socket (ADR-0023, amendment of 2026-12-01; #272, R-08).
+/// The Agent starts no program at all: Howdy runs in the face helper's units, which the Agent only
+/// reaches through their two sockets (ADR-0023, amendments of 2026-12-01 and 2026-12-02; #272,
+/// #315, R-08).
 #[test]
 fn the_agent_starts_no_program_and_reaches_howdy_only_through_the_face_helper() {
     let rules = profile_rules();
@@ -279,7 +280,17 @@ fn the_agent_starts_no_program_and_reaches_howdy_only_through_the_face_helper() 
     assert!(!rules
         .iter()
         .any(|r| r.contains("python") || r.contains("howdy")));
-    assert!(rules.contains(&"/run/linuxhello-face/face.sock rw,".to_string()));
+    let sockets: Vec<&String> = rules
+        .iter()
+        .filter(|r| r.contains("/run/linuxhello-face/"))
+        .collect();
+    assert_eq!(
+        sockets,
+        [
+            "/run/linuxhello-face/face.sock rw,",
+            "/run/linuxhello-face/enrol.sock rw,"
+        ]
+    );
 }
 
 /// The statements of the AppArmor profile that begin with `prefix`, with their continuation

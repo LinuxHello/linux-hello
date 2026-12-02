@@ -31,6 +31,8 @@ profile linuxhello-face-helper /usr/libexec/linuxhello/linuxhello-face-helper fl
   include <abstractions/python>
   /{usr/,}lib/security/howdy/ r,
   /{usr/,}lib/security/howdy/** mr,
+  # The face check writes no face model: recording and deleting are linuxhello-face-enrol's.
+  deny /{usr/,}lib/security/howdy/models/** wl,
   /etc/howdy/ r,
   /etc/howdy/** r,
   /etc/nsswitch.conf r,

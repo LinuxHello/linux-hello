@@ -3,9 +3,9 @@
 //!
 //! In plain words: Howdy is a separate program with no bus interface that checks a face with the
 //! camera. To check a face the Agent connects to the face helper's socket,
-//! `/run/linuxhello-face/face.sock`, and sends the account name of the person signing in. systemd
-//! starts the helper for that connection in `linuxhello-face@.service`, under an AppArmor profile of
-//! its own; the helper runs Howdy and answers with one byte, Howdy's exit code. The Agent never
+//! `/run/linuxhello-face/face.sock`, and sends `check`, a space and the account name of the person
+//! signing in. systemd starts the helper for that connection in `linuxhello-face@.service`, under an
+//! AppArmor profile of its own; the helper runs Howdy and answers with one byte, Howdy's exit code. The Agent never
 //! starts Howdy itself, so Howdy never has the Agent's account, state directory, TPM socket or bus
 //! connection. If the orchestrator says stop, the Agent hangs up, and the helper ends Howdy.
 //!
@@ -20,20 +20,34 @@
 //! These are the codes of Howdy's PAM wrapper at the time of writing; the tests pin them, and they
 //! must be checked against the installed version.
 //!
+//! The settings page's face calls (ADR-0027, point 3; #315) go through the same helper with
+//! [`FaceHelper`]: `has` and `check` on the same socket, and `add` and `clear` on the helper's
+//! second socket, `/run/linuxhello-face/enrol.sock`, whose unit alone may write Howdy's face models
+//! (ADR-0023, amendment of 2026-12-02).
+//!
 //! C4 component: `methodOrch` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use linuxhello_dbus::{AuthMethod, PromptReason};
+use async_io::{Async, Timer};
+use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
+use linuxhello_dbus::{AuthMethod, PromptReason, PromptResult};
 
 use crate::orchestrator::{Cancel, Method, MethodEnd};
+use crate::state::Outcome;
 
 /// The face helper's socket, made by `linuxhello-face.socket`.
 pub const SOCKET: &str = "/run/linuxhello-face/face.sock";
+
+/// The face helper's recording socket, made by `linuxhello-face-enrol.socket`.
+pub const ENROL_SOCKET: &str = "/run/linuxhello-face/enrol.sock";
+
+/// How long `has` and `clear` may take, the helper's start by systemd included.
+const QUICK_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long the Agent waits for each answer before it looks at the cancel flag again.
 const POLL: Duration = Duration::from_millis(50);
@@ -64,35 +78,183 @@ impl FaceMethod {
             socket: socket.into(),
         }
     }
+}
 
-    /// Asks the helper and waits for its one-byte answer. `None` when the helper cannot be reached,
-    /// closes without an answer or takes longer than [`ANSWER_LIMIT`]; `Some(None)` when the
-    /// orchestrator cancelled first, after hanging up.
-    fn ask(&self, cancel: &Cancel) -> Option<Option<u8>> {
-        let mut stream = UnixStream::connect(&self.socket).ok()?;
-        stream
-            .write_all(format!("{}\n", self.username).as_bytes())
-            .ok()?;
-        stream.set_read_timeout(Some(POLL)).ok()?;
-        let started = Instant::now();
-        let mut answer = [0_u8; 1];
-        loop {
-            match stream.read(&mut answer) {
-                Ok(1) => return Some(Some(answer[0])),
-                Ok(_) => return None,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return None,
-            }
-            if cancel.is_cancelled() {
-                // Hanging up is what tells the helper to end Howdy.
-                let _ = stream.shutdown(Shutdown::Both);
-                return Some(None);
-            }
-            if started.elapsed() >= ANSWER_LIMIT {
-                return None;
-            }
+/// Asks the helper at `socket` to do `verb` for `name` and waits for its one-byte answer. `None`
+/// when the helper cannot be reached, closes without an answer or takes longer than
+/// [`ANSWER_LIMIT`]; `Some(None)` when `cancel` was set first, after hanging up, which is what
+/// tells the helper to end Howdy.
+fn ask(socket: &Path, verb: &str, name: &str, cancel: &Cancel) -> Option<Option<u8>> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream
+        .write_all(format!("{verb} {name}\n").as_bytes())
+        .ok()?;
+    stream.set_read_timeout(Some(POLL)).ok()?;
+    let started = Instant::now();
+    let mut answer = [0_u8; 1];
+    loop {
+        match stream.read(&mut answer) {
+            Ok(1) => return Some(Some(answer[0])),
+            Ok(_) => return None,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
+        if cancel.is_cancelled() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return Some(None);
+        }
+        if started.elapsed() >= ANSWER_LIMIT {
+            return None;
+        }
+    }
+}
+
+/// Asks the helper at `socket` to do `verb` for `name`, without blocking the bus thread, and
+/// returns its one-byte answer; `None` when it cannot be reached, closes without an answer or takes
+/// longer than [`QUICK_LIMIT`]. For `has` and `clear`, which run no camera.
+async fn ask_quickly(socket: &Path, verb: &str, name: &str) -> Option<u8> {
+    let exchange = async {
+        let mut stream = Async::<UnixStream>::connect(socket).await.ok()?;
+        stream
+            .write_all(format!("{verb} {name}\n").as_bytes())
+            .await
+            .ok()?;
+        let mut answer = [0_u8; 1];
+        match stream.read(&mut answer).await {
+            Ok(1) => Some(answer[0]),
+            _ => None,
+        }
+    };
+    exchange
+        .or(async {
+            Timer::after(QUICK_LIMIT).await;
+            None
+        })
+        .await
+}
+
+/// The face helper's answers to `has`, `add` and `clear`, as `linuxhello-face-helper` defines them.
+mod answer {
+    /// `has`: a model exists; `add`: a model was recorded; `clear`: no model is left.
+    pub const DONE: u8 = 0;
+    /// `has`: no model.
+    pub const NO_MODEL: u8 = 1;
+    /// `add`: Howdy saw no face, or more than one.
+    pub const NO_FACE: u8 = 20;
+    /// `add`: the camera saw only dark pictures.
+    pub const TOO_DARK: u8 = 21;
+}
+
+/// The face helper could not answer: it is not there, Howdy is not installed, or its answer was
+/// not one of the expected ones. The Agent reports it as `Unavailable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelperUnavailable;
+
+impl std::fmt::Display for HelperUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the face helper is unavailable")
+    }
+}
+
+impl std::error::Error for HelperUnavailable {}
+
+/// The settings page's face management through the face helper (ADR-0027, point 3; #315): whether
+/// a user has a face model, a test, a recording and a deletion. It only ever asks for the account
+/// name it is given; the Agent gives it the caller's own.
+#[derive(Clone, Debug)]
+pub struct FaceHelper {
+    /// The helper's socket for checks and `has`.
+    check: PathBuf,
+    /// The helper's socket for recording and deleting.
+    enrol: PathBuf,
+}
+
+impl Default for FaceHelper {
+    fn default() -> Self {
+        Self::with_sockets(SOCKET, ENROL_SOCKET)
+    }
+}
+
+impl FaceHelper {
+    /// The helper at the given sockets; for tests.
+    #[must_use]
+    pub fn with_sockets(check: impl Into<PathBuf>, enrol: impl Into<PathBuf>) -> Self {
+        Self {
+            check: check.into(),
+            enrol: enrol.into(),
+        }
+    }
+
+    /// Whether `name` has at least one face model.
+    ///
+    /// # Errors
+    ///
+    /// When the helper is not there, Howdy is not installed, or the answer is not one of the two.
+    pub async fn has(&self, name: &str) -> Result<bool, HelperUnavailable> {
+        match ask_quickly(&self.check, "has", name).await {
+            Some(answer::DONE) => Ok(true),
+            Some(answer::NO_MODEL) => Ok(false),
+            _ => Err(HelperUnavailable),
+        }
+    }
+
+    /// Deletes all of `name`'s face models; a user without one is done too.
+    ///
+    /// # Errors
+    ///
+    /// When the helper is not there, Howdy is not installed, or the models could not be removed.
+    pub async fn clear(&self, name: &str) -> Result<(), HelperUnavailable> {
+        match ask_quickly(&self.enrol, "clear", name).await {
+            Some(answer::DONE) => Ok(()),
+            _ => Err(HelperUnavailable),
+        }
+    }
+
+    /// One recognition attempt for `name`, for the settings page's test: the face check of a
+    /// sign-in, which signs nobody in. Success, failure with `not-recognised` or `too-dark`,
+    /// cancelled, or failure with no reason when the helper or Howdy could not run
+    /// (`a_face_test_reports_why_it_failed`).
+    pub fn test(&self, name: &str, cancel: &Cancel) -> Outcome {
+        match ask(&self.check, "check", name, cancel) {
+            Some(None) => Outcome::new(PromptResult::Cancelled),
+            Some(Some(code)) => test_outcome(code),
+            None => failure(PromptReason::None),
+        }
+    }
+
+    /// Records a new face model for `name`, next to those that exist. Success, failure with
+    /// `no-face` or `too-dark`, cancelled, or failure with no reason for anything else
+    /// (`a_face_recording_reports_why_it_failed`).
+    pub fn enrol(&self, name: &str, cancel: &Cancel) -> Outcome {
+        match ask(&self.enrol, "add", name, cancel) {
+            Some(None) => Outcome::new(PromptResult::Cancelled),
+            Some(Some(answer::DONE)) => Outcome::new(PromptResult::Success),
+            Some(Some(answer::NO_FACE)) => failure(PromptReason::NoFace),
+            Some(Some(answer::TOO_DARK)) => failure(PromptReason::TooDark),
+            _ => failure(PromptReason::None),
+        }
+    }
+}
+
+/// A failure for `reason`.
+const fn failure(reason: PromptReason) -> Outcome {
+    Outcome {
+        reason,
+        ..Outcome::new(PromptResult::Failure)
+    }
+}
+
+/// What Howdy's exit code `code` means for a test: 0 a match, 11 no match in time, 13 only dark
+/// pictures in time (Howdy 2.6.1's compare script), 12 aborted; anything else, a missing model
+/// (10) included, is a failure with no reason.
+const fn test_outcome(code: u8) -> Outcome {
+    match code {
+        0 => Outcome::new(PromptResult::Success),
+        11 => failure(PromptReason::NotRecognised),
+        13 => failure(PromptReason::TooDark),
+        12 => Outcome::new(PromptResult::Cancelled),
+        _ => failure(PromptReason::None),
     }
 }
 
@@ -106,7 +268,7 @@ impl Method for FaceMethod {
     }
 
     fn run(&mut self, cancel: &Cancel) -> MethodEnd {
-        match self.ask(cancel) {
+        match ask(&self.socket, "check", &self.username, cancel) {
             Some(Some(code)) => {
                 // For the journal: Howdy's exit code as the helper reported it.
                 eprintln!("linuxhello-agent: face: the face helper answered {code}");

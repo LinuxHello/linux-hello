@@ -155,7 +155,7 @@ scripts/prototype/install.sh --lock-screen --console --face
 linuxhello-ctl pin set
 ```
 
-`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` switches on the face helper. The face helper is a small service that runs Howdy for the Agent: for each face check, systemd (the service manager) starts it in a service of its own, `linuxhello-face@.service`, which may use the camera and read Howdy's face models and nothing else. The Agent only connects to its socket, `/run/linuxhello-face/face.sock`, sends the name of the account, and reads Howdy's answer. So Howdy, which looks at pictures before anyone has signed in, cannot reach the Agent's PIN records, the TPM or the system bus (#272). Without `--face` the socket is off and the face method is unavailable. An earlier version of the installer let Howdy run inside the Agent's own service instead, through a file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` and an access entry on Howdy's models; installing again removes both.
+`--lock-screen` adds Linux Hello to the Plasma lock screen, `--console` to the login on a text console, and `--face` switches on the face helper. The face helper is a small service that runs Howdy for the Agent: for each face check, systemd (the service manager) starts it in a service of its own, `linuxhello-face@.service`, which may use the camera and read Howdy's face models and nothing else. The Agent only connects to its socket, `/run/linuxhello-face/face.sock`, sends the name of the account, and reads Howdy's answer. Recording a face model and deleting one go through a second socket, `/run/linuxhello-face/enrol.sock`, and a second service, `linuxhello-face-enrol@.service`, the only one that may write Howdy's models. The Agent offers them to the settings page as `HasFace`, `EnrolFace` (which asks for the PIN first), `TestFace` and `DeleteFace` (#315); the page's face section itself is not built yet (#323). So Howdy, which looks at pictures before anyone has signed in, cannot reach the Agent's PIN records, the TPM or the system bus (#272). Without `--face` both sockets are off and the face method is unavailable. An earlier version of the installer let Howdy run inside the Agent's own service instead, through a file `/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf` and an access entry on Howdy's models; installing again removes both.
 
 What `--lock-screen` changes, in detail. KDE's lock screen asks up to three PAM services at the same time: `kde` for the password, `kde-fingerprint` for a finger, and from Plasma 6.8 `kde-face` for the face. Each service is a file that lists the PAM modules to run. Plasma's own `kde-fingerprint` runs `pam_fprintd`, which takes the fingerprint reader for as long as the screen is locked, so the Agent, which runs the fingerprint for Linux Hello, could not use it. The installer therefore does three things:
 
@@ -201,7 +201,7 @@ One thing to watch on the lock screen: it should show no fingerprint row of Plas
 
 ```sh
 linuxhello-ctl status
-journalctl -u linuxhello-agent -u linuxhello-tpm-provider -u 'linuxhello-face@*' -b --no-pager > lh-journal.txt
+journalctl -u linuxhello-agent -u linuxhello-tpm-provider -u 'linuxhello-face@*' -u 'linuxhello-face-enrol@*' -b --no-pager > lh-journal.txt
 sudo journalctl -k -b --no-pager | grep 'apparmor="DENIED"' | grep linuxhello > lh-denials.txt
 ```
 

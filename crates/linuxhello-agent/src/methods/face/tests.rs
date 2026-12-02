@@ -74,11 +74,11 @@ fn howdys_exit_codes_are_mapped() {
 }
 
 #[test]
-fn the_helper_is_sent_the_account_name_and_a_newline_only() {
+fn the_helper_is_asked_to_check_the_account_name_and_nothing_else() {
     let (_dir, socket, told) = helper(Reply::Byte(0));
     let mut method = FaceMethod::with_socket("anna", &socket);
     assert_eq!(method.run(&Cancel::default()), MethodEnd::Success);
-    assert_eq!(told.recv().unwrap().0, "anna\n");
+    assert_eq!(told.recv().unwrap().0, "check anna\n");
 }
 
 #[test]

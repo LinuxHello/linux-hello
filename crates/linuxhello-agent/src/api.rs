@@ -196,6 +196,20 @@ pub struct PinStart {
     pub generation: u64,
 }
 
+/// A face test the caller may start: whose, and how to stop it (ADR-0027, point 3).
+#[derive(Clone, Debug)]
+pub struct FaceTestStart {
+    /// The user who opened the prompt, and whose face is tested.
+    pub opener_uid: u32,
+    /// The prompt.
+    pub prompt: PromptId,
+    /// Set when the prompt closes; the test stops at once.
+    pub stop: Cancel,
+    /// Which job this is: its reports reach the prompt only while this is the prompt's current
+    /// job ([`Api::job_report`], review finding R-21).
+    pub generation: u64,
+}
+
 /// A reset the caller may start: whose, and how to stop it (ADR-0027, point 5).
 #[derive(Clone, Debug)]
 pub struct ResetStart {
@@ -965,6 +979,55 @@ impl Api {
             prompt,
             subject,
             needs_polkit: uid != 0,
+            stop,
+            generation,
+        })
+    }
+
+    /// Starts the settings page's face test on a prompt the caller opened for itself: one
+    /// recognition attempt for the caller's own face, which signs nobody in, so it needs no PIN.
+    /// Nobody, root included, tests another user's face (`a_face_test_signs_nobody_in`,
+    /// ADR-0027 point 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Denied`] without a caller uid or connection name, and for a prompt that is not
+    /// the caller's or is for another user; [`ApiError::InvalidArgument`] for a malformed id;
+    /// [`ApiError::LimitReached`] while a job of this prompt runs.
+    pub fn begin_face_test(
+        &mut self,
+        caller: Caller,
+        prompt_id: &str,
+    ) -> Result<FaceTestStart, ApiError> {
+        let result = self.begin_face_test_unaudited(&caller, prompt_id);
+        self.audited(&caller, result)
+    }
+
+    /// The work of [`Api::begin_face_test`], without the audit record.
+    fn begin_face_test_unaudited(
+        &mut self,
+        caller: &Caller,
+        prompt_id: &str,
+    ) -> Result<FaceTestStart, ApiError> {
+        let uid = caller.uid.ok_or(ApiError::Denied)?;
+        let prompt = parse_prompt(prompt_id)?;
+        let peer = Peer(caller.peer.ok_or(ApiError::Denied)?.as_str().to_string());
+        let subject = self
+            .store
+            .subject_of(uid, &prompt, Some(&peer))?
+            .ok_or(ApiError::Denied)?;
+        if subject != uid {
+            return Err(ApiError::Denied);
+        }
+        if self.running.contains_key(&(uid, prompt.clone())) {
+            return Err(ApiError::LimitReached);
+        }
+        self.require_room_for_a_job(uid, subject)?;
+        let stop = Cancel::default();
+        let generation = self.register_job(uid, &prompt, subject, &stop, Action::FaceTest);
+        Ok(FaceTestStart {
+            opener_uid: uid,
+            prompt,
             stop,
             generation,
         })

@@ -75,8 +75,11 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
   # connects to the face helper's socket, sends an account name and reads a one-byte answer; systemd
   # runs the helper and Howdy in a unit and a profile of their own (linuxhello-face-helper). So the
   # Agent has no interpreter, no camera and none of Howdy's files, and Howdy none of the Agent's.
-  # The unix stream rule above covers connecting.
+  # The second socket records and deletes face models for the settings page (amendment of
+  # 2026-12-02; #315), in a unit and profile of their own (linuxhello-face-enrol), the only ones
+  # that may write Howdy's models. The unix stream rule above covers connecting.
   /run/linuxhello-face/face.sock rw,
+  /run/linuxhello-face/enrol.sock rw,
 
   # The TPM device is not here: the Agent reaches the TPM only through the provider's socket
   # (below) and never opens the device (R-09, #351).
