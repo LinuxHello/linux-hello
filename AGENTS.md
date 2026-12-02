@@ -15,7 +15,7 @@ The maintainer (@atterdag) owns the architecture, the threat model and every mer
 | `crates/linuxhello-dbus` | Shared D-Bus names and types; the only coupling between containers | component `dbusApi` |
 | `crates/linuxhello-agent` | Agent: unlock and auth state, routing policy, PIN, enrolment, reset | container `agent` |
 | `crates/pam-linuxhello` | PAM module: a thin synchronous client of the Agent; the Agent runs face, fingerprint and PIN in parallel ([ADR-0023](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0023-pam-module-and-login-failure.md)) | container `pamModule` |
-| `crates/linuxhello-face-helper` | Face helper: runs Howdy for the Agent in a systemd unit and AppArmor profile of its own, started per face check through a socket | container `faceHelper` |
+| `crates/linuxhello-face-helper` | Face helper: runs Howdy for the Agent in systemd units and AppArmor profiles of its own, started per request through two sockets: one checks a face and writes nothing, one records and deletes face models | container `faceHelper` |
 | `crates/linuxhello-tpm-provider` | Provider for device-bound passkeys, behind the virtual CTAP authenticator | container `tpmProvider` |
 | `crates/linuxhello-kpxc-bridge` | Provider for portable passkeys from KeePassXC, behind the virtual CTAP authenticator | container `kpxcBridge` |
 | (no crate yet) | Virtual CTAP authenticator with its privileged `uhid` helper ([ADR-0005](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0005-provider-path.md), option B) | container `ctapHelper` |

@@ -142,18 +142,22 @@ sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.service" /usr/share
 sudo install -m644 "$sec/apparmor/linuxhello-agent" /etc/apparmor.d/linuxhello-agent
 sudo install -m644 "$sec/apparmor/linuxhello-tpm-provider" /etc/apparmor.d/linuxhello-tpm-provider
 sudo install -m644 "$sec/apparmor/linuxhello-face-helper" /etc/apparmor.d/linuxhello-face-helper
+sudo install -m644 "$sec/apparmor/linuxhello-face-enrol" /etc/apparmor.d/linuxhello-face-enrol
 sudo install -D -m644 "$sec/polkit/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
 sudo install -D -m644 "$sec/polkit/io.github.LinuxHello.policy" /usr/share/polkit-1/actions/io.github.LinuxHello.policy
 sudo install -m644 "$sec/systemd/linuxhello-agent.service" /usr/lib/systemd/system/linuxhello-agent.service
 sudo install -m644 "$sec/systemd/linuxhello-tpm-provider.service" /usr/lib/systemd/system/linuxhello-tpm-provider.service
 sudo install -m644 "$sec/systemd/linuxhello-face.socket" /usr/lib/systemd/system/linuxhello-face.socket
 sudo install -m644 "$sec/systemd/linuxhello-face@.service" "/usr/lib/systemd/system/linuxhello-face@.service"
+sudo install -m644 "$sec/systemd/linuxhello-face-enrol.socket" /usr/lib/systemd/system/linuxhello-face-enrol.socket
+sudo install -m644 "$sec/systemd/linuxhello-face-enrol@.service" "/usr/lib/systemd/system/linuxhello-face-enrol@.service"
 security_dir=/usr/lib/x86_64-linux-gnu/security
 sudo install -D -m644 "$rel/libpam_linuxhello.so" "$security_dir/pam_linuxhello.so"
 
-# The face method: the Agent asks the face helper over its socket, and systemd runs the helper and
-# Howdy in a unit of their own, with the camera and Howdy's models (#272). --face switches the socket
-# on; without it the face method is unavailable. An earlier install let Howdy run inside the
+# The face method: the Agent asks the face helper over its sockets, and systemd runs the helper and
+# Howdy in units of their own, with the camera and Howdy's models (#272): one that checks a face and
+# writes nothing, one that records and deletes face models (#315). --face switches both sockets on;
+# without it the face method is unavailable. An earlier install let Howdy run inside the
 # Agent's unit, with a drop-in and an ACL on the models for the Agent's user: both are taken away.
 face_dropin=/etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf
 howdy=/lib/security/howdy
@@ -184,16 +188,16 @@ if [[ $greeter == yes ]]; then
 fi
 
 step "loading the profiles and starting the services"
-sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper
+sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
 sudo systemctl reload dbus
 sudo systemctl try-restart polkit || true
 sudo systemctl daemon-reload
 sudo systemctl enable linuxhello-tpm-provider linuxhello-agent >/dev/null 2>&1
 sudo systemctl restart linuxhello-tpm-provider
 if [[ $face == yes ]]; then
-  sudo systemctl enable --now linuxhello-face.socket >/dev/null 2>&1
+  sudo systemctl enable --now linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1
 else
-  sudo systemctl disable --now linuxhello-face.socket >/dev/null 2>&1 || true
+  sudo systemctl disable --now linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1 || true
 fi
 sleep 1
 sudo systemctl restart linuxhello-agent

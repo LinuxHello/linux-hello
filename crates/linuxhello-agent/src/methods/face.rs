@@ -3,9 +3,9 @@
 //!
 //! In plain words: Howdy is a separate program with no bus interface that checks a face with the
 //! camera. To check a face the Agent connects to the face helper's socket,
-//! `/run/linuxhello-face/face.sock`, and sends the account name of the person signing in. systemd
-//! starts the helper for that connection in `linuxhello-face@.service`, under an AppArmor profile of
-//! its own; the helper runs Howdy and answers with one byte, Howdy's exit code. The Agent never
+//! `/run/linuxhello-face/face.sock`, and sends `check`, a space and the account name of the person
+//! signing in. systemd starts the helper for that connection in `linuxhello-face@.service`, under an
+//! AppArmor profile of its own; the helper runs Howdy and answers with one byte, Howdy's exit code. The Agent never
 //! starts Howdy itself, so Howdy never has the Agent's account, state directory, TPM socket or bus
 //! connection. If the orchestrator says stop, the Agent hangs up, and the helper ends Howdy.
 //!
@@ -71,7 +71,7 @@ impl FaceMethod {
     fn ask(&self, cancel: &Cancel) -> Option<Option<u8>> {
         let mut stream = UnixStream::connect(&self.socket).ok()?;
         stream
-            .write_all(format!("{}\n", self.username).as_bytes())
+            .write_all(format!("check {}\n", self.username).as_bytes())
             .ok()?;
         stream.set_read_timeout(Some(POLL)).ok()?;
         let started = Instant::now();

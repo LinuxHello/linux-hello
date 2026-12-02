@@ -58,12 +58,12 @@ fi
 sudo rm -f /usr/bin/linuxhello-greeter
 sudo rmdir /usr/lib/linuxhello /usr/share/linuxhello 2>/dev/null || true
 
-sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider linuxhello-face.socket >/dev/null 2>&1 || true
-# Stopping the socket does not end a face check that is already running. Stop every instance of the
-# face unit too, and leave the profiles loaded if one is still active: unloading them would leave a
-# root helper and Howdy running unconfined.
-sudo systemctl stop 'linuxhello-face@*.service' >/dev/null 2>&1 || true
-if [[ -n $(systemctl list-units --state=active,activating,deactivating --no-legend --plain 'linuxhello-face@*.service') ]]; then
+sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1 || true
+# Stopping the sockets does not end a face check or recording that is already running. Stop every
+# instance of the face units too, and leave the profiles loaded if one is still active: unloading
+# them would leave a root helper and Howdy running unconfined.
+sudo systemctl stop 'linuxhello-face@*.service' 'linuxhello-face-enrol@*.service' >/dev/null 2>&1 || true
+if [[ -n $(systemctl list-units --state=active,activating,deactivating --no-legend --plain 'linuxhello-face@*.service' 'linuxhello-face-enrol@*.service') ]]; then
   echo "a face check is still running; stopped before unloading the AppArmor profiles. Run this script again." >&2
   exit 1
 fi
@@ -77,11 +77,13 @@ for models in /lib/security/howdy/models /etc/howdy/models; do
     sudo setfacl -R -x u:linuxhello "$models" 2>/dev/null || true
   fi
 done
-sudo apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper 2>/dev/null || true
+sudo apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol 2>/dev/null || true
 sudo rm -f /usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so \
   /usr/libexec/linuxhello/linuxhello-agent /usr/libexec/linuxhello/linuxhello-tpm-provider \
   /usr/libexec/linuxhello/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-helper \
+  /etc/apparmor.d/linuxhello-face-enrol \
   /usr/lib/systemd/system/linuxhello-face.socket /usr/lib/systemd/system/linuxhello-face@.service \
+  /usr/lib/systemd/system/linuxhello-face-enrol.socket /usr/lib/systemd/system/linuxhello-face-enrol@.service \
   /usr/bin/linuxhello-ctl /etc/xdg/autostart/linuxhello-notify.desktop \
   /usr/share/dbus-1/system.d/io.github.LinuxHello.Agent1.conf \
   /usr/share/dbus-1/system-services/io.github.LinuxHello.Agent1.service \
