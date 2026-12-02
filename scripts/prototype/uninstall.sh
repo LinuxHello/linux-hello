@@ -59,6 +59,14 @@ sudo rm -f /usr/bin/linuxhello-greeter
 sudo rmdir /usr/lib/linuxhello /usr/share/linuxhello 2>/dev/null || true
 
 sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider linuxhello-face.socket >/dev/null 2>&1 || true
+# Stopping the socket does not end a face check that is already running. Stop every instance of the
+# face unit too, and leave the profiles loaded if one is still active: unloading them would leave a
+# root helper and Howdy running unconfined.
+sudo systemctl stop 'linuxhello-face@*.service' >/dev/null 2>&1 || true
+if [[ -n $(systemctl list-units --state=active,activating,deactivating --no-legend --plain 'linuxhello-face@*.service') ]]; then
+  echo "a face check is still running; stopped before unloading the AppArmor profiles. Run this script again." >&2
+  exit 1
+fi
 # What install.sh --face added: the unit's drop-in and the ACL on Howdy's models.
 sudo rm -f /etc/systemd/system/linuxhello-agent.service.d/50-face-prototype.conf
 # What install.sh --greeter added: the greeter's account as a prompt host.
