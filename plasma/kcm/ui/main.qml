@@ -1,5 +1,5 @@
 // Linux Hello's page in System Settings (settings proposal A, #322): whether Linux Hello runs, the
-// conditions it reports, the PIN, and where each method works. It reaches the Agent only through
+// conditions it reports, the PIN, the face (#323), and where each method works. It reaches the Agent only through
 // the Agent Link (AgentLink, AgentSettings) and starts no program.
 //
 // C4 component: `kcm` (workspace.dsl, container plasma)
@@ -40,6 +40,8 @@ KCM.SimpleKCM {
         }
         Kirigami.Heading { text: "PIN"; level: 3; visible: link.reachable }
         PinSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
+        Kirigami.Heading { text: "Face"; level: 3; visible: link.reachable && face.visible }
+        FaceSection { id: face; Layout.fillWidth: true; settings: settings; visible: link.reachable && hasFace !== null }
         Kirigami.Heading { text: "Where each method works"; level: 3; visible: link.reachable }
         MethodsSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
     }

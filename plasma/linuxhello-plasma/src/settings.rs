@@ -10,6 +10,11 @@
 //! `ExpectPin` and the PIN itself on the Agent's PIN socket, never on the bus (ADR-0021,
 //! `a_pin_goes_only_over_the_pin_socket_and_never_on_the_bus`), then the prompt's `Result`.
 //!
+//! The face sheet (#323, ADR-0027 point 3) works the same way: `refresh()` also asks `HasFace`;
+//! `enrolFace(pin)` runs `EnrolFace` on a prompt with the PIN on the PIN socket
+//! (`recording_a_face_sends_the_pin_only_over_the_pin_socket`), `testFace()` runs `TestFace` on a
+//! prompt with no PIN, and `deleteFace()` calls `DeleteFace`. How each ended is `faceResult`.
+//!
 //! Every call runs on a thread of its own and hands its answer to Qt's thread; the page never waits
 //! on the bus. It starts no program (ADR-0026).
 //!
@@ -61,6 +66,12 @@ pub struct AgentSettingsRust {
     pub(crate) error: QString,
     /// The last PIN change: empty, `running`, `success`, or why it failed.
     pub(crate) pin_result: QString,
+    /// `{"has": bool}`: whether the person has a face model; `null` when the Agent cannot say
+    /// (no face helper, or Howdy not installed), and the face sheet is then hidden.
+    pub(crate) face_json: QString,
+    /// The last face action: empty, `recording`, `testing`, `deleting`, then `recorded`,
+    /// `recognised`, `deleted`, or why it failed (`failure: no-face`, `Unavailable`, …).
+    pub(crate) face_result: QString,
 }
 
 /// What `refresh` read, as JSON texts for QML, and the first error met.
@@ -76,6 +87,9 @@ pub(crate) struct Snapshot {
     pub(crate) policy: String,
     /// See [`AgentSettingsRust::user_policy`].
     pub(crate) user_policy: String,
+    /// See [`AgentSettingsRust::face_json`]. A refusal here is not a page error: a machine without
+    /// Howdy has no face sheet, and the rest of the page works.
+    pub(crate) face: String,
     /// The name of the first error, or empty.
     pub(crate) error: String,
 }
@@ -161,6 +175,10 @@ pub(crate) async fn read_all(connection: &Connection) -> Snapshot {
             String::new()
         }
     };
+    snapshot.face = match read::<bool>(connection, "HasFace").await {
+        Ok(has) => json!({ "has": has }).to_string(),
+        Err(_) => "null".to_string(),
+    };
     snapshot
 }
 
@@ -221,13 +239,80 @@ pub(crate) async fn pin_flow(
     current: Option<Zeroizing<Vec<u8>>>,
     new: Zeroizing<Vec<u8>>,
 ) -> Result<(), String> {
+    let member = if current.is_some() {
+        "ChangePin"
+    } else {
+        "SetPin"
+    };
+    let pins: Vec<Zeroizing<Vec<u8>>> = current.into_iter().chain(std::iter::once(new)).collect();
+    prompt_flow(connection, socket, uid, "pin", member, &pins).await
+}
+
+/// Records a face model for the caller: `EnrolFace` on a prompt, with the caller's PIN on the PIN
+/// socket first, as the Agent asks (ADR-0027, point 3). `Ok(())` for `success`; otherwise as for
+/// [`pin_flow`] (`failure: no-face`, `failure: too-dark`, `failure: not-recognised` for a wrong
+/// PIN).
+///
+/// # Errors
+///
+/// As described; never the PIN.
+pub(crate) async fn enrol_face_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    pin: Zeroizing<Vec<u8>>,
+) -> Result<(), String> {
+    prompt_flow(connection, socket, uid, "face", "EnrolFace", &[pin]).await
+}
+
+/// Tests the caller's face once: `TestFace` on a prompt, with no PIN. `Ok(())` when the face was
+/// recognised; otherwise as for [`pin_flow`] (`failure: not-recognised`, `failure: too-dark`).
+///
+/// # Errors
+///
+/// As described.
+pub(crate) async fn test_face_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+) -> Result<(), String> {
+    prompt_flow(connection, socket, uid, "face", "TestFace", &[]).await
+}
+
+/// Deletes every face model of the caller.
+///
+/// # Errors
+///
+/// The Agent's error name, such as `Unavailable`.
+pub(crate) async fn delete_face(connection: &Connection) -> Result<(), String> {
+    call(connection, "DeleteFace", &())
+        .await
+        .map(|_| ())
+        .map_err(|e| error_name(&e))
+}
+
+/// Runs `member` on a new prompt of the caller's that `purpose` names, sends each of `pins` on the
+/// PIN socket after an `ExpectPin`, and waits for the prompt's `Result`. `Ok(())` for `success`;
+/// otherwise the Agent's error name, or the result and its reason. The prompt is closed in every
+/// case.
+///
+/// # Errors
+///
+/// As described; never a PIN or anything derived from one.
+async fn prompt_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    purpose: &str,
+    member: &str,
+    pins: &[Zeroizing<Vec<u8>>],
+) -> Result<(), String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let session = format!("{}-{nanos}", std::process::id());
-    let prompt = PromptId::derive("linuxhello-settings", "pin", &session);
+    let prompt = PromptId::derive("linuxhello-settings", purpose, &session);
     let id = prompt.as_str();
-    let change = current.is_some();
     // Listen before anything starts, so that the outcome cannot be missed.
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -245,14 +330,10 @@ pub(crate) async fn pin_flow(
         call(connection, "Subscribe", &(id,))
             .await
             .map_err(|e| error_name(&e))?;
-        call(
-            connection,
-            if change { "ChangePin" } else { "SetPin" },
-            &(id,),
-        )
-        .await
-        .map_err(|e| error_name(&e))?;
-        for pin in current.iter().chain(std::iter::once(&new)) {
+        call(connection, member, &(id,))
+            .await
+            .map_err(|e| error_name(&e))?;
+        for pin in pins {
             call(connection, "ExpectPin", &(id,))
                 .await
                 .map_err(|e| error_name(&e))?;
@@ -310,6 +391,7 @@ impl AgentSettings {
                         rules: "null".into(),
                         policy: "null".into(),
                         user_policy: String::new(),
+                        face: "null".into(),
                         error: "Unavailable".into(),
                     },
                 }
@@ -328,6 +410,7 @@ impl AgentSettings {
                 object
                     .as_mut()
                     .set_user_policy(QString::from(&snapshot.user_policy));
+                object.as_mut().set_face_json(QString::from(&snapshot.face));
                 object.as_mut().set_error(QString::from(&snapshot.error));
             });
         });
@@ -384,6 +467,62 @@ impl AgentSettings {
             };
             let _ = qt.queue(move |mut object| {
                 object.as_mut().set_pin_result(QString::from(text.as_str()));
+                object.as_mut().refresh();
+            });
+        });
+    }
+
+    /// Records a face model for the caller after the PIN, on a thread of its own; says how it
+    /// ended in `faceResult` (`recorded`, or why not).
+    pub fn enrol_face(self: Pin<&mut Self>, pin: &QString) {
+        let pin = Zeroizing::new(pin.to_string().into_bytes());
+        self.run_face("recording", "recorded", move |connection, socket| {
+            Box::pin(async move { enrol_face_flow(connection, socket, my_uid(), pin).await })
+        });
+    }
+
+    /// Tests the caller's face once; `faceResult` becomes `recognised`, or why not.
+    pub fn test_face(self: Pin<&mut Self>) {
+        self.run_face("testing", "recognised", |connection, socket| {
+            Box::pin(async move { test_face_flow(connection, socket, my_uid()).await })
+        });
+    }
+
+    /// Deletes the caller's face models; `faceResult` becomes `deleted`, or why not.
+    pub fn delete_face(self: Pin<&mut Self>) {
+        self.run_face("deleting", "deleted", |connection, _socket| {
+            Box::pin(async move { delete_face(connection).await })
+        });
+    }
+
+    /// Runs one face action on a thread of its own: `faceResult` is `running` while it runs, then
+    /// `done` or why it failed, and the page reads everything again.
+    fn run_face<F>(mut self: Pin<&mut Self>, running: &'static str, done: &'static str, action: F)
+    where
+        F: for<'a> FnOnce(
+                &'a Connection,
+                &'a Path,
+            ) -> core::pin::Pin<
+                Box<dyn core::future::Future<Output = Result<(), String>> + Send + 'a>,
+            > + Send
+            + 'static,
+    {
+        self.as_mut().set_face_result(QString::from(running));
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let socket = PathBuf::from(PIN_SOCKET);
+            let result = futures_lite::future::block_on(async {
+                let connection = Connection::system().await.map_err(|e| error_name(&e))?;
+                action(&connection, &socket).await
+            });
+            let text = match result {
+                Ok(()) => done.to_string(),
+                Err(why) => why,
+            };
+            let _ = qt.queue(move |mut object| {
+                object
+                    .as_mut()
+                    .set_face_result(QString::from(text.as_str()));
                 object.as_mut().refresh();
             });
         });
