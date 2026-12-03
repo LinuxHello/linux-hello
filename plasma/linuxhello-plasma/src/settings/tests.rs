@@ -126,6 +126,25 @@ impl FakeAgent {
     async fn delete_face(&self) {
         self.calls.lock().unwrap().push("DeleteFace".into());
     }
+    async fn list_fingerprints(&self) -> Vec<String> {
+        self.calls.lock().unwrap().push("ListFingerprints".into());
+        vec!["right-index-finger".into()]
+    }
+    async fn enrol_fingerprint(&self, id: &str, finger: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("EnrolFingerprint {id} {finger}"));
+    }
+    async fn delete_fingerprint(&self, finger: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("DeleteFingerprint {finger}"));
+    }
+    async fn reset(&self, id: &str) {
+        self.calls.lock().unwrap().push(format!("Reset {id}"));
+    }
 }
 
 /// The daemon, the fake Agent's connection, its record of calls, and a client connection.
@@ -174,6 +193,7 @@ fn settings_read_only_the_callers_own_state() {
         assert!(snapshot.policy.contains("context.login"));
         assert_eq!(snapshot.user_policy, "# mine\n");
         assert_eq!(snapshot.face, r#"{"has":true}"#);
+        assert_eq!(snapshot.fingers, r#"["right-index-finger"]"#);
         // No call names a user: the Agent answers each for the caller alone (ADR-0027).
         let calls = calls.lock().unwrap();
         assert_eq!(
@@ -184,7 +204,8 @@ fn settings_read_only_the_callers_own_state() {
                 "GetPinRules",
                 "GetEffectivePolicy",
                 "GetUserPolicy",
-                "HasFace"
+                "HasFace",
+                "ListFingerprints"
             ]
         );
     });
@@ -318,6 +339,17 @@ fn answer_when_called(
     member: &'static str,
     result: (&'static str, &'static str),
 ) -> std::thread::JoinHandle<Connection> {
+    steps_then_answer(agent, calls, member, Vec::new(), result)
+}
+
+/// As [`answer_when_called`], with the `EnrolProgress` signals `steps` before the `Result`.
+fn steps_then_answer(
+    agent: Connection,
+    calls: Calls,
+    member: &'static str,
+    steps: Vec<(&'static str, u32)>,
+    result: (&'static str, &'static str),
+) -> std::thread::JoinHandle<Connection> {
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let id = loop {
@@ -339,6 +371,16 @@ fn answer_when_called(
             );
             std::thread::sleep(Duration::from_millis(20));
         };
+        for (step, done) in steps {
+            futures_lite::future::block_on(agent.emit_signal(
+                None::<&str>,
+                AGENT_OBJECT_PATH,
+                AGENT_INTERFACE,
+                "EnrolProgress",
+                &(id.as_str(), step, done, 0_u32),
+            ))
+            .unwrap();
+        }
         futures_lite::future::block_on(agent.emit_signal(
             None::<&str>,
             AGENT_OBJECT_PATH,
@@ -434,6 +476,90 @@ fn deleting_the_face_calls_delete_face_for_the_caller_only() {
         let (_agent, calls, client) = setup(&daemon, false).await;
         assert_eq!(delete_face(&client).await, Ok(()));
         assert_eq!(*calls.lock().unwrap(), ["DeleteFace"]);
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn each_touch_of_a_finger_recording_reaches_the_page() {
+    let daemon = Daemon::start();
+    let dir = std::env::temp_dir().join(format!("lh-settings-finger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("pin.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let got = Arc::clone(&received);
+    let pins = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut frame = Vec::new();
+        stream.read_to_end(&mut frame).unwrap();
+        got.lock().unwrap().push(frame[2..].to_vec());
+        stream.write_all(&[0]).unwrap();
+    });
+    futures_lite::future::block_on(async {
+        let (agent, calls, client) = setup(&daemon, false).await;
+        let answer = steps_then_answer(
+            agent,
+            Arc::clone(&calls),
+            "ExpectPin",
+            vec![("waiting", 0), ("passed", 1), ("lift", 1)],
+            ("success", ""),
+        );
+        let mut steps = Vec::new();
+        let outcome = enrol_finger_flow(
+            &client,
+            &socket,
+            1000,
+            "left-thumb",
+            Zeroizing::new(b"246810".to_vec()),
+            &mut |step, done, needed| steps.push(format!("{step} {done} {needed}")),
+        )
+        .await;
+        let _agent = answer.join().unwrap();
+        pins.join().unwrap();
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(steps, ["waiting 0 0", "passed 1 0", "lift 1 0"]);
+        assert_eq!(*received.lock().unwrap(), [b"246810".to_vec()]);
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|c| !c.contains("246810")), "{calls:?}");
+        let finger = calls
+            .iter()
+            .find(|c| c.starts_with("EnrolFingerprint "))
+            .unwrap();
+        assert!(finger.ends_with(" left-thumb"), "{finger}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn a_reset_sends_no_pin() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (agent, calls, client) = setup(&daemon, false).await;
+        let answer = answer_when_called(agent, Arc::clone(&calls), "Reset", ("cancelled", ""));
+        let outcome = reset_flow(&client, Path::new("/nonexistent/pin.sock"), 1000).await;
+        let _agent = answer.join().unwrap();
+        assert_eq!(outcome, Err("cancelled: ".to_string()));
+        let members: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.split(' ').next().unwrap().to_string())
+            .collect();
+        assert_eq!(members, ["OpenPrompt", "Subscribe", "Reset", "ClosePrompt"]);
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn deleting_a_finger_names_only_the_finger() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, calls, client) = setup(&daemon, false).await;
+        assert_eq!(delete_finger(&client, "right-thumb").await, Ok(()));
+        assert_eq!(*calls.lock().unwrap(), ["DeleteFingerprint right-thumb"]);
     });
 }
 
