@@ -313,7 +313,7 @@ fn with_no_history_only_the_current_pin_is_refused() {
         .change_pin(1000, b"pin-two", b"pin-one", 0)
         .unwrap();
     assert!(
-        !record_text(&s).contains("[[history]]"),
+        !record_text(&s).contains("[[history]]") && !record_text(&s).contains("keyed_history"),
         "nothing is remembered"
     );
 }
@@ -362,11 +362,11 @@ fn the_history_never_holds_a_key_authorisation_or_a_pin() {
         .change_pin(1000, b"pin-one", b"pin-two", 3)
         .unwrap();
     let text = record_text(&s);
-    assert!(text.contains("[[history]]"));
+    assert!(text.contains("[keyed_history]"));
     assert!(!text.contains("pin-one") && !text.contains("pin-two"));
-    // The entry's salt is not the salt of the old key nor of the new one.
+    // The history salt is not the salt of the old key nor of the new one.
     let entry_salt = text
-        .split("[[history]]")
+        .split("[keyed_history]")
         .nth(1)
         .unwrap()
         .lines()
@@ -645,4 +645,145 @@ fn a_record_of_the_first_version_is_not_used() {
     assert!(!s.verifier.available(1000));
     assert_eq!(s.verifier.verify(1000, b"1234"), Err(VerifyError));
     assert_eq!(s.verifier.enrol(1000, b"1234"), Err(EnrolError::Record));
+}
+
+/// The record of user 1000 as the store reads it.
+fn record_of(s: &Stack) -> linuxhello_agent::pinrecord::PinRecord {
+    PinRecordStore::new(&s.records, me())
+        .load(1000)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_copy_of_the_history_cannot_be_tested_without_the_tpm() {
+    // ADR-0021, amendment of 2026-12-04: an entry is a keyed hash made by the TPM, so the slow
+    // function alone, under any salt the record holds, never reproduces it.
+    use linuxhello_agent::pinkdf::stretch;
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-one").unwrap();
+    s.verifier
+        .change_pin(1000, b"pin-one", b"pin-two", 3)
+        .unwrap();
+    s.verifier
+        .change_pin(1000, b"pin-two", b"pin-three", 3)
+        .unwrap();
+    let record = record_of(&s);
+    let keyed = record.keyed.clone().unwrap();
+    assert_eq!(keyed.entries.len(), 2);
+    for pin in [&b"pin-one"[..], b"pin-two"] {
+        for salt in [keyed.salt, record.salt] {
+            for params in [keyed.params, record.params] {
+                let guess = stretch(pin, &salt, &params, 1000).unwrap();
+                assert!(!keyed.entries.contains(guess.as_bytes()));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_history_key_is_used_only_after_the_current_pin_is_proved() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-one").unwrap();
+    s.verifier
+        .change_pin(1000, b"pin-one", b"pin-two", 3)
+        .unwrap();
+    let before = record_text(&s);
+    assert_eq!(
+        s.verifier.change_pin(1000, b"wrong", b"pin-three", 3),
+        Err(EnrolError::WrongPin)
+    );
+    assert_eq!(
+        record_text(&s),
+        before,
+        "the record, its history and key are unchanged"
+    );
+}
+
+#[test]
+fn the_history_key_still_loads_after_the_pin_is_changed() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-a").unwrap();
+    s.verifier.change_pin(1000, b"pin-a", b"pin-b", 5).unwrap();
+    let key = record_of(&s).keyed.unwrap().key;
+    s.verifier.change_pin(1000, b"pin-b", b"pin-c", 5).unwrap();
+    assert_eq!(record_of(&s).keyed.unwrap().key, key, "the same key, kept");
+    for former in [&b"pin-a"[..], b"pin-b"] {
+        assert_eq!(
+            s.verifier.change_pin(1000, b"pin-c", former, 5),
+            Err(EnrolError::Reused)
+        );
+    }
+}
+
+#[test]
+fn a_record_with_entries_of_the_old_form_is_checked_once_and_then_keyed() {
+    use linuxhello_agent::pinkdf::stretch;
+    use linuxhello_agent::pinrecord::HistoryEntry;
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-two").unwrap();
+    // A record as the Agent wrote it before the history key: pin-one remembered the old way.
+    let store = PinRecordStore::new(&s.records, me());
+    let mut record = store.load(1000).unwrap().unwrap();
+    let salt = [0x5a; 16];
+    record.history = vec![HistoryEntry {
+        params: record.params,
+        salt,
+        hash: *stretch(b"pin-one", &salt, &record.params, 1000)
+            .unwrap()
+            .as_bytes(),
+    }];
+    store.save(1000, &record).unwrap();
+    assert_eq!(
+        s.verifier.change_pin(1000, b"pin-two", b"pin-one", 3),
+        Err(EnrolError::Reused),
+        "the old entry is still checked"
+    );
+    s.verifier
+        .change_pin(1000, b"pin-two", b"pin-three", 3)
+        .unwrap();
+    let after = record_of(&s);
+    assert!(after.history.is_empty(), "the old form is dropped");
+    assert_eq!(after.keyed.unwrap().entries.len(), 1);
+    assert_eq!(
+        s.verifier.change_pin(1000, b"pin-three", b"pin-two", 3),
+        Err(EnrolError::Reused),
+        "the PIN it replaced is keyed"
+    );
+}
+
+#[test]
+fn no_history_key_is_made_while_the_history_is_off() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-one").unwrap();
+    s.verifier
+        .change_pin(1000, b"pin-one", b"pin-two", 0)
+        .unwrap();
+    assert_eq!(record_of(&s).keyed, None);
+    assert!(!record_text(&s).contains("keyed_history"));
+}
+
+#[test]
+fn a_change_whose_history_cannot_be_asked_changes_nothing() {
+    // Point 6 of the amendment: the current PIN is right, but the history key in the record is not
+    // one the provider accepts (here the root key's own public part), so the TPM is not asked for
+    // the history. The change fails as a fault, the history is never skipped, and the PIN stays.
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"pin-one").unwrap();
+    s.verifier
+        .change_pin(1000, b"pin-one", b"pin-two", 3)
+        .unwrap();
+    let store = PinRecordStore::new(&s.records, me());
+    let mut record = store.load(1000).unwrap().unwrap();
+    let mut keyed = record.keyed.clone().unwrap();
+    keyed.key.public = record.blobs.public.clone();
+    record.keyed = Some(keyed);
+    store.save(1000, &record).unwrap();
+    let before = record_text(&s);
+    assert!(matches!(
+        s.verifier.change_pin(1000, b"pin-two", b"pin-three", 3),
+        Err(EnrolError::Tpm(_))
+    ));
+    assert_eq!(record_text(&s), before);
+    assert_eq!(s.verifier.verify(1000, b"pin-two"), Ok(true));
 }
