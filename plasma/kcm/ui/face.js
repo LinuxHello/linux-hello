@@ -36,6 +36,7 @@ function resultText(faceResult) {
     case "failure: no-face": return "No face was seen, or more than one. Sit in front of the camera alone and try again.";
     case "failure: too-dark": return "The camera saw only dark pictures. Check that its infrared light works, then try again.";
     case "failure: not-recognised": return "Not recognised.";
+    case "failure: not-infrared": return "Your camera is not an infrared camera, and your policy lets only an infrared camera sign you in. Set Howdy up with the infrared camera, or ask your administrator. Nothing was changed.";
     case "locked-out": case "failure: locked-out": return "The PIN is locked after too many wrong tries. Try again later.";
     case "Unavailable": case "NoAnswer": return "Linux Hello could not reach the camera or Howdy. Nothing was changed.";
     case "Refused": case "InvalidArgument": return "Linux Hello refused that. Set a PIN first; nothing was changed.";

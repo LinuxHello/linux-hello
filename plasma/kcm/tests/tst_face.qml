@@ -35,6 +35,7 @@ TestCase {
         verify(Face.resultText("failure: no-face").indexOf("No face was seen") === 0);
         verify(Face.resultText("failure: too-dark").indexOf("only dark pictures") > 0);
         compare(Face.resultText("failure: not-recognised"), "Not recognised.");
+        verify(Face.resultText("failure: not-infrared").indexOf("not an infrared camera") > 0);
         verify(Face.resultText("Unavailable").indexOf("Nothing was changed") > 0);
         compare(Face.resultText("odd"), "That did not work (odd).");
     }
