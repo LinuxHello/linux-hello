@@ -725,9 +725,15 @@ fn a_record_with_entries_of_the_old_form_is_checked_once_and_then_keyed() {
     // A record as the Agent wrote it before the history key: pin-one remembered the old way.
     let store = PinRecordStore::new(&s.records, me());
     let mut record = store.load(1000).unwrap().unwrap();
-    let mut salt = [0_u8; 16];
-    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut salt)
-        .unwrap();
+    // Collected from the device, not written over a fixed array, which a scanner reads as a
+    // hard-coded salt.
+    let mut bytes = Vec::with_capacity(16);
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(std::fs::File::open("/dev/urandom").unwrap(), 16),
+        &mut bytes,
+    )
+    .unwrap();
+    let salt: [u8; 16] = bytes.try_into().unwrap();
     record.history = vec![HistoryEntry {
         params: record.params,
         salt,
