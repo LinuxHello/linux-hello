@@ -144,7 +144,7 @@ Howdy also adds its own module to PAM when it is installed. Howdy 3 puts it into
 
 Linux Hello runs Howdy's own compare script, `/lib/security/howdy/compare.py`, and needs nothing else of Howdy's. Howdy 3 keeps it there, but keeps the face models (what Howdy learned from `howdy add`) in `/etc/howdy/models`.
 
-A camera with an infrared light is what Howdy is made for. The policy setting `methods.face_requires_ir` (default: true) is not checked by the prototype yet, so an ordinary camera will also be tried; Howdy itself refuses frames that are too dark.
+A camera with an infrared light is what Howdy is made for. The policy setting `methods.face_requires_ir` (default: true) is checked: before a face check or a recording, the face helper asks the camera named in Howdy's `config.ini` (`device_path`) for its picture formats, and when it offers no greyscale format, the kind an infrared camera delivers, the face is not tried and Howdy is not started (#141). A sign-in then goes on with the other methods, and the settings page says that the camera is not an infrared one. An administrator who wants an ordinary webcam to count sets `face_requires_ir = false` in a file in `/etc/linuxhello/policy.d/`. Howdy itself also refuses pictures that are too dark.
 
 ### 4. Install
 

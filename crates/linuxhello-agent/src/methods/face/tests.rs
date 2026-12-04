@@ -65,6 +65,7 @@ fn howdys_exit_codes_are_mapped() {
         (12, MethodEnd::Cancelled),
         (1, MethodEnd::Unavailable),
         (13, MethodEnd::Unavailable),
+        (22, MethodEnd::Unavailable),
         (255, MethodEnd::Unavailable),
     ] {
         let (_dir, socket, _) = helper(Reply::Byte(code));
@@ -79,6 +80,41 @@ fn the_helper_is_asked_to_check_the_account_name_and_nothing_else() {
     let mut method = FaceMethod::with_socket("anna", &socket);
     assert_eq!(method.run(&Cancel::default()), MethodEnd::Success);
     assert_eq!(told.recv().unwrap().0, "check anna\n");
+    // With an infrared camera asked for, the line ends with ` ir`.
+    let (_dir, socket, told) = helper(Reply::Byte(0));
+    let mut method = FaceMethod::with_socket("anna", &socket).infrared(true);
+    assert_eq!(method.run(&Cancel::default()), MethodEnd::Success);
+    assert_eq!(told.recv().unwrap().0, "check anna ir\n");
+}
+
+#[test]
+fn the_policy_asks_for_infrared_unless_it_says_otherwise() {
+    use crate::policy::load::{load, Policy};
+    let dir = crate::private_tempdir();
+    let admin = dir.path().join("policy.d");
+    std::fs::create_dir(&admin).unwrap();
+    let uid = rustix::process::getuid().as_raw();
+    let policy_with = |text: Option<&str>| -> Policy {
+        let file = admin.join("10-test.toml");
+        match text {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        load(&admin, &dir.path().join("none.toml"), uid)
+    };
+    // The default: on.
+    assert!(infrared_required(&policy_with(None)));
+    assert!(infrared_required(&policy_with(Some(
+        "[methods]\nface_requires_ir = true\n"
+    ))));
+    // An administrator can turn it off.
+    assert!(!infrared_required(&policy_with(Some(
+        "[methods]\nface_requires_ir = false\n"
+    ))));
+    // A policy that cannot be read fails closed: on.
+    assert!(infrared_required(&policy_with(Some("[methods\n"))));
 }
 
 #[test]
@@ -96,7 +132,8 @@ fn a_helper_that_closes_without_an_answer_or_is_not_there_is_unavailable() {
 fn the_method_is_available_only_when_the_helpers_socket_is_there() {
     let (_dir, socket, _) = helper(Reply::Byte(0));
     assert!(FaceMethod::with_socket("anna", &socket).available());
-    let real = FaceMethod::new("anna");
+    let real = FaceMethod::new("anna", true);
+    assert!(real.infrared);
     assert_eq!(
         real.socket,
         std::path::Path::new("/run/linuxhello-face/face.sock")
