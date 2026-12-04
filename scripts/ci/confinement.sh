@@ -65,6 +65,12 @@ for u in linuxhello-face.socket linuxhello-face@.service linuxhello-face-enrol.s
   sudo install -m644 "$sec/systemd/$u" "/usr/lib/systemd/system/$u"
 done
 sudo apparmor_parser -r /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
+# The runner has no camera, so the face checks below, which play Howdy with a stand-in, could not
+# pass the infrared check (#141): an administrator's layer turns face_requires_ir off for them. The
+# check face_is_not_tried_without_an_infrared_camera asks the helper for an infrared camera directly.
+sudo install -d -m755 /etc/linuxhello /etc/linuxhello/policy.d
+printf '[methods]\nface_requires_ir = false\n' | sudo tee /etc/linuxhello/policy.d/50-no-camera.toml >/dev/null
+sudo chmod 644 /etc/linuxhello/policy.d/50-no-camera.toml
 sudo systemctl reload dbus; sudo systemctl daemon-reload
 sudo apt-get install -y --no-install-recommends python3-dbus python3-gi >/dev/null 2>&1
 sudo systemctl stop linuxhello-agent 2>/dev/null; sudo systemctl reset-failed linuxhello-agent 2>/dev/null
@@ -219,6 +225,11 @@ check "another_user_cannot_ask_for_a_face_check" '! sudo -u lh python3 -c "impor
 call lh $N $P $N SetUserPolicy s $'[context.login]\nmethods = ["face"]\nfactors = 1\n' >/dev/null
 stub 0
 check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+# Asked for an infrared camera, as the Agent asks when the policy requires one, the helper finds no
+# camera in Howdy's settings (there are none here) and answers 255 without starting the stand-in,
+# which would have answered 0: the face fails closed (P-52).
+face_ir() { sudo python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/linuxhello-face/face.sock"); s.sendall(b"check lh ir\n"); print(s.recv(1)[0])'; }
+check "face_is_not_tried_without_an_infrared_camera" '[ "$(face_ir)" = 255 ]'
 stub 11
 check "a_face_that_howdy_rejects_is_a_failure_with_a_reason" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "RESULT failure .not-recognised"'
 # Where Howdy runs: in an instance of the face unit, under the helper's profile, for the account
