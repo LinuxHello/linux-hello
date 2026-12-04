@@ -41,12 +41,14 @@ use tss_esapi::interface_types::key_bits::RsaKeyBits;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::interface_types::session_handles::AuthSession;
 use tss_esapi::structures::{
-    Auth, CapabilityData, Digest, KeyedHashScheme, Private, Public, PublicBuilder,
+    Auth, CapabilityData, Digest, KeyedHashScheme, MaxBuffer, Private, Public, PublicBuilder,
     PublicKeyedHashParameters, RsaExponent, SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
 use tss_esapi::utils::create_restricted_decryption_rsa_public;
 use tss_esapi::{Context, TctiNameConf};
+
+use zeroize::Zeroizing;
 
 use crate::wire::TpmLimits;
 
@@ -308,6 +310,104 @@ impl Tpm {
         }
     }
 
+    /// The keyed hashes of `inputs`, made in the TPM with the user's *history key* (ADR-0021,
+    /// amendment of 2026-12-04), and that key's blobs. The history key is a child of the root key in
+    /// `blobs` made with `proof_template`; without `key` it is made now. Loading it, or making it,
+    /// needs the root key's authorisation, so a wrong `auth` gives no hashes, counts in the TPM's
+    /// dictionary-attack counter like any wrong PIN, and is `Ok(None)`
+    /// (`a_history_hash_needs_the_current_pin`). A `key` that is not a key this provider makes is
+    /// refused before the TPM is asked, so a record cannot bring a key whose secret is known
+    /// (`a_history_key_of_another_template_is_refused`). Every session is salted to the root key the
+    /// record names and encrypts the values both ways.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::Locked`] in lockout; [`TpmError::Failed`] for a key that is refused, does not
+    /// load under this root key, or any other refusal.
+    pub fn history_macs(
+        &mut self,
+        blobs: &Blobs,
+        auth: &[u8; AUTH_BYTES],
+        key: Option<&Blobs>,
+        inputs: &[Zeroizing<[u8; AUTH_BYTES]>],
+    ) -> Result<Option<KeyAndMacs>, TpmError> {
+        let kept = match key {
+            Some(key) => {
+                let public = Public::unmarshall(&key.public).map_err(failed)?;
+                check_history_template(&public)?;
+                let private = Private::try_from(key.private.clone()).map_err(failed)?;
+                Some((public, private))
+            }
+            None => None,
+        };
+        let root = self.load(blobs)?;
+        let outcome = self.history_macs_under(root, auth, kept, inputs);
+        let _ = self.context.flush_context(root.into());
+        match outcome {
+            Ok(done) => Ok(Some(done)),
+            Err(Step::WrongAuth) => Ok(None),
+            Err(Step::Tpm(error)) => Err(error),
+        }
+    }
+
+    /// [`Tpm::history_macs`] once the root key is loaded at `root`.
+    fn history_macs_under(
+        &mut self,
+        root: KeyHandle,
+        auth: &[u8; AUTH_BYTES],
+        kept: Option<(Public, Private)>,
+        inputs: &[Zeroizing<[u8; AUTH_BYTES]>],
+    ) -> Result<KeyAndMacs, Step> {
+        self.context.tr_set_auth(root.into(), auth_of(auth)?)?;
+        let (public, private) = match kept {
+            Some(pair) => pair,
+            None => {
+                let session = self.encrypted_session(root)?;
+                let created = self.context.execute_with_session(Some(session), |c| {
+                    c.create(root, proof_template()?, None, None, None, None)
+                });
+                self.end(session);
+                let created = created?;
+                (created.out_public, created.out_private)
+            }
+        };
+        let key_blobs = blobs_of(&public, &private)?;
+        let session = self.encrypted_session(root)?;
+        let loaded = self
+            .context
+            .execute_with_session(Some(session), |c| c.load(root, private, public));
+        self.end(session);
+        let history_key = loaded?;
+        let macs = self.macs_with(root, history_key, inputs);
+        let _ = self.context.flush_context(history_key.into());
+        Ok((key_blobs, macs?))
+    }
+
+    /// The keyed hash of each input with the loaded history key, each in its own session salted to
+    /// the root key, so the input is encrypted on its way to the TPM and the hash on its way back.
+    fn macs_with(
+        &mut self,
+        root: KeyHandle,
+        history_key: KeyHandle,
+        inputs: &[Zeroizing<[u8; AUTH_BYTES]>],
+    ) -> Result<Vec<[u8; AUTH_BYTES]>, Step> {
+        let mut macs = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let buffer = MaxBuffer::try_from(input.to_vec()).map_err(failed)?;
+            let session = self.encrypted_session(root)?;
+            let mac = self.context.execute_with_session(Some(session), |c| {
+                c.hmac(history_key.into(), buffer, HashingAlgorithm::Sha256)
+            });
+            self.end(session);
+            let mac: [u8; AUTH_BYTES] = mac?
+                .value()
+                .try_into()
+                .map_err(|_| failed("a keyed hash of another length"))?;
+            macs.push(mac);
+        }
+        Ok(macs)
+    }
+
     /// Loads the root key of `blobs` under the primary.
     fn load(&mut self, blobs: &Blobs) -> Result<KeyHandle, TpmError> {
         let public = Public::unmarshall(&blobs.public).map_err(failed)?;
@@ -398,8 +498,10 @@ fn storage_template() -> Result<Public, tss_esapi::Error> {
 
 /// The template of the throwaway child that proves a PIN: an HMAC key (keyed hash, SHA-256) that
 /// the TPM makes from random bytes, which costs no prime search
-/// (`a_pin_is_proved_with_a_keyed_hash_child_and_no_rsa_key_is_made`, #376). It is never loaded or
-/// kept; only its creation matters, because creating any child needs the parent's authorisation.
+/// (`a_pin_is_proved_with_a_keyed_hash_child_and_no_rsa_key_is_made`, #376). For a check it is never
+/// loaded or kept; only its creation matters, because creating any child needs the parent's
+/// authorisation. The same template makes the user's history key, which is kept
+/// ([`Tpm::history_macs`]).
 fn proof_template() -> Result<Public, tss_esapi::Error> {
     let attributes = ObjectAttributesBuilder::new()
         .with_fixed_tpm(true)
@@ -417,6 +519,70 @@ fn proof_template() -> Result<Public, tss_esapi::Error> {
         ))
         .with_keyed_hash_unique_identifier(Digest::default())
         .build()
+}
+
+/// A history key's blobs and the keyed hashes it made, in the order of the inputs.
+pub type KeyAndMacs = (Blobs, Vec<[u8; AUTH_BYTES]>);
+
+/// Where a history request stopped: at a wrong authorisation, or at anything else.
+enum Step {
+    /// The TPM refused the root key's authorisation: a wrong PIN.
+    WrongAuth,
+    /// Any other refusal.
+    Tpm(TpmError),
+}
+
+impl From<tss_esapi::Error> for Step {
+    fn from(error: tss_esapi::Error) -> Self {
+        if is_wrong_auth(&error) {
+            Self::WrongAuth
+        } else {
+            Self::Tpm(classify(error))
+        }
+    }
+}
+
+impl From<TpmError> for Step {
+    fn from(error: TpmError) -> Self {
+        Self::Tpm(error)
+    }
+}
+
+/// Refuses a history key that is not one [`proof_template`] makes: another type, another scheme,
+/// a policy, or other attributes. Above all one without `sensitiveDataOrigin`, whose secret was
+/// chosen by whoever made it and not by the TPM, so its hashes could be made without the TPM; or
+/// one without `fixedTPM`, which could have been brought from elsewhere
+/// (`a_history_key_of_another_template_is_refused`). Only the `unique` field is left out: the TPM
+/// fills it in.
+fn check_history_template(public: &Public) -> Result<(), TpmError> {
+    let want = proof_template().map_err(failed)?;
+    match (public, &want) {
+        (
+            Public::KeyedHash {
+                object_attributes,
+                name_hashing_algorithm,
+                auth_policy,
+                parameters,
+                ..
+            },
+            Public::KeyedHash {
+                object_attributes: want_attributes,
+                name_hashing_algorithm: want_name,
+                auth_policy: want_policy,
+                parameters: want_parameters,
+                ..
+            },
+        ) if object_attributes == want_attributes
+            && name_hashing_algorithm == want_name
+            && auth_policy == want_policy
+            && parameters == want_parameters =>
+        {
+            Ok(())
+        }
+        _ => Err(TpmError::Failed(
+            "the history key is not one this provider made".to_string(),
+        )),
+    }
 }
 
 /// Refuses a key that is not the key `enrol` makes: another type, other attributes (above

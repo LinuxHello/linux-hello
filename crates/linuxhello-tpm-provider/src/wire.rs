@@ -91,14 +91,35 @@ pub enum Request {
         /// The new authorisation.
         new: Auth,
     },
+    /// The keyed hashes, made in the TPM with the user's history key, of each value in `inputs`
+    /// (ADR-0021, amendment of 2026-12-04). The history key is loaded under the root key in
+    /// `blobs` with `auth`, the current authorisation, so a wrong one gets no hashes and counts as a
+    /// wrong PIN. Without `key` the provider first makes the history key under the root key.
+    HistoryMacs {
+        /// The root key.
+        blobs: Blobs,
+        /// The current authorisation of the root key.
+        auth: Auth,
+        /// The history key, when the record has one.
+        key: Option<Blobs>,
+        /// The stretched values to hash: one to [`MAX_HISTORY_INPUTS`].
+        inputs: Vec<Auth>,
+    },
 }
+
+/// The most values one [`Request::HistoryMacs`] hashes: the new PIN and the one it replaces.
+pub const MAX_HISTORY_INPUTS: usize = 2;
 
 /// What the provider answers.
 pub struct Response {
     /// One of the `STATUS_` values.
     pub status: u8,
-    /// The blobs of a key that was made or changed, when the status is [`STATUS_OK`].
+    /// The blobs of a key that was made or changed, when the status is [`STATUS_OK`]; for
+    /// [`Request::HistoryMacs`], the history key.
     pub blobs: Option<Blobs>,
+    /// The keyed hashes of a [`Request::HistoryMacs`], in the order of its inputs; empty otherwise.
+    /// They come with `blobs` and never without.
+    pub macs: Vec<[u8; AUTH_BYTES]>,
 }
 
 /// The operation byte of [`Request::Enrol`].
@@ -111,6 +132,8 @@ const OP_CHANGE_AUTH: u8 = 3;
 const OP_LIMITS: u8 = 4;
 /// The operation byte of [`Request::Loads`].
 const OP_LOADS: u8 = 5;
+/// The operation byte of [`Request::HistoryMacs`].
+const OP_HISTORY_MACS: u8 = 6;
 
 /// A cursor over a body: takes length-prefixed fields and says when there are none left.
 struct Reader<'a>(&'a [u8]);
@@ -145,6 +168,12 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// A count byte from 1 to `max`.
+    fn count(&mut self, max: usize) -> Option<usize> {
+        let count = usize::from(self.byte()?);
+        (1..=max).contains(&count).then_some(count)
+    }
+
     /// Whether every byte was taken.
     fn done(&self) -> bool {
         self.0.is_empty()
@@ -171,6 +200,19 @@ fn request_length(request: &Request) -> usize {
         }
         Request::ChangeAuth { blobs, .. } => {
             field(&blobs.public) + field(&blobs.private) + 2 * field(&[0; AUTH_BYTES])
+        }
+        Request::HistoryMacs {
+            blobs, key, inputs, ..
+        } => {
+            field(&blobs.public)
+                + field(&blobs.private)
+                + field(&[0; AUTH_BYTES])
+                + 1
+                + key
+                    .as_ref()
+                    .map_or(0, |key| field(&key.public) + field(&key.private))
+                + 1
+                + inputs.len() * field(&[0; AUTH_BYTES])
         }
     }
 }
@@ -206,6 +248,32 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             put(&mut body, &**old)?;
             put(&mut body, &**new)?;
         }
+        Request::HistoryMacs {
+            blobs,
+            auth,
+            key,
+            inputs,
+        } => {
+            if inputs.is_empty() || inputs.len() > MAX_HISTORY_INPUTS {
+                return None;
+            }
+            body.push(OP_HISTORY_MACS);
+            put(&mut body, &blobs.public)?;
+            put(&mut body, &blobs.private)?;
+            put(&mut body, &**auth)?;
+            match key {
+                Some(key) => {
+                    body.push(1);
+                    put(&mut body, &key.public)?;
+                    put(&mut body, &key.private)?;
+                }
+                None => body.push(0),
+            }
+            body.push(u8::try_from(inputs.len()).ok()?);
+            for input in inputs {
+                put(&mut body, &**input)?;
+            }
+        }
     }
     Some(body)
 }
@@ -231,6 +299,25 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             old: reader.auth()?,
             new: reader.auth()?,
         },
+        OP_HISTORY_MACS => {
+            let blobs = reader.blobs()?;
+            let auth = reader.auth()?;
+            let key = match reader.byte()? {
+                0 => None,
+                1 => Some(reader.blobs()?),
+                _ => return None,
+            };
+            let count = reader.count(MAX_HISTORY_INPUTS)?;
+            let inputs = (0..count)
+                .map(|_| reader.auth())
+                .collect::<Option<Vec<_>>>()?;
+            Request::HistoryMacs {
+                blobs,
+                auth,
+                key,
+                inputs,
+            }
+        }
         _ => return None,
     };
     reader.done().then_some(request)
@@ -242,12 +329,23 @@ pub fn encode_response(response: &Response) -> Option<Vec<u8>> {
     if let Some(blobs) = &response.blobs {
         put(&mut body, &blobs.public)?;
         put(&mut body, &blobs.private)?;
+        if !response.macs.is_empty() {
+            if response.macs.len() > MAX_HISTORY_INPUTS {
+                return None;
+            }
+            body.push(u8::try_from(response.macs.len()).ok()?);
+            for mac in &response.macs {
+                put(&mut body, mac)?;
+            }
+        }
+    } else if !response.macs.is_empty() {
+        return None;
     }
     Some(body)
 }
 
-/// The response in `body`: a status, and blobs when the status is [`STATUS_OK`] and there are
-/// bytes after it. `None` for anything else.
+/// The response in `body`: a status, blobs when there are bytes after it, and after the blobs a
+/// count and that many keyed hashes when there are bytes after them. `None` for anything else.
 pub fn decode_response(body: &[u8]) -> Option<Response> {
     let mut reader = Reader(body);
     let status = reader.byte()?;
@@ -259,7 +357,17 @@ pub fn decode_response(body: &[u8]) -> Option<Response> {
     } else {
         Some(reader.blobs()?)
     };
-    reader.done().then_some(Response { status, blobs })
+    let mut macs = Vec::new();
+    if !reader.done() {
+        for _ in 0..reader.count(MAX_HISTORY_INPUTS)? {
+            macs.push(reader.field()?.try_into().ok()?);
+        }
+    }
+    reader.done().then_some(Response {
+        status,
+        blobs,
+        macs,
+    })
 }
 
 /// The body of an answer to [`Request::Limits`]: [`STATUS_OK`] and the three numbers, four bytes each.

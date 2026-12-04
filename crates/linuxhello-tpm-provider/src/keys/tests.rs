@@ -93,3 +93,37 @@ fn a_pin_is_proved_with_a_keyed_hash_child_and_no_rsa_key_is_made() {
     assert!(attributes.fixed_tpm() && attributes.fixed_parent() && attributes.user_with_auth());
     assert!(!attributes.no_da());
 }
+
+/// A keyed-hash public area like the history key, with `sensitive_data_origin` and `fixed_tpm` as
+/// given.
+fn keyed_hash_with(sensitive_data_origin: bool, fixed_tpm: bool) -> Public {
+    let attributes = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(fixed_tpm)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(sensitive_data_origin)
+        .with_user_with_auth(true)
+        .with_sign_encrypt(true)
+        .build()
+        .unwrap();
+    PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::KeyedHash)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attributes)
+        .with_keyed_hash_parameters(tss_esapi::structures::PublicKeyedHashParameters::new(
+            tss_esapi::structures::KeyedHashScheme::HMAC_SHA_256,
+        ))
+        .with_keyed_hash_unique_identifier(Digest::default())
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_history_key_of_another_template_is_refused() {
+    // ADR-0021, amendment of 2026-12-04: the history key is made by the TPM, in this TPM. A key
+    // whose secret its maker chose, or one brought from elsewhere, is refused before it is loaded.
+    assert_eq!(check_history_template(&keyed_hash_with(true, true)), Ok(()));
+    assert_eq!(check_history_template(&proof_template().unwrap()), Ok(()));
+    assert!(check_history_template(&keyed_hash_with(false, true)).is_err());
+    assert!(check_history_template(&keyed_hash_with(true, false)).is_err());
+    assert!(check_history_template(&public_with(false, None)).is_err());
+}

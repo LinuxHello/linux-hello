@@ -246,8 +246,10 @@ impl Server {
         // administrator: a check of a PIN is not made when one more wrong try would come within
         // `RESERVED_TRIES` of the limit, whatever the PIN is. It is a refusal, not a failure of the
         // TPM, and the Agent reads it as "cannot check now", never as a wrong PIN.
-        if matches!(request, Request::Verify { .. } | Request::ChangeAuth { .. })
-            && matches!(self.tpm.has_headroom(), Ok(false))
+        if matches!(
+            request,
+            Request::Verify { .. } | Request::ChangeAuth { .. } | Request::HistoryMacs { .. }
+        ) && matches!(self.tpm.has_headroom(), Ok(false))
         {
             eprintln!(
                 "linuxhello-tpm-provider: not asking the TPM: one more wrong try would lock it for everyone"
@@ -256,34 +258,55 @@ impl Server {
             return Response {
                 status: STATUS_FAILED,
                 blobs: None,
+                macs: Vec::new(),
             };
         }
         let outcome = match request {
             Request::Limits => Err(TpmError::Failed("limits are answered elsewhere".into())),
-            Request::Loads { blobs } => self
+            Request::Loads { blobs } => self.tpm.root_key_loads(&blobs).map(|loads| {
+                let status = if loads { STATUS_OK } else { STATUS_WRONG };
+                (status, None::<Blobs>, Vec::new())
+            }),
+            Request::Enrol { auth } => self
                 .tpm
-                .root_key_loads(&blobs)
-                .map(|loads| (if loads { STATUS_OK } else { STATUS_WRONG }, None::<Blobs>)),
-            Request::Enrol { auth } => self.tpm.enrol(&auth).map(Some).map(|b| (STATUS_OK, b)),
-            Request::Verify { blobs, auth } => self
-                .tpm
-                .verify(&blobs, &auth)
-                .map(|right| (if right { STATUS_OK } else { STATUS_WRONG }, None::<Blobs>)),
+                .enrol(&auth)
+                .map(|b| (STATUS_OK, Some(b), Vec::new())),
+            Request::Verify { blobs, auth } => self.tpm.verify(&blobs, &auth).map(|right| {
+                let status = if right { STATUS_OK } else { STATUS_WRONG };
+                (status, None::<Blobs>, Vec::new())
+            }),
             Request::ChangeAuth { blobs, old, new } => self
                 .tpm
                 .change_auth(&blobs, &old, &new)
-                .map(|b| (STATUS_OK, Some(b))),
+                .map(|b| (STATUS_OK, Some(b), Vec::new())),
+            Request::HistoryMacs {
+                blobs,
+                auth,
+                key,
+                inputs,
+            } => self
+                .tpm
+                .history_macs(&blobs, &auth, key.as_ref(), &inputs)
+                .map(|done| match done {
+                    Some((key, macs)) => (STATUS_OK, Some(key), macs),
+                    None => (STATUS_WRONG, None, Vec::new()),
+                }),
         };
         match outcome {
-            Ok((status, blobs)) => {
+            Ok((status, blobs, macs)) => {
                 self.health.note(false);
-                Response { status, blobs }
+                Response {
+                    status,
+                    blobs,
+                    macs,
+                }
             }
             Err(TpmError::Locked) => {
                 self.health.note(false);
                 Response {
                     status: STATUS_LOCKED,
                     blobs: None,
+                    macs: Vec::new(),
                 }
             }
             Err(TpmError::Failed(text)) => {
@@ -293,6 +316,7 @@ impl Server {
                 Response {
                     status: STATUS_FAILED,
                     blobs: None,
+                    macs: Vec::new(),
                 }
             }
         }
