@@ -24,7 +24,7 @@ See [index](../index.md).
 
 | Property | Enforced by |
 | :-- | :-- |
-| Unsafe code exists only in allow-listed modules of the TPM provider and the PAM module | CI job `unsafe-policy` ([script](../../scripts/ci/unsafe-policy.sh), [allow-list](../../scripts/ci/unsafe-allowlist.txt)); `#![forbid(unsafe_code)]` in every other crate root |
+| Unsafe code exists only in allow-listed modules of the PAM module, the Agent Link and the face helper | CI job `unsafe-policy` ([script](../../scripts/ci/unsafe-policy.sh), [allow-list](../../scripts/ci/unsafe-allowlist.txt)); `#![forbid(unsafe_code)]` in every other crate root |
 | No commit merges and no release is published without a verified attestation that it passed every quality gate | CI job `quality-gate` ([ADR-0006](../adr/0006-attested-quality-gates-and-releases.md)); release job `gate` ([release.yml](../../.github/workflows/release.yml)) |
 | Every release file has Sigstore-signed build provenance, and every binary an attested SBOM, verified before publication | Release job `publish` ([release.yml](../../.github/workflows/release.yml)) |
 
