@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::wire::{
     decode_limits, decode_response, encode_request, read_frame, write_frame, Auth, Blobs, Request,
-    TpmLimits, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    TpmLimits, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a call to the provider may take: a TPM command takes a fraction of a second, and a
@@ -28,6 +28,15 @@ pub enum ClientError {
     /// The provider is not there, did not answer in time, answered nonsense, or the TPM refused for
     /// a reason other than a wrong PIN.
     Failed,
+}
+
+/// The answer to [`TpmClient::history_macs`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryAnswer {
+    /// The history key: the one sent, or the one made for this request.
+    pub key: Blobs,
+    /// The keyed hashes, in the order of the inputs.
+    pub macs: Vec<[u8; AUTH_BYTES]>,
 }
 
 /// A client of the provider at a socket path.
@@ -99,6 +108,39 @@ impl TpmClient {
             STATUS_OK => Ok(true),
             STATUS_WRONG => Ok(false),
             STATUS_LOCKED => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// The keyed hashes of `inputs` (one or two stretched values) made in the TPM with the history
+    /// key under the root key in `blobs`, and that key, made now when `key` is `None` (ADR-0021,
+    /// amendment of 2026-12-04). `Ok(None)` when `auth` is not the root key's authorisation.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout, [`ClientError::Failed`] for anything that is not an
+    /// answer, among them a refusal to ask the TPM near its limit of wrong tries.
+    pub fn history_macs(
+        &self,
+        blobs: Blobs,
+        auth: Auth,
+        key: Option<Blobs>,
+        inputs: Vec<Auth>,
+    ) -> Result<Option<HistoryAnswer>, ClientError> {
+        let wanted = inputs.len();
+        let answer = self.call(&Request::HistoryMacs {
+            blobs,
+            auth,
+            key,
+            inputs,
+        })?;
+        match (answer.status, answer.blobs) {
+            (STATUS_OK, Some(key)) if answer.macs.len() == wanted => Ok(Some(HistoryAnswer {
+                key,
+                macs: answer.macs,
+            })),
+            (STATUS_WRONG, None) => Ok(None),
+            (STATUS_LOCKED, _) => Err(ClientError::Locked),
             _ => Err(ClientError::Failed),
         }
     }

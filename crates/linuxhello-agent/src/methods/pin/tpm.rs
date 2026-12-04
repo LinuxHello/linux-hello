@@ -25,7 +25,7 @@ use super::enrol::PinEnrolment;
 use super::{KeyProbe, PinVerifier, VerifyError};
 use crate::pinkdf::{stretch, KdfError, Params, SALT_BYTES};
 use crate::pinrecord::{
-    now_unix, HistoryEntry, PinRecord, PinRecordStore, RecordError, MAX_HISTORY,
+    now_unix, KeyedHistory, PinRecord, PinRecordStore, RecordError, MAX_HISTORY,
 };
 
 /// Why a PIN could not be set or changed.
@@ -98,6 +98,7 @@ impl TpmVerifier {
                     blobs,
                     changed_at,
                     history: Vec::new(),
+                    keyed: None,
                 },
             )
             .map_err(|_| EnrolError::Record)
@@ -106,8 +107,8 @@ impl TpmVerifier {
     /// Changes the PIN of `uid` from `old` to `new` in place: the TPM changes the key's
     /// authorisation, a new salt is made, and the record is replaced. The new PIN may not be the
     /// current one nor one of the last `history` PINs that were replaced (at most
-    /// [`MAX_HISTORY`]); the replaced PIN is then remembered as a fingerprint (ADR-0021, amendment
-    /// of 2026-11-20).
+    /// [`MAX_HISTORY`]); the replaced PIN is then remembered as a keyed hash made by the TPM with the
+    /// user's history key (ADR-0021, amendments of 2026-11-20 and 2026-12-04).
     ///
     /// # Errors
     ///
@@ -147,8 +148,10 @@ impl TpmVerifier {
             Ok(false) => return Err(EnrolError::WrongPin),
             Err(other) => return Err(EnrolError::Tpm(other)),
         }
-        if keep > 0 && !record.history.is_empty() {
-            // Only now is the history asked.
+        if keep > 0 {
+            // Only now is the history asked. Entries of the form before the history key are checked
+            // this one last time; the record written below no longer holds them (ADR-0021,
+            // amendment of 2026-12-04, point 7).
             for entry in record.history.iter().take(keep) {
                 let hash =
                     stretch(new, &entry.salt, &entry.params, uid).map_err(EnrolError::BadPin)?;
@@ -157,31 +160,25 @@ impl TpmVerifier {
                 }
             }
         }
-        let new_salt = random_salt().ok_or(EnrolError::Record)?;
-        let new_auth =
-            authorisation(new, &new_salt, &self.params, uid).map_err(EnrolError::BadPin)?;
-        // The fingerprint of the PIN that is being replaced, under a salt that is not any key's.
-        let remembered = if keep > 0 {
-            let salt = random_salt().ok_or(EnrolError::Record)?;
-            let hash = stretch(old, &salt, &record.params, uid).map_err(EnrolError::BadPin)?;
-            Some(HistoryEntry {
-                params: record.params,
-                salt,
-                hash: *hash.as_bytes(),
-            })
+        let keyed = if keep > 0 {
+            Some(self.keyed_history(uid, &record, &old_auth, old, new, keep)?)
         } else {
             None
         };
+        // The new key's salt is never the history salt, so an entry is never a key's authorisation.
+        let new_salt = loop {
+            let salt = random_salt().ok_or(EnrolError::Record)?;
+            if keyed.as_ref().is_none_or(|keyed| keyed.salt != salt) {
+                break salt;
+            }
+        };
+        let new_auth =
+            authorisation(new, &new_salt, &self.params, uid).map_err(EnrolError::BadPin)?;
         let blobs = self
             .client
             .change_auth(record.blobs, old_auth, new_auth)
             // The current PIN was accepted just above, so a refusal now is a fault and not a wrong PIN.
             .map_err(EnrolError::Tpm)?;
-        let history: Vec<HistoryEntry> = remembered
-            .into_iter()
-            .chain(record.history)
-            .take(keep)
-            .collect();
         let changed_at = now_unix();
         self.records
             .save(
@@ -191,10 +188,80 @@ impl TpmVerifier {
                     salt: new_salt,
                     blobs,
                     changed_at,
-                    history,
+                    history: Vec::new(),
+                    keyed,
                 },
             )
             .map_err(|_| EnrolError::Record)
+    }
+}
+
+impl TpmVerifier {
+    /// The keyed history after a change from `old` to `new`, or [`EnrolError::Reused`] when `new` is
+    /// one of the last `keep` PINs it remembers (ADR-0021, amendment of 2026-12-04). Both PINs are
+    /// stretched under the history salt and hashed by the TPM with the history key in one request,
+    /// which loads the key under the root key with `old_auth`; a record without a history key gets
+    /// one, and a salt, now. Nothing is written here, and a provider that cannot be asked fails the
+    /// change: the history is never skipped
+    /// (`a_copy_of_the_history_cannot_be_tested_without_the_tpm`).
+    fn keyed_history(
+        &self,
+        uid: u32,
+        record: &PinRecord,
+        old_auth: &Auth,
+        old: &[u8],
+        new: &[u8],
+        keep: usize,
+    ) -> Result<KeyedHistory, EnrolError> {
+        let (params, salt, key, previous) = match &record.keyed {
+            Some(keyed) => (
+                keyed.params,
+                keyed.salt,
+                Some(keyed.key.clone()),
+                keyed.entries.clone(),
+            ),
+            None => {
+                let salt = loop {
+                    let salt = random_salt().ok_or(EnrolError::Record)?;
+                    if salt != record.salt {
+                        break salt;
+                    }
+                };
+                (self.params, salt, None, Vec::new())
+            }
+        };
+        let inputs = vec![
+            authorisation(new, &salt, &params, uid).map_err(EnrolError::BadPin)?,
+            authorisation(old, &salt, &params, uid).map_err(EnrolError::BadPin)?,
+        ];
+        let answer =
+            match self
+                .client
+                .history_macs(record.blobs.clone(), old_auth.clone(), key, inputs)
+            {
+                Ok(Some(answer)) => answer,
+                Ok(None) => return Err(EnrolError::WrongPin),
+                Err(other) => return Err(EnrolError::Tpm(other)),
+            };
+        let [new_mac, old_mac] = answer.macs[..] else {
+            return Err(EnrolError::Tpm(ClientError::Failed));
+        };
+        if previous
+            .iter()
+            .take(keep)
+            .any(|entry| same(entry, &new_mac))
+        {
+            return Err(EnrolError::Reused);
+        }
+        Ok(KeyedHistory {
+            params,
+            salt,
+            key: answer.key,
+            entries: std::iter::once(old_mac)
+                .chain(previous)
+                .take(keep)
+                .collect(),
+        })
     }
 }
 

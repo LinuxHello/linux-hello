@@ -245,6 +245,33 @@ fn the_provider_does_not_ask_the_tpm_when_one_more_wrong_try_would_lock_it_for_e
 }
 
 #[test]
+fn a_history_request_with_no_room_left_does_not_ask_the_tpm() {
+    // A history request proves the current PIN, so the guard of the last try covers it too.
+    let Some(soft) = SoftTpm::start() else { return };
+    if !limit_or_skip(&soft, 4) {
+        return;
+    }
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let blobs = client.enrol(auth(1)).unwrap();
+    let answer = client
+        .history_macs(blobs.clone(), auth(1), None, vec![auth(5), auth(6)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.macs.len(), 2);
+    for _ in 0..3 {
+        assert_eq!(client.verify(blobs.clone(), auth(9)), Ok(false));
+    }
+    assert_eq!(
+        client
+            .history_macs(blobs, auth(1), Some(answer.key), vec![auth(5)])
+            .err(),
+        Some(ClientError::Failed)
+    );
+    assert_eq!(soft.open().counters(), Ok((3, 4)), "nothing was spent");
+}
+
+#[test]
 fn a_refusal_to_ask_the_tpm_is_not_a_failure_of_the_tpm() {
     // Five refusals in a row must not end the provider, which stops after five failures of the TPM.
     let Some(soft) = SoftTpm::start() else { return };
