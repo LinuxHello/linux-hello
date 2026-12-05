@@ -1,5 +1,5 @@
 // Linux Hello's page in System Settings (settings proposal A, #322): whether Linux Hello runs, the
-// conditions it reports, the PIN, and where each method works. It reaches the Agent only through
+// conditions it reports, the PIN and starting over, the fingers and the face (#323), and where each method works. It reaches the Agent only through
 // the Agent Link (AgentLink, AgentSettings) and starts no program.
 //
 // C4 component: `kcm` (workspace.dsl, container plasma)
@@ -9,6 +9,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import io.github.LinuxHello.AgentLink
+import "pin.js" as Pin
 
 KCM.SimpleKCM {
     id: page
@@ -40,6 +41,11 @@ KCM.SimpleKCM {
         }
         Kirigami.Heading { text: "PIN"; level: 3; visible: link.reachable }
         PinSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
+        ResetSection { Layout.fillWidth: true; settings: settings; visible: link.reachable && Pin.isSet(settings.pinJson) === true }
+        Kirigami.Heading { text: "Fingers"; level: 3; visible: link.reachable && fingers.visible }
+        FingerprintSection { id: fingers; Layout.fillWidth: true; settings: settings; visible: link.reachable && enrolled !== null }
+        Kirigami.Heading { text: "Face"; level: 3; visible: link.reachable && face.visible }
+        FaceSection { id: face; Layout.fillWidth: true; settings: settings; visible: link.reachable && hasFace !== null }
         Kirigami.Heading { text: "Where each method works"; level: 3; visible: link.reachable }
         MethodsSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
     }

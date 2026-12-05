@@ -392,11 +392,13 @@ pub enum PromptReason {
     StorageFull,
     /// The reader went away during an enrolment.
     DeviceGone,
+    /// The policy lets only an infrared camera count, and the camera is not one (#141).
+    NotInfrared,
 }
 
 impl PromptReason {
     /// Every reason, in wire order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::None,
         Self::TooDark,
         Self::NoFace,
@@ -406,6 +408,7 @@ impl PromptReason {
         Self::Duplicate,
         Self::StorageFull,
         Self::DeviceGone,
+        Self::NotInfrared,
     ];
 
     /// Returns the wire string representation of the reason.
@@ -420,6 +423,7 @@ impl PromptReason {
             Self::Duplicate => "duplicate",
             Self::StorageFull => "storage-full",
             Self::DeviceGone => "device-gone",
+            Self::NotInfrared => "not-infrared",
         }
     }
 
@@ -782,7 +786,8 @@ mod tests {
                 "timeout",
                 "duplicate",
                 "storage-full",
-                "device-gone"
+                "device-gone",
+                "not-infrared"
             ]
         );
         for reason in PromptReason::ALL {

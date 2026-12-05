@@ -23,6 +23,7 @@ fn record() -> PinRecord {
         },
         changed_at: 1_800_000_000,
         history: Vec::new(),
+        keyed: None,
     }
 }
 
@@ -393,5 +394,87 @@ fn a_link_in_place_of_a_record_is_untrusted() {
     let path = store.path(1000);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(store.path(1001), &path).unwrap();
+    assert_eq!(store.load(1000), Err(RecordError::Untrusted));
+}
+
+fn keyed() -> KeyedHistory {
+    KeyedHistory {
+        params: Params::MINIMUM,
+        salt: [3; SALT_BYTES],
+        key: Blobs {
+            public: vec![5, 6],
+            private: vec![8; 100],
+        },
+        entries: vec![[1; 32], [2; 32]],
+    }
+}
+
+#[test]
+fn a_keyed_history_comes_back() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    let mut with = record();
+    with.keyed = Some(keyed());
+    store.save(1000, &with).unwrap();
+    assert_eq!(store.load(1000), Ok(Some(with)));
+}
+
+#[test]
+fn the_history_salt_is_never_a_root_key_salt() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    let mut with = record();
+    let mut same_salt = keyed();
+    same_salt.salt = with.salt;
+    with.keyed = Some(same_salt);
+    store.save(1000, &with).unwrap();
+    assert_eq!(store.load(1000), Err(RecordError::Untrusted));
+}
+
+#[test]
+fn a_record_with_part_of_the_keyed_history_is_untrusted() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    let mut with = record();
+    with.keyed = Some(keyed());
+    store.save(1000, &with).unwrap();
+    let good = fs::read_to_string(store.path(1000)).unwrap();
+    let entry = hex(&[1; 32]);
+    let mut broken: Vec<String> = ["salt", "public", "private", "entries", "memory_kib"]
+        .iter()
+        .map(|field| {
+            // The field dropped from the keyed table only, which comes last.
+            let (head, table) = good.split_once("[keyed_history]").unwrap();
+            let table: String = table
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{field} ")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{head}[keyed_history]{table}")
+        })
+        .collect();
+    broken.push(good.replace(&entry, &entry[2..]));
+    broken.push(good.replace(&entry, "zz"));
+    for text in broken {
+        assert_ne!(text, good);
+        fs::write(store.path(1000), &text).unwrap();
+        assert_eq!(store.load(1000), Err(RecordError::Untrusted), "{text}");
+    }
+    // More entries than the limit.
+    let mut long = keyed();
+    long.entries = vec![[4; 32]; MAX_HISTORY + 1];
+    let text = good.replace(
+        &format!("entries = [\"{entry}\", \"{}\"]", hex(&[2; 32])),
+        &format!(
+            "entries = [{}]",
+            long.entries
+                .iter()
+                .map(|e| format!("\"{}\"", hex(e)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    assert_ne!(text, good);
+    fs::write(store.path(1000), &text).unwrap();
     assert_eq!(store.load(1000), Err(RecordError::Untrusted));
 }

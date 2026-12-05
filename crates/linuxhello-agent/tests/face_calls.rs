@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::{call, connect, is_error, my_uid, next_within, pid, run, signals, Daemon};
 use linuxhello_agent::bus::{serve_with_extras, Extras, Faces, PinChange};
-use linuxhello_agent::methods::face::FaceHelper;
+use linuxhello_agent::methods::face::{infrared_required, FaceHelper};
 use linuxhello_agent::methods::pin::enrol::PinEnrolment;
 use linuxhello_agent::methods::pin::tpm::EnrolError;
 use linuxhello_agent::methods::pin::{PinInbox, PinVerifier, VerifyError};
@@ -142,10 +142,12 @@ async fn world(with_helper: bool) -> World {
     ));
     let records = Arc::new(Records::default());
     records.0.lock().unwrap().insert(my_uid());
+    let policies = UserPolicyStore::new(dir.path().join("users"));
+    let policies_for_calls = policies.clone();
     let service = serve_with_extras(
         Builder::address(daemon.address.as_str()),
         Config::new(vec![]),
-        Some(UserPolicyStore::new(dir.path().join("users"))),
+        Some(policies_for_calls),
         Extras {
             pin_socket: Some(socket),
             pin_lock: Some(lock),
@@ -157,6 +159,9 @@ async fn world(with_helper: bool) -> World {
                 helper: FaceHelper::with_sockets(check, enrol),
                 username_of: Arc::new(|uid| Some(name_of(uid))),
                 verifier: Arc::new(Right1234),
+                // The real rule over the test's policy store, in which nobody turned
+                // `face_requires_ir` off: every check and recording asks for an infrared camera.
+                infrared_required: Arc::new(move |uid| infrared_required(&policies.policy_of(uid))),
             }),
             ..Extras::default()
         },
@@ -310,6 +315,7 @@ fn a_face_test_signs_nobody_in() {
             (0, ("success", "")),
             (11, ("failure", "not-recognised")),
             (13, ("failure", "too-dark")),
+            (22, ("failure", "not-infrared")),
             (10, ("failure", "")),
             (255, ("failure", "")),
         ] {
@@ -328,7 +334,7 @@ fn a_face_test_signs_nobody_in() {
             .lock()
             .unwrap()
             .iter()
-            .all(|l| *l == format!("check {me}")));
+            .all(|l| *l == format!("check {me} ir")));
         // A test is not a sign-in: no prompt was authenticated.
         let status = call(&client, "GetStatus", &()).await;
         assert!(status.is_ok(), "{status:?}");
@@ -361,7 +367,7 @@ fn face_enrolment_asks_for_the_pin_first() {
         assert_eq!(steps, ["waiting"]);
         assert_eq!(
             *world.heard.lock().unwrap(),
-            [format!("add {}", name_of(my_uid()))]
+            [format!("add {} ir", name_of(my_uid()))]
         );
     });
 }
@@ -387,7 +393,13 @@ fn a_face_recording_reports_why_it_failed() {
     run(async {
         let world = world(true).await;
         let client = connect(&world.daemon).await;
-        for (code, reason) in [(20, "no-face"), (21, "too-dark"), (2, ""), (255, "")] {
+        for (code, reason) in [
+            (20, "no-face"),
+            (21, "too-dark"),
+            (22, "not-infrared"),
+            (2, ""),
+            (255, ""),
+        ] {
             world.answers.lock().unwrap().insert("add", code);
             let (outcome, _) = on_prompt(&world, &client, "EnrolFace", Some(b"1234")).await;
             assert_eq!(

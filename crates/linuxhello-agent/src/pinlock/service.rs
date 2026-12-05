@@ -3,7 +3,8 @@
 //! caller wait for the disk.
 //!
 //! The counter and the file are in [`super`] and [`super::store`]; this module is what the Agent
-//! holds. Nothing calls [`PinLockService::record_failure`] or
+//! holds. When systemd stops the Agent, [`PinLockService::stop`] saves the count that is still
+//! pending before the process exits. Nothing calls [`PinLockService::record_failure`] or
 //! [`PinLockService::record_pin_success`] in production yet: the PIN verifier that decides a PIN
 //! is wrong or right needs the TPM and does not exist. `GetStatus` reads [`PinLockService::status_of`].
 //!
@@ -165,8 +166,9 @@ pub struct PinLockService {
     state: Mutex<State>,
     /// The counter waiting to be saved, shared with the writer thread.
     slot: Arc<(Mutex<Slot>, Condvar)>,
-    /// The writer thread; joined on drop so that nothing pending is lost.
-    writer: Option<JoinHandle<()>>,
+    /// The writer thread; joined by [`PinLockService::stop`] and on drop, so that nothing pending
+    /// is lost.
+    writer: Mutex<Option<JoinHandle<()>>>,
     /// Set when the TPM's limit lowered the Agent's, at start or later
     /// ([`PinLockService::apply_tpm_limit`]).
     tpm_cap: Mutex<Option<TpmCap>>,
@@ -203,7 +205,7 @@ impl PinLockService {
         Self {
             state: Mutex::new(state),
             slot,
-            writer: Some(writer),
+            writer: Mutex::new(Some(writer)),
             tpm_cap: Mutex::new(None),
             tpm_limit_known: false,
         }
@@ -255,6 +257,35 @@ impl PinLockService {
     /// Locks the state, going on after a panic elsewhere: the counter is plain data.
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops the service before the Agent exits on `SIGTERM` or `SIGINT`: waits until the newest
+    /// counter is on disk, then keeps the counter locked until the process ends, so that no wrong
+    /// PIN is counted after the last save and lost with the process
+    /// (`a_stop_writes_the_count_that_was_not_saved_yet`,
+    /// `after_a_stop_no_attempt_changes_the_count`). Every later call on the service, a second
+    /// `stop` too, waits until the process ends, so call it once, just before the exit.
+    pub fn stop(&self) {
+        let state = self.state();
+        self.close_writer();
+        // The counter stays locked: whatever runs between here and the exit can neither count a
+        // wrong PIN that would not be saved nor let an attempt through without counting it.
+        std::mem::forget(state);
+    }
+
+    /// Tells the writer thread to write what is pending and end, and waits for it.
+    fn close_writer(&self) {
+        let (slot, wake) = &*self.slot;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).closing = true;
+        wake.notify_one();
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
     }
 
     /// Hands a copy of the counter to the writer thread; the caller does not wait for the disk.
@@ -410,12 +441,7 @@ impl Drop for Attempt<'_> {
 impl Drop for PinLockService {
     /// Writes what is pending and stops the writer.
     fn drop(&mut self) {
-        let (slot, wake) = &*self.slot;
-        slot.lock().unwrap_or_else(PoisonError::into_inner).closing = true;
-        wake.notify_one();
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
+        self.close_writer();
     }
 }
 

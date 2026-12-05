@@ -298,3 +298,91 @@ fn the_tpm_reports_its_counter_of_wrong_tries_and_its_limit() {
     assert_eq!(tpm.verify(&blobs, &auth(9)), Ok(false));
     assert_eq!(tpm.has_headroom(), Ok(false), "two of three are spent");
 }
+
+/// One or two stretched values for a history request.
+fn inputs(bytes: &[u8]) -> Vec<zeroize::Zeroizing<[u8; AUTH_BYTES]>> {
+    bytes
+        .iter()
+        .map(|b| zeroize::Zeroizing::new(auth(*b)))
+        .collect()
+}
+
+#[test]
+fn a_history_hash_needs_the_current_pin() {
+    // ADR-0021, amendment of 2026-12-04: the history key loads only under the root key with its
+    // authorisation, so a wrong PIN gets no hashes and counts like any wrong PIN.
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let blobs = tpm.enrol(&auth(1)).unwrap();
+    let before = tpm.counters().unwrap().0;
+    assert_eq!(
+        tpm.history_macs(&blobs, &auth(9), None, &inputs(&[5])),
+        Ok(None)
+    );
+    assert_eq!(
+        tpm.counters().unwrap().0,
+        before + 1,
+        "counted as a wrong try"
+    );
+    let (key, _) = tpm
+        .history_macs(&blobs, &auth(1), None, &inputs(&[5]))
+        .unwrap()
+        .unwrap();
+    // With the key the record keeps, the same holds: loading it needs the PIN.
+    assert_eq!(
+        tpm.history_macs(&blobs, &auth(9), Some(&key), &inputs(&[5])),
+        Ok(None)
+    );
+    assert_eq!(tpm.counters().unwrap().0, before + 2);
+}
+
+#[test]
+fn the_history_key_still_loads_after_the_pin_is_changed() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let first = tpm.enrol(&auth(1)).unwrap();
+    let (key, before) = tpm
+        .history_macs(&first, &auth(1), None, &inputs(&[5, 6]))
+        .unwrap()
+        .unwrap();
+    let changed = tpm.change_auth(&first, &auth(1), &auth(2)).unwrap();
+    let (same_key, after) = tpm
+        .history_macs(&changed, &auth(2), Some(&key), &inputs(&[5, 6]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(same_key, key, "the key is kept, not made again");
+    assert_eq!(after, before, "the same values give the same hashes");
+    // The new blobs do not open with the old PIN, so neither does the history.
+    assert_eq!(
+        tpm.history_macs(&changed, &auth(1), Some(&key), &inputs(&[5])),
+        Ok(None)
+    );
+}
+
+#[test]
+fn the_same_value_gives_the_same_hash_and_another_users_key_another() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let anna = tpm.enrol(&auth(1)).unwrap();
+    let ben = tpm.enrol(&auth(2)).unwrap();
+    let (anna_key, anna_macs) = tpm
+        .history_macs(&anna, &auth(1), None, &inputs(&[5, 5]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(anna_macs[0], anna_macs[1]);
+    assert_ne!(anna_macs[0], auth(5), "a hash, not the value");
+    let (ben_key, ben_macs) = tpm
+        .history_macs(&ben, &auth(2), None, &inputs(&[5]))
+        .unwrap()
+        .unwrap();
+    assert_ne!(anna_key, ben_key);
+    assert_ne!(
+        anna_macs[0], ben_macs[0],
+        "another user's key, another hash"
+    );
+    // One user's history key does not load under another user's root key.
+    assert!(matches!(
+        tpm.history_macs(&ben, &auth(2), Some(&anna_key), &inputs(&[5])),
+        Err(TpmError::Failed(_))
+    ));
+}

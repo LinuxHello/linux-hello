@@ -23,7 +23,8 @@
 //! How one request goes. The Agent connects to the socket, which only the Agent's group may use.
 //! systemd accepts the connection and starts one instance of the role's unit with the connection as
 //! its standard input and output. The Agent sends one line: a verb, a space, an account name and a
-//! newline. The helper checks that the verb belongs to its role and that the name is an account name
+//! newline; for `check` and `add` it may end the line with ` ir`, when only an infrared camera may
+//! count. The helper checks that the verb belongs to its role and that the name is an account name
 //! and nothing else, does the work and answers with one byte ([`DONE`] and the constants after it). When the Agent hangs up
 //! before the answer (the sign-in or the enrolment ended another way), the helper ends Howdy at
 //! once, so the camera is not held for nobody.
@@ -37,9 +38,22 @@
 //! and Howdy's scripts import their sibling modules (`snapshot`, `recorders.video_capture`, the
 //! `cli` package) from there. That directory is root's.
 //!
+//! Only an infrared camera (#141). The policy setting `methods.face_requires_ir`, on by default,
+//! says that only a face seen by an infrared camera counts: an infrared camera sees the warmth and
+//! shape of a face in its own light, so a printed photograph or a phone screen held up to it does
+//! not pass as easily as with an ordinary webcam. The Agent asks for it by ending the line with
+//! ` ir`. The helper then reads the camera Howdy is set up to use (`device_path` in Howdy's
+//! `config.ini`) and asks it for its picture formats (the `camera` module, the helper's one `ioctl`).
+//! A camera that offers a greyscale format counts as infrared ([`is_infrared`]); one that offers
+//! only colour formats is answered with [`NOT_INFRARED`], and Howdy is not started. When the camera
+//! cannot be found or asked, the answer is [`NOT_RUN`]: the face method is then unavailable, never
+//! allowed.
+//!
 //! C4 container: `faceHelper` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+mod camera;
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -51,9 +65,9 @@ use std::time::{Duration, Instant};
 /// The longest account name accepted, in bytes: the limit of `useradd`.
 pub const MAX_NAME: usize = 32;
 
-/// The longest request line accepted, in bytes, without its newline: the longest verb, a space and
-/// the longest name.
-pub const MAX_LINE: usize = 5 + 1 + MAX_NAME;
+/// The longest request line accepted, in bytes, without its newline: the longest verb, a space, the
+/// longest name and ` ir`.
+pub const MAX_LINE: usize = 5 + 1 + MAX_NAME + 3;
 
 /// How long the Agent has to send its request line, from the moment the helper starts reading.
 pub const NAME_LIMIT: Duration = Duration::from_secs(2);
@@ -84,6 +98,10 @@ pub const NO_FACE: u8 = 20;
 /// The answer to `add` when the camera saw only dark or black pictures.
 pub const TOO_DARK: u8 = 21;
 
+/// The answer to `check` and `add` when the Agent asked for an infrared camera and Howdy's camera
+/// offers no greyscale format. Howdy was not started.
+pub const NOT_INFRARED: u8 = 22;
+
 /// How often a running Howdy, and the Agent's end of the connection, are looked at.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -107,6 +125,18 @@ pub const CLI_SCRIPT: &str = "/lib/security/howdy/cli.py";
 
 /// Where Howdy keeps each user's face models, as `<name>.dat`.
 pub const MODELS: &str = "/lib/security/howdy/models";
+
+/// Where Howdy's settings are, in the order they are looked for: Howdy 2.6 keeps them next to its
+/// scripts, Howdy 3 in `/etc/howdy`. The first that can be read counts.
+pub const CONFIGS: [&str; 2] = ["/lib/security/howdy/config.ini", "/etc/howdy/config.ini"];
+
+/// The greyscale picture formats of V4L2, as four letters: 8, 10, 12, 14 and 16 bits a pixel,
+/// packed and unpacked, and the interleaved left-and-right ones of stereo infrared cameras. An
+/// infrared camera delivers one of these; an ordinary webcam delivers colour (`YUYV`, `MJPG`).
+pub const GREYSCALE: [&[u8; 4]; 13] = [
+    b"GREY", b"Y10 ", b"Y12 ", b"Y14 ", b"Y16 ", b"Y012", b"Y10B", b"Y10P", b"Y12P", b"Y14P",
+    b"Y8I ", b"Y12I", b"Y16I",
+];
 
 /// What the helper is started to do. Its unit decides, by the argument it passes; the Agent's
 /// request cannot change it (`a_verb_of_the_other_role_is_refused`).
@@ -186,6 +216,18 @@ impl Program {
     }
 }
 
+/// How the helper asks a camera for its picture formats: [`camera_formats`], or a stand-in in tests.
+pub type FormatsOf = fn(&Path) -> std::io::Result<Vec<u32>>;
+
+/// The picture formats of the camera at `device`, asked of the camera itself.
+///
+/// # Errors
+///
+/// When the device cannot be opened or is not a video device.
+pub fn camera_formats(device: &Path) -> std::io::Result<Vec<u32>> {
+    camera::formats(&std::fs::File::open(device)?)
+}
+
 /// Howdy as the helper runs it: the face check, the recording, and where the models are.
 pub struct Howdy {
     /// The face check: Howdy's compare script.
@@ -196,6 +238,10 @@ pub struct Howdy {
     models: PathBuf,
     /// The file whose absence means that Howdy is not installed: the compare script.
     presence: PathBuf,
+    /// Howdy's settings files, in the order they are looked for ([`CONFIGS`]).
+    configs: Vec<PathBuf>,
+    /// How a camera is asked for its formats.
+    formats_of: FormatsOf,
 }
 
 impl Howdy {
@@ -216,6 +262,8 @@ impl Howdy {
             add: python(CLI_SCRIPT, &["add", "-y", "-U"]),
             models: PathBuf::from(MODELS),
             presence: PathBuf::from(COMPARE_SCRIPT),
+            configs: CONFIGS.iter().map(PathBuf::from).collect(),
+            formats_of: camera_formats,
         }
     }
 
@@ -239,8 +287,17 @@ impl Howdy {
             },
             add: Program { program, arguments },
             models,
+            configs: vec![presence.with_file_name("config.ini")],
             presence,
+            formats_of: camera_formats,
         }
+    }
+
+    /// The same stand-in whose cameras are asked with `formats_of`; for tests.
+    #[must_use]
+    pub fn with_formats(mut self, formats_of: FormatsOf) -> Self {
+        self.formats_of = formats_of;
+        self
     }
 
     /// The same stand-in with its models in `models`; for tests.
@@ -248,6 +305,17 @@ impl Howdy {
     pub fn with_models(mut self, models: impl Into<PathBuf>) -> Self {
         self.models = models.into();
         self
+    }
+
+    /// Whether Howdy's camera is an infrared one: `None` when that cannot be told, because no
+    /// settings file names a camera or the camera cannot be asked.
+    fn camera_is_infrared(&self) -> Option<bool> {
+        let settings = self
+            .configs
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())?;
+        let device = device_path(&settings)?;
+        (self.formats_of)(&device).ok().map(|f| is_infrared(&f))
     }
 
     /// The model file of `name`.
@@ -283,6 +351,40 @@ pub fn valid_name(name: &[u8]) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
 }
 
+/// The camera Howdy uses: `device_path` in the `[video]` section of Howdy's `config.ini`. `None`
+/// when it is missing, empty, `none` (Howdy's value before it is set up) or not an absolute path
+/// (`howdys_camera_is_read_from_its_settings`).
+pub fn device_path(settings: &str) -> Option<PathBuf> {
+    let mut in_video = false;
+    for line in settings.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_video = line == "[video]";
+        } else if in_video {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "device_path" {
+                    let value = value.trim();
+                    return value.starts_with('/').then(|| PathBuf::from(value));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a camera with these picture formats counts as infrared: it offers at least one
+/// greyscale format ([`GREYSCALE`]). Infrared cameras made for face sign-in deliver greyscale
+/// pictures; ordinary webcams deliver only colour. It is a property of the camera's driver, not a
+/// look at the light itself: a colour camera that also offered greyscale would pass
+/// (`only_a_camera_with_a_greyscale_format_is_infrared`).
+pub fn is_infrared(formats: &[u32]) -> bool {
+    formats.iter().any(|code| {
+        GREYSCALE
+            .iter()
+            .any(|grey| u32::from_le_bytes(**grey) == *code)
+    })
+}
+
 /// Reads one request line: bytes up to a newline, within [`NAME_LIMIT`] in all. `None` for no
 /// newline in time or more than [`MAX_LINE`] bytes before it.
 fn read_line(stream: &mut UnixStream) -> Option<Vec<u8>> {
@@ -304,15 +406,34 @@ fn read_line(stream: &mut UnixStream) -> Option<Vec<u8>> {
     }
 }
 
-/// The request in `line` if `role` serves it: a verb of the role, one space and an account name.
-fn request(line: &[u8], role: Role) -> Option<(Verb, String)> {
+/// A request the helper serves.
+struct Request {
+    /// What to do.
+    verb: Verb,
+    /// For whom.
+    name: String,
+    /// Whether only an infrared camera may be used (` ir` at the end of the line).
+    infrared: bool,
+}
+
+/// The request in `line` if `role` serves it: a verb of the role, one space and an account name,
+/// then, for `check` and `add` only, ` ir`.
+fn request(line: &[u8], role: Role) -> Option<Request> {
     let space = line.iter().position(|b| *b == b' ')?;
-    let (word, name) = (&line[..space], &line[space + 1..]);
+    let (word, rest) = (&line[..space], &line[space + 1..]);
     let verb = Verb::parse(word).filter(|verb| verb.role() == role)?;
+    let (name, infrared) = match rest.strip_suffix(b" ir") {
+        Some(name) if matches!(verb, Verb::Check | Verb::Add) => (name, true),
+        _ => (rest, false),
+    };
     if !valid_name(name) {
         return None;
     }
-    Some((verb, String::from_utf8(name.to_vec()).ok()?))
+    Some(Request {
+        verb,
+        name: String::from_utf8(name.to_vec()).ok()?,
+        infrared,
+    })
 }
 
 /// Whether the Agent is still waiting: its end is open and it has sent nothing more. Data after the
@@ -357,10 +478,25 @@ fn add_answer(code: u8, output: &str) -> u8 {
 /// answers with one byte. Ends Howdy when the Agent leaves or after [`CHILD_LIMIT`]; never leaves
 /// it running.
 pub fn serve(stream: &mut UnixStream, howdy: &Howdy, role: Role) -> Outcome {
-    let Some((verb, name)) = read_line(stream).and_then(|line| request(&line, role)) else {
+    let Some(Request {
+        verb,
+        name,
+        infrared,
+    }) = read_line(stream).and_then(|line| request(&line, role))
+    else {
         return Outcome::Refused;
     };
-    let answer = if howdy.presence.exists() {
+    let camera_refused = || match howdy.camera_is_infrared() {
+        _ if !infrared => None,
+        Some(true) => None,
+        Some(false) => Some(NOT_INFRARED),
+        None => Some(NOT_RUN),
+    };
+    let answer = if !howdy.presence.exists() {
+        NOT_RUN
+    } else if let Some(refusal) = camera_refused() {
+        refusal
+    } else {
         match verb {
             Verb::Check => match run(&howdy.check, &name, stream, false) {
                 Some((code, _)) => code,
@@ -373,8 +509,6 @@ pub fn serve(stream: &mut UnixStream, howdy: &Howdy, role: Role) -> Outcome {
             Verb::Has => has(howdy, &name),
             Verb::Clear => clear(howdy, &name),
         }
-    } else {
-        NOT_RUN
     };
     let _ = stream.write_all(&[answer]);
     Outcome::Answered(answer)

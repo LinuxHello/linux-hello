@@ -401,3 +401,150 @@ fn a_recording_that_prints_a_lot_does_not_block() {
         started.elapsed()
     );
 }
+
+/// The formats of an ordinary webcam: YUYV and MJPG.
+fn colour(_: &std::path::Path) -> std::io::Result<Vec<u32>> {
+    Ok(vec![
+        u32::from_le_bytes(*b"YUYV"),
+        u32::from_le_bytes(*b"MJPG"),
+    ])
+}
+
+/// The formats of an infrared camera: GREY.
+fn grey(_: &std::path::Path) -> std::io::Result<Vec<u32>> {
+    Ok(vec![u32::from_le_bytes(*b"GREY")])
+}
+
+/// A camera that cannot be asked.
+fn unreachable(_: &std::path::Path) -> std::io::Result<Vec<u32>> {
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// A Howdy in `dir` that touches `ran` when it runs, whose settings name `/dev/video2`, and whose
+/// camera is asked with `formats_of`.
+fn howdy_with_camera(dir: &std::path::Path, formats_of: FormatsOf) -> (Howdy, std::path::PathBuf) {
+    let presence = dir.join("compare.py");
+    std::fs::write(&presence, "").unwrap();
+    std::fs::write(
+        dir.join("config.ini"),
+        "[core]\nno_confirmation = true\n\n[video]\ncertainty = 3.5\ndevice_path = /dev/video2\n",
+    )
+    .unwrap();
+    let ran = dir.join("ran");
+    let howdy = Howdy::with_command(
+        "/bin/sh",
+        vec!["-c".into(), format!("touch {}", ran.display())],
+        presence,
+    )
+    .with_formats(formats_of);
+    (howdy, ran)
+}
+
+#[test]
+fn only_a_camera_with_a_greyscale_format_is_infrared() {
+    let code = |four: &[u8; 4]| u32::from_le_bytes(*four);
+    assert!(is_infrared(&[code(b"GREY")]));
+    assert!(is_infrared(&[code(b"YUYV"), code(b"Y16 ")]));
+    assert!(is_infrared(&[code(b"Y8I ")]));
+    assert!(!is_infrared(&[code(b"YUYV"), code(b"MJPG")]));
+    assert!(
+        !is_infrared(&[code(b"Y41P")]),
+        "a YUV format, not greyscale"
+    );
+    assert!(!is_infrared(&[]));
+}
+
+#[test]
+fn howdys_camera_is_read_from_its_settings() {
+    let path = |text: &str| device_path(text);
+    assert_eq!(
+        path("[video]\ndevice_path = /dev/video2\n"),
+        Some(std::path::PathBuf::from("/dev/video2"))
+    );
+    assert_eq!(
+        path("[core]\ndevice_path = /dev/video9\n[video]\n  device_path=/dev/v4l/by-path/x  \n"),
+        Some(std::path::PathBuf::from("/dev/v4l/by-path/x")),
+        "only the [video] section counts"
+    );
+    for text in [
+        "",
+        "[video]\ndevice_path = none\n",
+        "[video]\ndevice_path =\n",
+        "[video]\ndevice_path = video2\n",
+        "[core]\ndevice_path = /dev/video2\n",
+    ] {
+        assert_eq!(path(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn face_is_refused_when_the_camera_is_not_infrared() {
+    for (role, line) in [
+        (Role::Check, &b"check anna ir\n"[..]),
+        (Role::Enrol, b"add anna ir\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (howdy, ran) = howdy_with_camera(dir.path(), colour);
+        let (answer, _) = exchange_in(role, howdy, line);
+        assert_eq!(answer, [NOT_INFRARED], "{line:?}");
+        assert!(!ran.exists(), "Howdy ran with an ordinary camera: {line:?}");
+    }
+}
+
+#[test]
+fn an_infrared_camera_runs_howdy() {
+    for (role, line) in [
+        (Role::Check, &b"check anna ir\n"[..]),
+        (Role::Enrol, b"add anna ir\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (howdy, ran) = howdy_with_camera(dir.path(), grey);
+        assert_eq!(exchange_in(role, howdy, line).0, [DONE], "{line:?}");
+        assert!(ran.exists(), "{line:?}");
+    }
+}
+
+#[test]
+fn a_camera_that_cannot_be_asked_is_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (howdy, ran) = howdy_with_camera(dir.path(), unreachable);
+    assert_eq!(exchange(howdy, b"check anna ir\n").0, [NOT_RUN]);
+    assert!(!ran.exists());
+    // And when the settings name no camera.
+    let dir = tempfile::tempdir().unwrap();
+    let (howdy, ran) = howdy_with_camera(dir.path(), grey);
+    std::fs::write(
+        dir.path().join("config.ini"),
+        "[video]\ndevice_path = none\n",
+    )
+    .unwrap();
+    assert_eq!(exchange(howdy, b"check anna ir\n").0, [NOT_RUN]);
+    assert!(!ran.exists());
+}
+
+#[test]
+fn without_ir_the_camera_is_not_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (howdy, ran) = howdy_with_camera(dir.path(), unreachable);
+    assert_eq!(exchange(howdy, b"check anna\n").0, [DONE]);
+    assert!(ran.exists());
+}
+
+#[test]
+fn ir_is_only_for_check_and_add() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("models")).unwrap();
+    for (role, line) in [
+        (Role::Check, &b"has anna ir\n"[..]),
+        (Role::Enrol, b"clear anna ir\n"),
+    ] {
+        let (howdy, _) = howdy_with_camera(dir.path(), grey);
+        assert_eq!(
+            exchange_in(role, howdy, line).1,
+            Outcome::Refused,
+            "{line:?}"
+        );
+    }
+    let (howdy, _) = howdy_with_camera(dir.path(), grey);
+    assert_eq!(exchange(howdy, b"check anna IR\n").1, Outcome::Refused);
+}

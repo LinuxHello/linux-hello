@@ -8,8 +8,11 @@
 //! Agent's user.
 //!
 //! Besides these it keeps a short history: fingerprints of the PINs that were replaced, so that a
-//! change cannot go back to a former PIN (ADR-0021, amendment of 2026-11-20). An entry is the PIN
-//! stretched under a salt of its own, so it opens nothing.
+//! change cannot go back to a former PIN (ADR-0021, amendment of 2026-11-20). An entry is a keyed
+//! hash, made in the TPM with the user's history key, of the PIN stretched under a history salt
+//! that is never a root key's (amendment of 2026-12-04), so it opens nothing and a copy of the file
+//! cannot be tested without this TPM. Entries of the earlier form, the stretched PIN alone under a
+//! salt of its own, are still read; the next change checks them once more and drops them.
 //!
 //! The record also keeps when the PIN was set, so that a policy can ask for it to be changed after a
 //! number of days (ADR-0021, amendment of 2026-11-21).
@@ -79,6 +82,22 @@ pub struct HistoryEntry {
     pub hash: [u8; 32],
 }
 
+/// The PIN history kept as keyed hashes made by the TPM (ADR-0021, amendment of 2026-12-04): the
+/// history key, the salt and cost a former PIN is stretched with before the TPM hashes it, and the
+/// hashes. All of it is there or none is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyedHistory {
+    /// The cost the former PINs are stretched with; fixed when the history key is made, so that
+    /// every entry is comparable.
+    pub params: Params,
+    /// The history salt: never the salt of a root key.
+    pub salt: [u8; SALT_BYTES],
+    /// The blobs of the history key, a child of the root key that only this TPM can open.
+    pub key: Blobs,
+    /// The keyed hashes of the replaced PINs, newest first; at most [`MAX_HISTORY`].
+    pub entries: Vec<[u8; 32]>,
+}
+
 /// What a user's PIN root key needs to be used again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinRecord {
@@ -90,8 +109,11 @@ pub struct PinRecord {
     pub blobs: Blobs,
     /// The Unix time of the last `SetPin` or `ChangePin`.
     pub changed_at: u64,
-    /// Fingerprints of the PINs that were replaced, newest first; at most [`MAX_HISTORY`].
+    /// Fingerprints of the PINs that were replaced, in the form before the history key, newest
+    /// first; at most [`MAX_HISTORY`]. Read, checked once more at the next change, then dropped.
     pub history: Vec<HistoryEntry>,
+    /// The history as keyed hashes; `None` until a change remembers a PIN.
+    pub keyed: Option<KeyedHistory>,
 }
 
 /// Why a record could not be read.
@@ -125,6 +147,28 @@ struct FileText {
     /// The history, newest first; a record written before it existed has none.
     #[serde(default)]
     history: Vec<HistoryText>,
+    /// The keyed history; absent until a change remembers a PIN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyed_history: Option<KeyedText>,
+}
+
+/// The keyed history as TOML: every field is required, so a part of it is not a record.
+#[derive(Serialize, Deserialize)]
+struct KeyedText {
+    /// Argon2 memory in KiB.
+    memory_kib: u32,
+    /// Argon2 passes.
+    passes: u32,
+    /// Argon2 lanes.
+    lanes: u32,
+    /// The history salt, in hexadecimal.
+    salt: String,
+    /// The history key's public blob, in hexadecimal.
+    public: String,
+    /// The history key's private blob, in hexadecimal.
+    private: String,
+    /// The keyed hashes, in hexadecimal, newest first.
+    entries: Vec<String>,
 }
 
 /// A history entry as TOML.
@@ -237,6 +281,11 @@ impl PinRecordStore {
             .collect::<Option<Vec<_>>>()
             .filter(|entries| entries.iter().all(|e| e.params.acceptable()))
             .ok_or(RecordError::Untrusted)?;
+        let keyed = parsed
+            .keyed_history
+            .as_ref()
+            .map(|text| keyed_from(text, &salt))
+            .transpose()?;
         if parsed.version != VERSION
             || !params.acceptable()
             || public.is_empty()
@@ -260,6 +309,7 @@ impl PinRecordStore {
             blobs: Blobs { public, private },
             changed_at,
             history,
+            keyed,
         }))
     }
 
@@ -297,6 +347,20 @@ impl PinRecordStore {
                     hash: hex(&entry.hash),
                 })
                 .collect(),
+            keyed_history: record.keyed.as_ref().map(|keyed| KeyedText {
+                memory_kib: keyed.params.memory_kib,
+                passes: keyed.params.passes,
+                lanes: keyed.params.lanes,
+                salt: hex(&keyed.salt),
+                public: hex(&keyed.key.public),
+                private: hex(&keyed.key.private),
+                entries: keyed
+                    .entries
+                    .iter()
+                    .take(MAX_HISTORY)
+                    .map(|entry| hex(entry))
+                    .collect(),
+            }),
         })
         .map_err(io::Error::other)?;
         let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
@@ -309,6 +373,45 @@ impl PinRecordStore {
         }
         result
     }
+}
+
+/// The keyed history in `text`, or [`RecordError::Untrusted`] for anything malformed: a salt,
+/// blob or hash that is not hexadecimal of its length, an empty blob, more than [`MAX_HISTORY`]
+/// entries, a cost outside the accepted range, or a history salt equal to the root key's `salt`
+/// (`the_history_salt_is_never_a_root_key_salt`).
+fn keyed_from(text: &KeyedText, salt: &[u8; SALT_BYTES]) -> Result<KeyedHistory, RecordError> {
+    let params = Params {
+        memory_kib: text.memory_kib,
+        passes: text.passes,
+        lanes: text.lanes,
+    };
+    let history_salt: [u8; SALT_BYTES] = unhex(&text.salt)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(RecordError::Untrusted)?;
+    let key = Blobs {
+        public: unhex(&text.public).ok_or(RecordError::Untrusted)?,
+        private: unhex(&text.private).ok_or(RecordError::Untrusted)?,
+    };
+    let entries = text
+        .entries
+        .iter()
+        .map(|entry| unhex(entry)?.try_into().ok())
+        .collect::<Option<Vec<[u8; 32]>>>()
+        .ok_or(RecordError::Untrusted)?;
+    if !params.acceptable()
+        || &history_salt == salt
+        || key.public.is_empty()
+        || key.private.is_empty()
+        || entries.len() > MAX_HISTORY
+    {
+        return Err(RecordError::Untrusted);
+    }
+    Ok(KeyedHistory {
+        params,
+        salt: history_salt,
+        key,
+        entries,
+    })
 }
 
 /// Writes `bytes` to a new file at `path`, mode 0600, and flushes it to the disk.

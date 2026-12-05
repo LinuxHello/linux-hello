@@ -20,7 +20,7 @@ use linuxhello_agent::audit::Audit;
 use linuxhello_agent::bus::logind::LogindProbe;
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
-use linuxhello_agent::methods::face::{FaceHelper, FaceMethod};
+use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
 use linuxhello_agent::methods::pin::{
@@ -50,7 +50,8 @@ const PIN_SOCKET: &str = "/run/linuxhello/pin.sock";
 
 /// The methods an authentication of the user `subject` on the prompt `target` runs: face and fingerprint when the
 /// account has a name in `/etc/passwd` (a method that is not installed reports itself unavailable
-/// and is not offered), and the PIN. The PIN method is offered only when a verifier can check a PIN,
+/// and is not offered), and the PIN. The face asks for an infrared camera when the user's policy,
+/// read from `policies` at each authentication, says so (#141). The PIN method is offered only when a verifier can check a PIN,
 /// and none can yet: no user has a PIN record and the provider is not started by anything.
 fn methods_of(
     subject: u32,
@@ -58,6 +59,7 @@ fn methods_of(
     inbox: &Arc<PinInbox>,
     lock: &Arc<PinLockService>,
     verifier: &Arc<dyn PinVerifier>,
+    policies: &UserPolicyStore,
 ) -> Vec<Box<dyn Method>> {
     // The PIN method waits for the PIN announced for this prompt and for no other; when the prompt
     // already has a wait, there is no PIN method (P-46).
@@ -74,7 +76,8 @@ fn methods_of(
     .collect();
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     if let Some(name) = username_of(subject, &passwd) {
-        methods.push(Box::new(FaceMethod::new(&name)));
+        let infrared = infrared_required(&policies.policy_of(subject));
+        methods.push(Box::new(FaceMethod::new(&name, infrared)));
         methods.push(Box::new(FingerprintMethod::new(name)));
     }
     methods
@@ -173,6 +176,28 @@ fn serve_pin_socket(inbox: Arc<PinInbox>) -> Option<Arc<PinSocket>> {
     }
 }
 
+/// On `SIGTERM` (systemd stops the unit) or `SIGINT` (a terminal), saves the count of wrong PINs
+/// that is still pending and exits with success, instead of ending at once and losing that count
+/// (`PinLockService::stop`). When the handler cannot be installed, the Agent says so and runs on:
+/// a stop then ends it at once, as it did before the handler existed.
+fn stop_on_signal(lock: Arc<PinLockService>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("linuxhello-agent: cannot catch SIGTERM, a stop may lose a pending count of wrong PINs: {error}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            eprintln!("linuxhello-agent: stopping on signal {signal}");
+            lock.stop();
+            std::process::exit(0);
+        }
+    });
+}
+
 /// Connects to the system bus, claims the Agent's name and serves until the process is stopped.
 ///
 /// # Errors
@@ -181,6 +206,7 @@ fn serve_pin_socket(inbox: Arc<PinInbox>) -> Option<Arc<PinSocket>> {
 async fn run() -> zbus::Result<()> {
     let inbox = Arc::new(PinInbox::default());
     let lock = Arc::new(pin_lock());
+    stop_on_signal(Arc::clone(&lock));
     if !lock.tpm_limit_known() {
         cap_when_the_tpm_answers(Arc::clone(&lock));
     }
@@ -196,6 +222,8 @@ async fn run() -> zbus::Result<()> {
     let verifier_for_fingers = Arc::clone(&verifier);
     let pin_socket = serve_pin_socket(Arc::clone(&inbox));
     let store = UserPolicyStore::new(USER_POLICY_ROOT).with_admin_layer(ADMIN_POLICY_DIR, 0);
+    let policies = store.clone();
+    let policies_for_faces = store.clone();
     let extras = Extras {
         audit: Some(Audit::journal()),
         pin_socket,
@@ -206,7 +234,7 @@ async fn run() -> zbus::Result<()> {
             enrolment: tpm,
         }),
         methods: Some(Arc::new(move |subject, target| {
-            methods_of(subject, target, &inbox, &lock, &verifier)
+            methods_of(subject, target, &inbox, &lock, &verifier, &policies)
         })),
         auth_deadline: None,
         // The finger calls of the settings page.
@@ -220,6 +248,9 @@ async fn run() -> zbus::Result<()> {
             helper: FaceHelper::default(),
             username_of: Arc::new(account_name),
             verifier: verifier_for_fingers,
+            infrared_required: Arc::new(move |uid| {
+                infrared_required(&policies_for_faces.policy_of(uid))
+            }),
         }),
         polkit: Some(Polkit::default()),
         // A `sudo` or `session` caller must be at this machine for a sensor to start (ADR-0023,

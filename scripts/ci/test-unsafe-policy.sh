@@ -61,5 +61,29 @@ printf '#![allow(unsafe_code)]\nunsafe fn f() {}\n' > "$t/crates/pam-linuxhello/
 echo "crates/pam-linuxhello/src/entry.rs" > "$t/scripts/ci/unsafe-allowlist.txt"
 expect "the listed module may hold unsafe code" holds "$t"
 
+# The face helper: its library denies unsafe code, its program forbids it, and its listed camera
+# module may hold it.
+face_tree() {
+  local t; t="$(make_tree)"; mkdir -p "$t/crates/linuxhello-face-helper/src"
+  printf '#![deny(unsafe_code)]\nmod camera;\n' > "$t/crates/linuxhello-face-helper/src/lib.rs"
+  printf '#![forbid(unsafe_code)]\nfn main() {}\n' > "$t/crates/linuxhello-face-helper/src/main.rs"
+  printf '#![allow(unsafe_code)]\nfn f() { unsafe {} }\n' > "$t/crates/linuxhello-face-helper/src/camera.rs"
+  echo "crates/linuxhello-face-helper/src/camera.rs" > "$t/scripts/ci/unsafe-allowlist.txt"
+  echo "$t"
+}
+expect "the face helper's listed camera module may hold unsafe code" holds "$(face_tree)"
+
+t="$(face_tree)"; : > "$t/scripts/ci/unsafe-allowlist.txt"
+expect "the face helper's camera module fails when it is not listed" fails "$t"
+
+t="$(face_tree)"; printf '#![allow(unsafe_code)]\n' > "$t/crates/linuxhello-face-helper/src/lib.rs"
+expect "a face helper library that allows unsafe code fails" fails "$t"
+
+t="$(face_tree)"; sed -i 's/forbid/deny/' "$t/crates/linuxhello-face-helper/src/main.rs"
+expect "a face helper program that only denies unsafe code fails" fails "$t"
+
+t="$(face_tree)"; printf 'fn g() { unsafe {} }\n' > "$t/crates/linuxhello-face-helper/src/other.rs"
+expect "unsafe code elsewhere in the face helper fails" fails "$t"
+
 echo "$pass passed, $fail failed"
 [[ $fail == 0 ]]

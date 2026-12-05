@@ -20,6 +20,13 @@
 //! These are the codes of Howdy's PAM wrapper at the time of writing; the tests pin them, and they
 //! must be checked against the installed version.
 //!
+//! Only an infrared camera (#141). When the policy setting `methods.face_requires_ir` is on, which
+//! it is unless an administrator or the user turned it off, the Agent ends the line with ` ir`. The
+//! helper then asks Howdy's camera for its picture formats, and when the camera offers no greyscale
+//! format, the kind an infrared camera delivers, it answers 22 and does not start Howdy. For a
+//! sign-in that makes the face method unavailable; for the settings page's test and recording it is
+//! a failure with the reason `not-infrared` ([`infrared_required`]).
+//!
 //! The settings page's face calls (ADR-0027, point 3; #315) go through the same helper with
 //! [`FaceHelper`]: `has` and `check` on the same socket, and `add` and `clear` on the helper's
 //! second socket, `/run/linuxhello-face/enrol.sock`, whose unit alone may write Howdy's face models
@@ -38,6 +45,7 @@ use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt};
 use linuxhello_dbus::{AuthMethod, PromptReason, PromptResult};
 
 use crate::orchestrator::{Cancel, Method, MethodEnd};
+use crate::policy::load::Policy;
 use crate::state::Outcome;
 
 /// The face helper's socket, made by `linuxhello-face.socket`.
@@ -56,39 +64,69 @@ const POLL: Duration = Duration::from_millis(50);
 /// little more, so that the helper's own answer comes first.
 const ANSWER_LIMIT: Duration = Duration::from_secs(65);
 
+/// Whether `policy` lets only an infrared camera count for the face: `methods.face_requires_ir`,
+/// true when it is not set, and true when the policy could not be read (fail closed,
+/// `the_policy_asks_for_infrared_unless_it_says_otherwise`).
+pub fn infrared_required(policy: &Policy) -> bool {
+    match policy {
+        Policy::Effective(effective) => effective
+            .layer
+            .methods
+            .as_ref()
+            .and_then(|methods| methods.face_requires_ir)
+            .unwrap_or(true),
+        Policy::PinOnly(_) => true,
+    }
+}
+
+/// The request line for `verb` and `name`: ` ir` at the end when only an infrared camera may count.
+fn line_of(verb: &str, name: &str, infrared: bool) -> String {
+    let ir = if infrared { " ir" } else { "" };
+    format!("{verb} {name}{ir}\n")
+}
+
 /// The face method for one user.
 pub struct FaceMethod {
     /// The account name the face is checked for.
     username: String,
     /// The face helper's socket.
     socket: PathBuf,
+    /// Whether only an infrared camera may count.
+    infrared: bool,
 }
 
 impl FaceMethod {
-    /// The method for the account `username`, through the installed face helper.
-    pub fn new(username: &str) -> Self {
-        Self::with_socket(username, SOCKET)
+    /// The method for the account `username`, through the installed face helper; `infrared` when
+    /// the user's policy lets only an infrared camera count ([`infrared_required`]).
+    pub fn new(username: &str, infrared: bool) -> Self {
+        Self::with_socket(username, SOCKET).infrared(infrared)
     }
 
-    /// The same method through the helper at `socket`; for tests.
+    /// The same method through the helper at `socket`, with any camera; for tests.
     #[must_use]
     pub fn with_socket(username: &str, socket: impl Into<PathBuf>) -> Self {
         Self {
             username: username.to_string(),
             socket: socket.into(),
+            infrared: false,
         }
+    }
+
+    /// The same method, asking for an infrared camera when `infrared`.
+    #[must_use]
+    pub const fn infrared(mut self, infrared: bool) -> Self {
+        self.infrared = infrared;
+        self
     }
 }
 
-/// Asks the helper at `socket` to do `verb` for `name` and waits for its one-byte answer. `None`
+/// Asks the helper at `socket` to send `line` and waits for its one-byte answer. `None`
 /// when the helper cannot be reached, closes without an answer or takes longer than
 /// [`ANSWER_LIMIT`]; `Some(None)` when `cancel` was set first, after hanging up, which is what
 /// tells the helper to end Howdy.
-fn ask(socket: &Path, verb: &str, name: &str, cancel: &Cancel) -> Option<Option<u8>> {
+fn ask(socket: &Path, line: &str, cancel: &Cancel) -> Option<Option<u8>> {
     let mut stream = UnixStream::connect(socket).ok()?;
-    stream
-        .write_all(format!("{verb} {name}\n").as_bytes())
-        .ok()?;
+    stream.write_all(line.as_bytes()).ok()?;
     stream.set_read_timeout(Some(POLL)).ok()?;
     let started = Instant::now();
     let mut answer = [0_u8; 1];
@@ -117,7 +155,7 @@ async fn ask_quickly(socket: &Path, verb: &str, name: &str) -> Option<u8> {
     let exchange = async {
         let mut stream = Async::<UnixStream>::connect(socket).await.ok()?;
         stream
-            .write_all(format!("{verb} {name}\n").as_bytes())
+            .write_all(line_of(verb, name, false).as_bytes())
             .await
             .ok()?;
         let mut answer = [0_u8; 1];
@@ -144,6 +182,8 @@ mod answer {
     pub const NO_FACE: u8 = 20;
     /// `add`: the camera saw only dark pictures.
     pub const TOO_DARK: u8 = 21;
+    /// `check` and `add` with ` ir`: the camera is not an infrared one; Howdy did not run.
+    pub const NOT_INFRARED: u8 = 22;
 }
 
 /// The face helper could not answer: it is not there, Howdy is not installed, or its answer was
@@ -212,11 +252,11 @@ impl FaceHelper {
     }
 
     /// One recognition attempt for `name`, for the settings page's test: the face check of a
-    /// sign-in, which signs nobody in. Success, failure with `not-recognised` or `too-dark`,
-    /// cancelled, or failure with no reason when the helper or Howdy could not run
-    /// (`a_face_test_reports_why_it_failed`).
-    pub fn test(&self, name: &str, cancel: &Cancel) -> Outcome {
-        match ask(&self.check, "check", name, cancel) {
+    /// sign-in, which signs nobody in. Success, failure with `not-recognised`, `too-dark` or, when
+    /// `infrared` and the camera is not an infrared one, `not-infrared`, cancelled, or failure with
+    /// no reason when the helper or Howdy could not run (`a_face_test_reports_why_it_failed`).
+    pub fn test(&self, name: &str, infrared: bool, cancel: &Cancel) -> Outcome {
+        match ask(&self.check, &line_of("check", name, infrared), cancel) {
             Some(None) => Outcome::new(PromptResult::Cancelled),
             Some(Some(code)) => test_outcome(code),
             None => failure(PromptReason::None),
@@ -224,14 +264,16 @@ impl FaceHelper {
     }
 
     /// Records a new face model for `name`, next to those that exist. Success, failure with
-    /// `no-face` or `too-dark`, cancelled, or failure with no reason for anything else
+    /// `no-face`, `too-dark` or, when `infrared` and the camera is not an infrared one,
+    /// `not-infrared`, cancelled, or failure with no reason for anything else
     /// (`a_face_recording_reports_why_it_failed`).
-    pub fn enrol(&self, name: &str, cancel: &Cancel) -> Outcome {
-        match ask(&self.enrol, "add", name, cancel) {
+    pub fn enrol(&self, name: &str, infrared: bool, cancel: &Cancel) -> Outcome {
+        match ask(&self.enrol, &line_of("add", name, infrared), cancel) {
             Some(None) => Outcome::new(PromptResult::Cancelled),
             Some(Some(answer::DONE)) => Outcome::new(PromptResult::Success),
             Some(Some(answer::NO_FACE)) => failure(PromptReason::NoFace),
             Some(Some(answer::TOO_DARK)) => failure(PromptReason::TooDark),
+            Some(Some(answer::NOT_INFRARED)) => failure(PromptReason::NotInfrared),
             _ => failure(PromptReason::None),
         }
     }
@@ -246,13 +288,14 @@ const fn failure(reason: PromptReason) -> Outcome {
 }
 
 /// What Howdy's exit code `code` means for a test: 0 a match, 11 no match in time, 13 only dark
-/// pictures in time (Howdy 2.6.1's compare script), 12 aborted; anything else, a missing model
-/// (10) included, is a failure with no reason.
+/// pictures in time (Howdy 2.6.1's compare script), 12 aborted, 22 the helper's "not an infrared
+/// camera"; anything else, a missing model (10) included, is a failure with no reason.
 const fn test_outcome(code: u8) -> Outcome {
     match code {
         0 => Outcome::new(PromptResult::Success),
         11 => failure(PromptReason::NotRecognised),
         13 => failure(PromptReason::TooDark),
+        answer::NOT_INFRARED => failure(PromptReason::NotInfrared),
         12 => Outcome::new(PromptResult::Cancelled),
         _ => failure(PromptReason::None),
     }
@@ -268,7 +311,8 @@ impl Method for FaceMethod {
     }
 
     fn run(&mut self, cancel: &Cancel) -> MethodEnd {
-        match ask(&self.socket, "check", &self.username, cancel) {
+        let line = line_of("check", &self.username, self.infrared);
+        match ask(&self.socket, &line, cancel) {
             Some(Some(code)) => {
                 // For the journal: Howdy's exit code as the helper reported it.
                 eprintln!("linuxhello-agent: face: the face helper answered {code}");
@@ -283,7 +327,9 @@ impl Method for FaceMethod {
     }
 }
 
-/// What an answer of the helper, Howdy's exit code, means.
+/// What an answer of the helper, Howdy's exit code, means. The helper's 22, "not an infrared
+/// camera", is unavailable like every other code not named here: the face cannot count, and the
+/// other methods go on.
 fn end_of(code: u8) -> MethodEnd {
     match code {
         0 => MethodEnd::Success,

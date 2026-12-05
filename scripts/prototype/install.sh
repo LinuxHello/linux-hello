@@ -233,6 +233,7 @@ if [[ $lock == yes ]]; then
   lock_screen_prepare_kde || die "no PAM service kde to add Linux Hello to"
   add_to_pam /etc/pam.d/kde unlock
   lock_screen_block_kde_services "$root/crates/pam-linuxhello/pam.d/kde-unavailable"
+  lock_screen_show_prompt
 fi
 if [[ $console == yes ]]; then add_to_pam /etc/pam.d/login login; fi
 # greetd's PAM file includes login on Ubuntu; then the line goes there, once, as for --console.

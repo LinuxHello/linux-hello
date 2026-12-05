@@ -153,7 +153,7 @@ The columns *Actor*, *Entry point* and *Asset* use the ids above. *Answered by* 
 | T12 | **Stale unlock.** An unlock outlives its timeout or the screen lock | M4 | Agent | A6 | P-15 |
 | T13 | **Reset abuse.** The account password unlocks keys, or a reset runs without authentication | M1, M2, M4 | Agent API, `linuxhello-ctl` | A1, A2 | P-17, P-18, P-19 |
 | T14 | **PIN change loses keys.** Changing the PIN re-creates the root key, or leaves the old PIN working | U1 | Agent API | A1, A2 | P-16 |
-| T15 | **Parser exploit.** A malformed CTAP/CBOR request, KeePassXC message, D-Bus message or policy file | M2, M3, M6 | Every parser | All | P-22, P-23; the policy parser is **implemented** (fuzz target `policy_parse`); no `unsafe` outside two audited modules is **implemented** |
+| T15 | **Parser exploit.** A malformed CTAP/CBOR request, KeePassXC message, D-Bus message or policy file | M2, M3, M6 | Every parser | All | P-22, P-23; the policy parser is **implemented** (fuzz target `policy_parse`); no `unsafe` outside three audited modules (the PAM entry points, the Agent Link's cxx-qt bridge and the face helper's camera query) is **implemented** |
 | T16 | **Process snooping.** Another process reads the Agent's or a provider's memory, or opens the TPM | M2 | The kernel's process interfaces | A1, A2, A4 | P-25 |
 | T17 | **Exfiltration over the network.** A compromised daemon sends material out | M2, M6 | Sockets | All | P-26 |
 | T18 | **Unconfined daemon.** A daemon runs without its AppArmor profile | M2 | Start-up | All | P-24 |

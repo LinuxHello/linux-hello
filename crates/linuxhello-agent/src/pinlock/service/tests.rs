@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+use std::sync::{Arc, Mutex};
+
 use super::*;
+use crate::pinlock::Record;
 use crate::policy::load;
 
 /// Two wrong PINs start a lockout of ten minutes, never above a day.
@@ -103,6 +106,67 @@ fn the_writer_does_not_block_the_caller() {
         started.elapsed() < Duration::from_millis(100),
         "the callers waited {:?} for the disk",
         started.elapsed()
+    );
+}
+
+/// A service whose saver takes `delay` and keeps every saved list of records in the returned list.
+fn recording(delay: Duration) -> (PinLockService, Arc<Mutex<Vec<Vec<Record>>>>) {
+    let saved: Arc<Mutex<Vec<Vec<Record>>>> = Arc::default();
+    let into = Arc::clone(&saved);
+    let saver: Saver = Box::new(move |lock| {
+        std::thread::sleep(delay);
+        into.lock().unwrap().push(lock.records());
+        Ok(())
+    });
+    let service = PinLockService::with_saver(State::Trusted(PinLock::new(5, 600, 86_400)), saver);
+    (service, saved)
+}
+
+#[test]
+fn a_stop_writes_the_count_that_was_not_saved_yet() {
+    let (service, saved) = recording(Duration::from_millis(200));
+    service.record_failure(1000, 1_000).unwrap();
+    service.record_failure(1001, 1_000).unwrap();
+    // The writer is still busy with the first save when the stop comes.
+    service.stop();
+    let mut expected = PinLock::new(5, 600, 86_400);
+    expected.record_failure(1000, 1_000);
+    expected.record_failure(1001, 1_000);
+    assert_eq!(
+        saved.lock().unwrap().last(),
+        Some(&expected.records()),
+        "the newest count is on disk when stop returns"
+    );
+}
+
+#[test]
+fn after_a_stop_no_attempt_changes_the_count() {
+    let (service, saved) = recording(Duration::ZERO);
+    let service = Arc::new(service);
+    service.record_failure(1000, 1_000).unwrap();
+    service.stop();
+    let written = saved.lock().unwrap().len();
+    let (done, finished) = std::sync::mpsc::channel();
+    for call in 0..3 {
+        let service = Arc::clone(&service);
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let answer = match call {
+                0 => service.record_failure(1000, 1_000).map(|_| ()),
+                1 => service.record_pin_success(1000),
+                _ => service.check(1000, 1_000),
+            };
+            let _ = done.send(answer);
+        });
+    }
+    assert!(
+        finished.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a call went through after the stop"
+    );
+    assert_eq!(
+        saved.lock().unwrap().len(),
+        written,
+        "nothing was saved after the stop"
     );
 }
 

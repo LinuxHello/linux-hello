@@ -75,6 +75,7 @@ fn a_response_survives_encoding_and_a_bad_one_is_refused() {
     let with_blobs = Response {
         status: STATUS_OK,
         blobs: Some(blobs()),
+        macs: Vec::new(),
     };
     let decoded = decode_response(&encode_response(&with_blobs).unwrap()).unwrap();
     assert_eq!(decoded.status, STATUS_OK);
@@ -183,6 +184,18 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
             old: auth(3),
             new: auth(4),
         },
+        Request::HistoryMacs {
+            blobs: blobs(),
+            auth: auth(5),
+            key: Some(blobs()),
+            inputs: vec![auth(6), auth(7)],
+        },
+        Request::HistoryMacs {
+            blobs: blobs(),
+            auth: auth(5),
+            key: None,
+            inputs: vec![auth(6)],
+        },
     ] {
         let reserved = request_length(&request);
         let body = encode_request(&request).unwrap();
@@ -190,4 +203,86 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
         assert_eq!(body.len(), reserved);
         assert_eq!(body.capacity(), reserved);
     }
+}
+
+/// A history request with `key` and `inputs`.
+fn history(key: Option<Blobs>, inputs: Vec<Auth>) -> Request {
+    Request::HistoryMacs {
+        blobs: blobs(),
+        auth: auth(9),
+        key,
+        inputs,
+    }
+}
+
+#[test]
+fn a_history_request_and_its_answer_survive_the_wire() {
+    for key in [None, Some(blobs())] {
+        match roundtrip(&history(key.clone(), vec![auth(1), auth(2)])) {
+            Request::HistoryMacs {
+                blobs: b,
+                auth: a,
+                key: k,
+                inputs,
+            } => {
+                assert_eq!(b, blobs());
+                assert_eq!(*a, [9; AUTH_BYTES]);
+                assert_eq!(k, key);
+                let inputs: Vec<[u8; AUTH_BYTES]> = inputs.iter().map(|i| **i).collect();
+                assert_eq!(inputs, vec![[1; AUTH_BYTES], [2; AUTH_BYTES]]);
+            }
+            _ => panic!("another request"),
+        }
+    }
+    let answer = Response {
+        status: STATUS_OK,
+        blobs: Some(blobs()),
+        macs: vec![[3; AUTH_BYTES], [4; AUTH_BYTES]],
+    };
+    let decoded = decode_response(&encode_response(&answer).unwrap()).unwrap();
+    assert_eq!(decoded.status, STATUS_OK);
+    assert_eq!(decoded.blobs, Some(blobs()));
+    assert_eq!(decoded.macs, answer.macs);
+    // Hashes without a key are not an answer anyone sends.
+    let orphan = Response {
+        status: STATUS_OK,
+        blobs: None,
+        macs: vec![[3; AUTH_BYTES]],
+    };
+    assert!(encode_response(&orphan).is_none());
+}
+
+#[test]
+fn a_history_request_with_no_input_or_more_than_two_is_refused() {
+    assert!(encode_request(&history(None, Vec::new())).is_none());
+    assert!(encode_request(&history(None, vec![auth(1), auth(2), auth(3)])).is_none());
+    // Built by hand, as a client that ignores the limit would send it.
+    let two = encode_request(&history(None, vec![auth(1), auth(2)])).unwrap();
+    let count_at = two.len() - 2 * (2 + AUTH_BYTES) - 1;
+    assert_eq!(two[count_at], 2);
+    for count in [0_u8, 3] {
+        let mut bad = two.to_vec();
+        bad[count_at] = count;
+        if count == 3 {
+            bad.extend_from_slice(&[0, 32]);
+            bad.extend_from_slice(&[1; AUTH_BYTES]);
+        }
+        assert!(decode_request(&bad).is_none(), "{count} inputs");
+    }
+    // A key flag that is neither 0 nor 1, and a cut at every length.
+    let mut flag = two.to_vec();
+    flag[count_at - 1] = 2;
+    assert!(decode_request(&flag).is_none());
+    for length in 0..two.len() {
+        assert!(decode_request(&two[..length]).is_none(), "cut at {length}");
+    }
+    // An answer with three hashes, or a hash of the wrong length.
+    let mut three = vec![STATUS_OK, 0, 1, 7, 0, 1, 8, 3];
+    for _ in 0..3 {
+        three.extend_from_slice(&[0, 32]);
+        three.extend_from_slice(&[1; AUTH_BYTES]);
+    }
+    assert!(decode_response(&three).is_none());
+    let short = [STATUS_OK, 0, 1, 7, 0, 1, 8, 1, 0, 31];
+    assert!(decode_response(&short).is_none());
 }
