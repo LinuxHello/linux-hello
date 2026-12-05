@@ -155,6 +155,9 @@ pub struct Faces {
     pub username_of: Arc<dyn Fn(u32) -> Option<String> + Send + Sync>,
     /// What checks the person's PIN before `EnrolFace` records a face.
     pub verifier: Arc<dyn PinVerifier>,
+    /// Whether the policy of a uid lets only an infrared camera count
+    /// (`methods.face_requires_ir`, #141).
+    pub infrared_required: Arc<dyn Fn(u32) -> bool + Send + Sync>,
 }
 
 impl AgentService {
@@ -1358,7 +1361,8 @@ impl AgentService {
     }
 
     /// Starts one recognition attempt for the caller's own face on a prompt the caller opened for
-    /// itself; the end is `Result` (`success`, or `failure` with `not-recognised` or `too-dark`).
+    /// itself; the end is `Result` (`success`, or `failure` with `not-recognised`, `too-dark` or
+    /// `not-infrared`).
     /// It needs no PIN because it signs nobody in (ADR-0027, point 3,
     /// `a_face_test_signs_nobody_in`). Returns at once.
     async fn test_face(
@@ -1380,7 +1384,8 @@ impl AgentService {
             .map_err(to_bus)?;
         std::thread::spawn(move || {
             let ran = catch_unwind(AssertUnwindSafe(|| {
-                faces.helper.test(&username, &start.stop)
+                let infrared = (faces.infrared_required)(start.opener_uid);
+                faces.helper.test(&username, infrared, &start.stop)
             }));
             let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
             let _ = updates.send(AgentUpdate {
@@ -1397,7 +1402,7 @@ impl AgentService {
     /// Agent first waits for the caller's PIN on the PIN socket and checks it, counted like any
     /// other, and only then asks the face helper to record (`face_enrolment_asks_for_the_pin_first`).
     /// The step `waiting` (look at the camera) is an `EnrolProgress` signal and the end is
-    /// `Result`: `success`, or `failure` with `no-face` or `too-dark`. A new model is added next to
+    /// `Result`: `success`, or `failure` with `no-face`, `too-dark` or `not-infrared`. A new model is added next to
     /// those that exist. Returns at once. Without a PIN set it is `InvalidArgument` (ADR-0027,
     /// points 3 and 4).
     async fn enrol_face(
@@ -1455,7 +1460,11 @@ impl AgentService {
                     generation: start.generation,
                     update: Update::Progress(linuxhello_dbus::EnrolStep::Waiting, 0, 0),
                 });
-                faces.helper.enrol(&username, &start.stop)
+                faces.helper.enrol(
+                    &username,
+                    (faces.infrared_required)(start.opener_uid),
+                    &start.stop,
+                )
             }));
             let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
             let _ = updates.send(AgentUpdate {
