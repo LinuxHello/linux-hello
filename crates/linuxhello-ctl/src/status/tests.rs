@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use super::firmware::{ADVICE, AT_STAKE, NOTHING_AT_STAKE, PIN_RECORD_FILE};
 use crate::ask::Reported;
 use tempfile::TempDir;
 
@@ -591,4 +592,112 @@ fn a_lockout_file_that_cannot_be_trusted_is_reported_as_damaged_not_as_no_lock()
             linuxhello_dbus::status::PIN_LOCK_DAMAGED_SENTENCE
         )
     );
+}
+
+// `doctor --before-firmware-update` (firmware.rs).
+
+/// Two local accounts for the firmware check: anna (1000) and ben (1001).
+const TWO_USERS: &str = "anna:x:1000:1000::/home/anna:/bin/sh\nben:x:1001:1001::/b:/bin/sh\n";
+
+/// Runs `linuxhello-ctl` with `words` on the state directory `users` and returns (exit code,
+/// stdout, stderr).
+fn go_firmware(host: &FakeHost, tree: &Tree, users: &Path, words: &[&str]) -> (u8, String, String) {
+    let args: Vec<String> = words.iter().map(|w| (*w).to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(
+        &args,
+        host,
+        &tree.admin,
+        tree.uid,
+        users,
+        TWO_USERS,
+        &mut out,
+        &mut err,
+    );
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// The words of the check.
+const CHECK: &[&str] = &["doctor", "--before-firmware-update"];
+
+/// Writes a file named `name` in the directory of `uid`.
+fn put_file(tree: &Tree, uid: u32, name: &str) {
+    let dir = tree.users.join(uid.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), b"x = 1\n").unwrap();
+}
+
+#[test]
+fn before_a_firmware_update_doctor_names_each_user_whose_pin_key_the_tpm_holds() {
+    let t = tree();
+    put_file(&t, 1001, PIN_RECORD_FILE);
+    put_file(&t, 1000, PIN_RECORD_FILE);
+    put_file(&t, 1002, "policy.toml");
+    fs::create_dir(t.users.join("not-a-uid")).unwrap();
+    let (code, out, err) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![AT_STAKE, "  uid 1000 (anna)", "  uid 1001 (ben)", ADVICE]
+    );
+    assert!(!out.contains("1002"), "a policy layer alone is no PIN key");
+}
+
+#[test]
+fn before_a_firmware_update_doctor_says_when_no_pin_key_is_at_stake() {
+    let t = tree();
+    put_file(&t, 1000, "policy.toml");
+    let (code, out, _) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    assert_eq!((code, out.trim()), (0, NOTHING_AT_STAKE));
+    let missing = t.users.join("none");
+    let (code, out, _) = go_firmware(&FakeHost::all_ok(), &t, &missing, CHECK);
+    assert_eq!((code, out.trim()), (0, NOTHING_AT_STAKE));
+    assert!(!missing.exists(), "the check creates nothing");
+}
+
+#[test]
+fn before_a_firmware_update_doctor_does_not_say_nothing_is_at_stake_when_it_cannot_read() {
+    if fs::metadata("/proc/self").unwrap().uid() == 0 {
+        return;
+    }
+    let t = tree();
+    put_file(&t, 1000, PIN_RECORD_FILE);
+    fs::set_permissions(&t.users, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, out, err) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    fs::set_permissions(&t.users, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "nothing on stdout: {out}");
+    assert!(err.contains(&t.users.display().to_string()), "{err}");
+}
+
+#[test]
+fn before_a_firmware_update_doctor_asks_no_service_and_writes_nothing() {
+    let t = tree();
+    put_file(&t, 1000, PIN_RECORD_FILE);
+    put_file(&t, 1000, "policy.toml");
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    snapshot(t.tmp.path(), &mut before);
+    let host = FakeHost::all_ok();
+    go_firmware(&host, &t, &t.users, CHECK);
+    snapshot(t.tmp.path(), &mut after);
+    assert_eq!(host.calls(), Vec::<String>::new());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn before_a_firmware_update_doctor_takes_no_other_word() {
+    let t = tree();
+    for words in [
+        &["doctor", "--before-firmware-update", "x"][..],
+        &["doctor", "--before"][..],
+    ] {
+        let (code, out, err) = go_firmware(&FakeHost::all_ok(), &t, &t.users, words);
+        assert_eq!(code, 2, "{words:?}");
+        assert!(out.is_empty() && err.contains("--before-firmware-update"));
+    }
 }

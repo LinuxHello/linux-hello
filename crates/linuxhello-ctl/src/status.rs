@@ -25,10 +25,14 @@
 //! `pin-locked` with the minutes left (`status_for_a_user_whose_pin_is_locked_says_for_how_long`),
 //! `doctor` every locked user (`doctor_names_each_locked_user`), and a file that cannot be trusted
 //! is `pin-lock-damaged`, never a clean result (#215).
+//!
+//! `doctor --before-firmware-update` names the users whose PIN key a cleared TPM would take away,
+//! and what to do before a firmware update (see `firmware`).
 
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
+mod firmware;
 pub mod notify;
 
 use crate::ask;
@@ -40,7 +44,8 @@ use linuxhello_agent::policy::{load, Policy, UserPolicyStore};
 use linuxhello_dbus::status;
 
 /// The usage line printed on every usage error.
-const USAGE: &str = "usage: linuxhello-ctl status [--user <name|uid>] | doctor";
+const USAGE: &str =
+    "usage: linuxhello-ctl status [--user <name|uid>] | doctor [--before-firmware-update]";
 
 /// A path that cannot exist, so that loading "the admin layers alone" finds no user layer.
 const NO_USER_LAYER: &str = "/nonexistent/linuxhello/policy.toml";
@@ -301,7 +306,8 @@ fn conditions_of(policy: &Policy) -> Vec<Condition> {
 /// the state directory `user_root`, resolving user names in `passwd` (the text of `/etc/passwd`).
 ///
 /// Everything printed goes through `out` and `err`. The result is the exit code: 0 done, 1 `doctor`
-/// found a failure, 2 usage error. `status` exits 0 also when it prints conditions: it informs, it
+/// found a failure (or, before a firmware update, could not read the state directory), 2 usage
+/// error. `status` exits 0 also when it prints conditions: it informs, it
 /// does not judge.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -333,7 +339,11 @@ pub fn run(
         }
         ["status"] => own_status(host, admin_dir, admin_owner_uid, user_root, out),
         ["doctor"] => doctor(host, admin_dir, admin_owner_uid, user_root, out),
-        _ => usage(err, "expected: status, status --user <name|uid> or doctor"),
+        ["doctor", "--before-firmware-update"] => firmware::run(user_root, passwd, out, err),
+        _ => usage(
+            err,
+            "expected: status, status --user <name|uid>, doctor or doctor --before-firmware-update",
+        ),
     }
 }
 
