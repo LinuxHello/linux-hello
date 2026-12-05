@@ -96,6 +96,61 @@ for s in $services; do
     'attempt '"$s"' "%s\n" "$pin" >/dev/null'
 done
 
+# Budget (#207, arc42 section 10.2): a screen can show the prompt within 200 ms of PAM starting. A
+# watcher plays the screen: it asks the Agent with WatchPrompts to be told when a prompt starts, and when
+# PromptStarted arrives it subscribes and reads the methods, from GetState or, if none are there yet,
+# from the first MethodsAvailable; then it can draw them. Root opens the prompts here (pamtester runs as
+# root), so the watcher runs as root. The clock starts in the console job, right before pamtester.
+cat > /tmp/watch_prompts.py <<'PY2'
+import sys, time, dbus, dbus.mainloop.glib
+from gi.repository import GLib
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+N, P = "io.github.LinuxHello.Agent1", "/io/github/LinuxHello/Agent1"
+bus = dbus.SystemBus()
+agent = dbus.Interface(bus.get_object(N, P), N)
+loop = GLib.MainLoop()
+seen = {}
+def shown(methods):
+    print("SHOWN %f %s" % (time.time(), " ".join(str(m) for m in methods)), flush=True)
+    loop.quit()
+def started(prompt_id, context):
+    seen["prompt"] = str(prompt_id)
+    agent.Subscribe(prompt_id)
+    methods = agent.GetState(prompt_id)[0]
+    if methods:
+        shown(methods)
+def methods_available(prompt_id, methods):
+    if str(prompt_id) == seen.get("prompt") and methods:
+        shown(methods)
+bus.add_signal_receiver(started, signal_name="PromptStarted", dbus_interface=N, path=P)
+bus.add_signal_receiver(methods_available, signal_name="MethodsAvailable", dbus_interface=N, path=P)
+agent.WatchPrompts()
+print("READY", flush=True)
+GLib.timeout_add_seconds(60, loop.quit)
+loop.run()
+PY2
+sudo chmod 644 /tmp/watch_prompts.py
+budget_prompt_shown() { # service: the right PIN, timed from PAM's start to the methods a screen can show
+  local service=$1 started shown
+  sudo rm -f /tmp/watch.out /tmp/pam.start
+  (sudo python3 /tmp/watch_prompts.py > /tmp/watch.out 2>&1 &)
+  for _ in $(seq 50); do grep -q READY /tmp/watch.out 2>/dev/null && break; sleep 0.1; done
+  grep -q READY /tmp/watch.out || { cat /tmp/watch.out; return 1; }
+  printf "%s\n" "$pin" | console_run "date +%s.%N > /tmp/pam.start; timeout 90 pamtester $service $user authenticate" >/dev/null
+  for _ in $(seq 50); do grep -q SHOWN /tmp/watch.out && break; sleep 0.1; done
+  started=$(sudo cat /tmp/pam.start 2>/dev/null); shown=$(sed -n 's/^SHOWN \([0-9.]*\) .*/\1/p' /tmp/watch.out)
+  [[ -n "$started" && -n "$shown" ]] || { echo "no prompt seen: $(cat /tmp/watch.out)"; return 1; }
+  local ms rc=0
+  ms=$(python3 -c "print(round(($shown - $started) * 1000))")
+  (( ms >= 0 && ms <= 200 )) || rc=1
+  printf 'PAM start to prompt shown %s ms (budget 200 ms), methods: %s\n' "$ms" "$(sed -n 's/^SHOWN [0-9.]* //p' /tmp/watch.out)" > /tmp/budget.figure
+  cat /tmp/budget.figure; return $rc
+}
+for s in $services; do
+  check "${s}_a_screen_can_show_the_prompt_within_200_ms_of_pam_starting" "budget_prompt_shown $s"
+  sed 's/^/     /' /tmp/budget.figure 2>/dev/null
+done
+
 # An Agent that hangs: the process is stopped (SIGSTOP), so the bus takes the call and nobody
 # answers. The module's call deadline is 2 s (ADR-0023).
 sudo systemctl kill -s STOP linuxhello-agent
