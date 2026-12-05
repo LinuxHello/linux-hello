@@ -84,6 +84,7 @@ for _ in range(50):
         time.sleep(0.2)
 else:
     sys.exit(1)
+open("/tmp/vscan.at", "w").write("%f\n" % time.time())
 s.sendall(("SCAN %s\n" % name).encode()); time.sleep(0.3); s.close()
 PY
 chmod 644 /tmp/vscan.py
@@ -99,19 +100,25 @@ for a in ["vmtest", "tty5", sys.argv[3] if len(sys.argv) > 3 else "fp%f" % time.
 prompt = d.hexdigest()
 agent = dbus.Interface(dbus.SystemBus().get_object(N, P), N)
 agent.OpenPrompt(prompt, dbus.Int64(int(sys.argv[1])))
-agent.Authenticate(prompt, "login")
 cancel_after = float(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] != "-" else None
 start = time.time()
+agent.Authenticate(prompt, "login")
 while time.time() - start < 20:
     state = agent.GetState(prompt)
     if str(state[3]):
+        now = time.time()
         print("RESULT", str(state[3]), repr(str(state[4])), flush=True)
+        # When the result was seen (clock of this machine), how long after Authenticate, and which
+        # methods the Agent offered: the budget checks read these lines.
+        print("AT %f" % now, flush=True)
+        print("ELAPSED %.3f" % (now - start), flush=True)
+        print("METHODS", " ".join(str(m) for m in state[0]) or "-", flush=True)
         break
     if cancel_after is not None and time.time() - start > cancel_after:
         agent.ClosePrompt(prompt)
         print("CANCELLED", flush=True)
         break
-    time.sleep(0.1)
+    time.sleep(0.02)
 else:
     print("NORESULT", flush=True)
 PY
@@ -138,18 +145,63 @@ sudo -u lh busctl --system call $N /io/github/LinuxHello/Agent1 $N SetUserPolicy
 
 check "a_matching_finger_signs_in" '(sudo python3 /tmp/vscan.py lh-finger 2.5 &) ; sudo -u lh python3 /tmp/auth_flow.py $LHUID - | grep -q "^RESULT success"'
 sleep 1
+
+# Budget (#208, arc42 section 10.2): a matching finger is answered within one second of the touch. The
+# touch is the moment the virtual device is sent its scan; the answer is the moment the client sees the
+# Agent's success. What PAM adds after that is not in this figure.
+budget_touch_to_success() {
+  sudo rm -f /tmp/vscan.at
+  (sudo python3 /tmp/vscan.py lh-finger 2.5 &)
+  local out at touched
+  out=$(sudo -u lh python3 /tmp/auth_flow.py "$LHUID" -)
+  grep -q "^RESULT success" <<<"$out" || { echo "no success: $out"; return 1; }
+  at=$(sed -n 's/^AT //p' <<<"$out"); touched=$(cat /tmp/vscan.at)
+  python3 -c "import sys; d=$at-$touched; print('touch to success %.3f s (budget 1 s)' % d); sys.exit(0 if 0 <= d <= 1.0 else 1)" > /tmp/budget.figure; local rc=$?; cat /tmp/budget.figure; return $rc
+}
+check "a_matching_finger_is_answered_within_one_second_of_the_touch" 'budget_touch_to_success'
+sed 's/^/     /' /tmp/budget.figure 2>/dev/null
+sleep 1
 check "a_finger_that_does_not_match_is_a_failure_with_a_reason" '(sudo python3 /tmp/vscan.py somebody-else 2.5 &) ; sudo -u lh python3 /tmp/auth_flow.py $LHUID - | grep -q "RESULT failure .not-recognised"'
 sleep 1
 check "a_cancel_ends_the_wait_and_frees_the_reader" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID 2 | grep -q "^CANCELLED"; sleep 1; (sudo python3 /tmp/vscan.py lh-finger 2.5 &) ; sudo -u lh python3 /tmp/auth_flow.py $LHUID - | grep -q "^RESULT success"'
 
-# What polkit says about the real actions, for the Agent's user and for another user.
-AGENT_PID=$(systemctl show -p MainPID --value linuxhello-agent)
+# What polkit says about the real actions, for the Agent and for other programs. fprintd asks polkit about
+# its caller by bus name, and only then does polkit fill in the caller's systemd unit and its
+# no_new_privileges flag, which the rule needs (#372). pkcheck --process names the caller by process id
+# and gets no unit, so it would be refused even for the Agent: the Agent is asked about by bus name here,
+# as fprintd asks.
+cat > /tmp/pkbus.py <<'PY2'
+import sys, dbus
+bus = dbus.SystemBus()
+owner = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus").GetNameOwner(sys.argv[1], dbus_interface="org.freedesktop.DBus")
+auth = dbus.Interface(bus.get_object("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority"), "org.freedesktop.PolicyKit1.Authority")
+ok = auth.CheckAuthorization(("system-bus-name", {"name": owner}), sys.argv[2], {}, 0, "")[0]
+print(sys.argv[2], "yes" if ok else "no")
+sys.exit(0 if ok else 1)
+PY2
 for action in net.reactivated.fprint.device.verify net.reactivated.fprint.device.setusername; do
-  check "polkit_lets_the_agent_use_$action" 'sudo -u linuxhello pkcheck --action-id '$action' --process $AGENT_PID'
+  check "polkit_lets_the_agent_use_$action" 'sudo python3 /tmp/pkbus.py '$N' '$action
 done
 check "polkit_does_not_let_another_user_pick_whose_finger_is_checked" '! sudo -u lh pkcheck --action-id net.reactivated.fprint.device.setusername --process $$'
 # The Agent's user outside the Agent's unit, as a helper of its own would be (R-30, #372).
 check "polkit_does_not_let_the_agents_user_outside_its_unit_pick_a_finger" "! sudo -u linuxhello sh -c 'pkcheck --action-id net.reactivated.fprint.device.setusername --process \$\$'"
+
+# Budget (#211, arc42 section 10.2): with fprintd absent the fingerprint is not offered, and the attempt
+# does not wait for it. fprintd is stopped and masked, so that D-Bus cannot start it; the bus then answers
+# at once that the service cannot be started, as on a machine without fprintd. No PIN is set here, so with
+# the fingerprint gone no method can run and the Agent ends the attempt; the figure is how long it took.
+sudo systemctl mask --runtime --now fprintd >/dev/null 2>&1
+budget_without_fprintd() {
+  local out elapsed
+  out=$(sudo -u lh python3 /tmp/auth_flow.py "$LHUID" -)
+  grep -q "^RESULT " <<<"$out" || { echo "no result: $out"; return 1; }
+  grep -q "^METHODS .*fingerprint" <<<"$out" && { echo "fingerprint offered: $out"; return 1; }
+  elapsed=$(sed -n 's/^ELAPSED //p' <<<"$out")
+  python3 -c "import sys; print('Authenticate to result without fprintd %.3f s (budget 0.2 s)' % $elapsed); sys.exit(0 if $elapsed <= 0.2 else 1)" > /tmp/budget.figure; local rc=$?; cat /tmp/budget.figure; return $rc
+}
+check "without_fprintd_the_fingerprint_is_not_offered_and_nothing_waits_for_it" 'budget_without_fprintd'
+sed 's/^/     /' /tmp/budget.figure 2>/dev/null
+sudo systemctl unmask --runtime fprintd >/dev/null 2>&1
 
 check "the_profile_denied_nothing_the_real_service_needed" '! sudo journalctl -k --no-pager --since "@$T0" 2>/dev/null | grep -E "apparmor=\"DENIED\".*linuxhello-agent" | head -3 | grep .'
 
