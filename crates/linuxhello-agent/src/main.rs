@@ -176,6 +176,28 @@ fn serve_pin_socket(inbox: Arc<PinInbox>) -> Option<Arc<PinSocket>> {
     }
 }
 
+/// On `SIGTERM` (systemd stops the unit) or `SIGINT` (a terminal), saves the count of wrong PINs
+/// that is still pending and exits with success, instead of ending at once and losing that count
+/// (`PinLockService::stop`). When the handler cannot be installed, the Agent says so and runs on:
+/// a stop then ends it at once, as it did before the handler existed.
+fn stop_on_signal(lock: Arc<PinLockService>) {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("linuxhello-agent: cannot catch SIGTERM, a stop may lose a pending count of wrong PINs: {error}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            eprintln!("linuxhello-agent: stopping on signal {signal}");
+            lock.stop();
+            std::process::exit(0);
+        }
+    });
+}
+
 /// Connects to the system bus, claims the Agent's name and serves until the process is stopped.
 ///
 /// # Errors
@@ -184,6 +206,7 @@ fn serve_pin_socket(inbox: Arc<PinInbox>) -> Option<Arc<PinSocket>> {
 async fn run() -> zbus::Result<()> {
     let inbox = Arc::new(PinInbox::default());
     let lock = Arc::new(pin_lock());
+    stop_on_signal(Arc::clone(&lock));
     if !lock.tpm_limit_known() {
         cap_when_the_tpm_answers(Arc::clone(&lock));
     }
