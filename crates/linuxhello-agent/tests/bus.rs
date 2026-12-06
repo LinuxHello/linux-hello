@@ -216,10 +216,14 @@ fn the_interface_is_the_one_registered_in_adr_0012() {
 }
 
 #[test]
-fn user_policy_is_set_and_read_over_the_bus() {
+fn user_policy_is_read_over_the_bus_and_bad_text_is_refused_at_the_call() {
     let daemon = Daemon::start();
     let tmp = private_tempdir();
     let store = UserPolicyStore::new(tmp.path());
+    let tighter = "[methods]\nbiometrics_allowed = false\n";
+    // A change over the bus needs the PIN (ADR-0018, amendment of 2026-12-06): the layer is
+    // stored beside the Agent, through the same store.
+    store.set(my_uid(), tighter).expect("store the layer");
     run(async {
         let _service = serve_with(
             Builder::address(daemon.address.as_str()),
@@ -229,18 +233,14 @@ fn user_policy_is_set_and_read_over_the_bus() {
         .await
         .expect("serve the Agent");
         let client = connect(&daemon).await;
-        let tighter = "[methods]\nbiometrics_allowed = false\n";
 
-        call(&client, "SetUserPolicy", &tighter.to_string())
-            .await
-            .expect("set policy");
         let policy_msg = call(&client, "GetUserPolicy", &())
             .await
             .expect("get policy");
         let policy: String = policy_msg.body().deserialize().expect("the policy");
         assert_eq!(policy, tighter);
 
-        let bad = call(&client, "SetUserPolicy", &"invalid = toml".to_string()).await;
+        let bad = call(&client, "SetUserPolicy", &(pid("p1"), "invalid = toml")).await;
         assert!(is_error(&bad, "io.github.LinuxHello.Error.InvalidPolicy"));
         let policy_msg = call(&client, "GetUserPolicy", &())
             .await
@@ -719,6 +719,10 @@ fn every_error_has_a_fixed_name_and_text() {
 fn invalid_user_policy_names_the_offending_key() {
     let daemon = Daemon::start();
     let tmp = private_tempdir();
+    let tighter = "[methods]\nbiometrics_allowed = false\n";
+    UserPolicyStore::new(tmp.path())
+        .set(my_uid(), tighter)
+        .expect("store the layer");
     run(async {
         let _service = serve_with(
             Builder::address(daemon.address.as_str()),
@@ -728,13 +732,9 @@ fn invalid_user_policy_names_the_offending_key() {
         .await
         .expect("serve the Agent");
         let client = connect(&daemon).await;
-        let tighter = "[methods]\nbiometrics_allowed = false\n";
-        call(&client, "SetUserPolicy", &tighter.to_string())
-            .await
-            .expect("set policy");
 
         let typo = "[methods]\nbiometrics_alowed = false\n";
-        let refused = call(&client, "SetUserPolicy", &typo.to_string()).await;
+        let refused = call(&client, "SetUserPolicy", &(pid("p1"), typo)).await;
         assert!(
             is_error(&refused, &format!("{ERROR_PREFIX}InvalidPolicy")),
             "{refused:?}"
@@ -749,9 +749,6 @@ fn invalid_user_policy_names_the_offending_key() {
             .deserialize()
             .expect("the policy");
         assert_eq!(kept, tighter, "the refused text changed the stored layer");
-        call(&client, "SetUserPolicy", &tighter.to_string())
-            .await
-            .expect("valid text is accepted afterwards");
     });
 }
 
@@ -760,6 +757,9 @@ fn the_policy_readers_answer_over_the_bus() {
     let daemon = Daemon::start();
     let tmp = private_tempdir();
     let store = UserPolicyStore::new(tmp.path());
+    store
+        .set(my_uid(), "[methods]\nbiometrics_allowed = false\n")
+        .expect("store the layer");
     run(async {
         let _service = serve_with(
             Builder::address(daemon.address.as_str()),
@@ -769,13 +769,6 @@ fn the_policy_readers_answer_over_the_bus() {
         .await
         .expect("serve the Agent");
         let client = connect(&daemon).await;
-        call(
-            &client,
-            "SetUserPolicy",
-            &"[methods]\nbiometrics_allowed = false\n".to_string(),
-        )
-        .await
-        .expect("set policy");
 
         let reply = call(&client, "GetEffectivePolicy", &())
             .await

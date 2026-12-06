@@ -45,7 +45,8 @@ use crate::methods::pin::{KeyProbe, PinInbox, PinVerifier};
 use crate::orchestrator::{Method, Orchestrator, Reporter};
 use crate::pinlock::service::{wall_clock_seconds, PinLockService};
 use crate::pinsocket::{PinSocket, PinTarget};
-use crate::policy::user_store::UserPolicyStore;
+use crate::policy::schema::parse_layer;
+use crate::policy::user_store::{UserPolicyStore, MAX_POLICY_BYTES};
 use crate::state::{Config, Outcome, Update};
 
 pub mod credentials;
@@ -101,8 +102,9 @@ impl Reporter for ChannelReporter {
 
 /// The Agent's state API as a D-Bus object.
 pub struct AgentService {
-    /// The request layer that decides every call.
-    api: Mutex<Api>,
+    /// The request layer that decides every call. Shared with the job of `SetUserPolicy`, which
+    /// stores the layer only after the PIN was checked on a thread of its own.
+    api: Arc<Mutex<Api>>,
     /// When the service was made: the origin of the time the store's prompts are aged by.
     started: Instant,
     /// The PIN socket that `ExpectPin` announces a PIN to, when the Agent has one.
@@ -111,6 +113,9 @@ pub struct AgentService {
     pin_change: Option<PinChange>,
     /// The PIN lock, which `ChangePin` counts a wrong current PIN in.
     lock: Option<Arc<PinLockService>>,
+    /// What checks the caller's PIN before `SetUserPolicy` stores a layer; without it
+    /// `SetUserPolicy` is `Unavailable`.
+    pin_verifier: Option<Arc<dyn PinVerifier>>,
     /// Makes the methods that an authentication runs, for the user being authenticated.
     methods: MethodFactory,
     /// How long an authentication may take before it fails with `timeout`.
@@ -164,11 +169,12 @@ impl AgentService {
     /// A service over an empty state store with the given settings.
     pub fn new(config: Config) -> Self {
         Self {
-            api: Mutex::new(Api::new(config)),
+            api: Arc::new(Mutex::new(Api::new(config))),
             started: Instant::now(),
             pin_socket: None,
             pin_change: None,
             lock: None,
+            pin_verifier: None,
             methods: Arc::new(|_, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
@@ -254,15 +260,16 @@ impl AgentService {
         audit: Audit,
     ) -> Self {
         Self {
-            api: Mutex::new(
+            api: Arc::new(Mutex::new(
                 Api::new(config)
                     .with_user_policy_store(user_policies)
                     .with_audit(audit),
-            ),
+            )),
             started: Instant::now(),
             pin_socket: None,
             pin_change: None,
             lock: None,
+            pin_verifier: None,
             methods: Arc::new(|_, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
@@ -279,12 +286,7 @@ impl AgentService {
     pub fn with_pin_lock(self, pin_lock: Option<Arc<PinLockService>>) -> Self {
         Self {
             lock: pin_lock.clone(),
-            api: Mutex::new(
-                self.api
-                    .into_inner()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .with_shared_pin_lock(pin_lock),
-            ),
+            api: rebuilt(self.api, |api| api.with_shared_pin_lock(pin_lock)),
             ..self
         }
     }
@@ -487,6 +489,21 @@ pub struct Extras {
     /// What tells where the caller of a `sudo` or `session` prompt is; without it no caller is
     /// asked about, which only a test does.
     pub session_probe: Option<Arc<dyn SessionProbe>>,
+    /// What checks the caller's PIN before `SetUserPolicy` stores a layer (ADR-0018, amendment
+    /// of 2026-12-06); without it `SetUserPolicy` is `Unavailable`.
+    pub pin_verifier: Option<Arc<dyn PinVerifier>>,
+}
+
+/// The request layer `api` rebuilt by `build`, which takes it by value. Only a service that is
+/// being put together calls this, before anything else holds `api`; should another holder exist,
+/// `api` is returned as it is.
+fn rebuilt(api: Arc<Mutex<Api>>, build: impl FnOnce(Api) -> Api) -> Arc<Mutex<Api>> {
+    match Arc::try_unwrap(api) {
+        Ok(api) => Arc::new(Mutex::new(build(
+            api.into_inner().unwrap_or_else(PoisonError::into_inner),
+        ))),
+        Err(shared) => shared,
+    }
 }
 
 /// Serves the Agent's state API with everything in `extras`, and the thread that applies the
@@ -510,13 +527,8 @@ pub async fn serve_with_extras(
     service.faces = extras.faces;
     service.polkit = extras.polkit;
     service.session_probe = extras.session_probe;
-    service.api = Mutex::new(
-        service
-            .api
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .with_key_probe(extras.key_probe),
-    );
+    service.pin_verifier = extras.pin_verifier;
+    service.api = rebuilt(service.api, |api| api.with_key_probe(extras.key_probe));
     if let Some(methods) = extras.methods {
         service.methods = methods;
     }
@@ -1554,15 +1566,95 @@ impl AgentService {
             .map_err(to_bus)
     }
 
-    /// Replaces the caller's user policy with the provided TOML text.
+    /// Replaces the caller's user policy layer with `text`, or removes it when `text` is empty, on
+    /// a prompt the caller opened for itself, and only after the caller's PIN, sent on the PIN
+    /// socket for that prompt, was checked (ADR-0018, amendment of 2026-12-06;
+    /// `user_policy_change_without_fresh_verification_is_refused`). A text that is too large or
+    /// that the schema refuses is refused at the call, before any PIN is asked
+    /// (`a_policy_text_the_schema_refuses_is_refused_before_any_pin`). The call then makes the
+    /// checks `ChangePin` makes and returns at once; the end is the prompt's `Result`: `success`
+    /// once the layer is stored, otherwise the outcome of the PIN check, or `failure` when the
+    /// store refuses the text (`a_policy_that_leaves_a_context_unusable_ends_in_failure_after_the_pin`).
     async fn set_user_policy(
         &self,
+        prompt_id: &str,
         text: &str,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), AgentError> {
+        self.tick(connection).await;
         let caller = caller_of(connection, header.sender(), &self.callers).await;
-        self.api().set_user_policy(caller, text).map_err(to_bus)
+        // The text first, so that a typing mistake costs no PIN entry.
+        if text.len() > MAX_POLICY_BYTES {
+            return Err(to_bus(ApiError::InvalidArgument));
+        }
+        if !text.is_empty() {
+            parse_layer(text).map_err(|message| to_bus(ApiError::InvalidPolicy(message)))?;
+        }
+        let (Some(pin_change), Some(lock), Some(updates), Some(verifier)) = (
+            self.pin_change.clone(),
+            self.lock.clone(),
+            self.updates.clone(),
+            self.pin_verifier.clone(),
+        ) else {
+            return Err(to_bus(ApiError::Unavailable));
+        };
+        let has_pin = caller
+            .uid
+            .is_some_and(|uid| pin_change.enrolment.has_pin(uid));
+        // The same checks as `ChangePin`: the caller's own prompt, a PIN set, one job at a time.
+        let start = {
+            let mut api = self.api();
+            let start = api
+                .begin_pin_change(caller, prompt_id, true, has_pin)
+                .map_err(to_bus)?;
+            api.set_job_action(start.opener_uid, &start.prompt, Action::PolicyChange);
+            start
+        };
+        // Registered before the call returns, so that a PIN sent right after it is not lost. It
+        // waits for the PINs announced for this prompt and for no other (P-46).
+        let Some(wait) = pin_change.inbox.wait_for_prompt(PinTarget {
+            opener: start.opener_uid,
+            prompt: start.prompt.clone(),
+        }) else {
+            return Err(self.end_unwaited(&start.prompt, start.opener_uid));
+        };
+        let api = Arc::clone(&self.api);
+        let text = text.to_string();
+        let (prompt, opener) = (start.prompt.clone(), start.opener_uid);
+        self.spawn_job(&prompt, opener, move || {
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let check = CheckJob {
+                    subject: start.subject,
+                    wait: PIN_WAIT,
+                    lock: &lock,
+                    verifier: &*verifier,
+                    clock: wall_clock_seconds,
+                };
+                if let Err(outcome) = run_check(&check, &wait, &start.stop) {
+                    return outcome;
+                }
+                drop(wait);
+                // The shared request layer is held only for the write.
+                let stored = api
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_user_policy(caller, &text);
+                Outcome::new(if stored.is_ok() {
+                    PromptResult::Success
+                } else {
+                    PromptResult::Failure
+                })
+            }));
+            // Whatever went wrong, the prompt must not stay "running" for ever.
+            let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
+            let _ = updates.send(AgentUpdate {
+                uid: start.opener_uid,
+                prompt: start.prompt,
+                generation: start.generation,
+                update: Update::Result(outcome),
+            });
+        })
     }
 }
 

@@ -222,10 +222,12 @@ fn reset_deletes_what_adr_0003_says_and_nothing_else() {
     run(async {
         let world = agent_with(Some(Says::Yes)).await;
         let client = connect(&world.daemon).await;
-        let policy = "[methods]\nbiometrics_allowed = false\n".to_string();
-        call(&client, "SetUserPolicy", &policy)
-            .await
-            .expect("set policy");
+        let policy = "[methods]\nbiometrics_allowed = false\n";
+        // A change over the bus needs the PIN (ADR-0018, amendment of 2026-12-06): the layer is
+        // stored beside the Agent, through the same store.
+        UserPolicyStore::new(world._dir.path().join("users"))
+            .set(my_uid(), policy)
+            .expect("store the layer");
         assert_eq!(reset(&client).await.0, "success");
         // The PIN record and its key are gone.
         assert!(!world.records.has_pin(my_uid()));

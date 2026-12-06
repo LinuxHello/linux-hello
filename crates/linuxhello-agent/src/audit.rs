@@ -84,6 +84,9 @@ pub enum Action {
     FaceEnrolment,
     /// The settings page's face test: one recognition attempt that signs nobody in.
     FaceTest,
+    /// A change or removal of the user's policy layer, after the user's PIN (ADR-0018, amendment
+    /// of 2026-12-06; `a_policy_change_is_recorded_with_its_own_word`).
+    PolicyChange,
 }
 
 impl Action {
@@ -97,6 +100,7 @@ impl Action {
             Self::Enrolment => "enrolment",
             Self::FaceEnrolment => "face_enrolment",
             Self::FaceTest => "face_test",
+            Self::PolicyChange => "policy_change",
         }
     }
 
@@ -110,6 +114,7 @@ impl Action {
             Self::Enrolment => "fingerprint enrolment ended",
             Self::FaceEnrolment => "face enrolment ended",
             Self::FaceTest => "face test ended",
+            Self::PolicyChange => "policy change ended",
         }
     }
 }
@@ -649,5 +654,19 @@ mod tests {
         let audit = Audit::new(Box::new(recorder.clone()));
         audit.record(Event::denied(None));
         assert_eq!(*recorder.0.lock().unwrap(), vec![Event::denied(None)]);
+    }
+
+    #[test]
+    fn a_policy_change_is_recorded_with_its_own_word() {
+        let event = Event::job_ended(1000, Action::PolicyChange, PromptResult::Success);
+        let fields = event.fields();
+        assert!(
+            fields.iter().any(|(_, value)| value == "policy_change"),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|(_, value)| value == "pin_change"),
+            "{fields:?}"
+        );
     }
 }
