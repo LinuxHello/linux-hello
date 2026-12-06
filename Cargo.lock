@@ -935,8 +935,7 @@ dependencies = [
 [[package]]
 name = "tss-esapi"
 version = "7.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f10b25a84912b894d0e6d68f4a3771c923e9c44ddaaed7920cde92ed28aa84e"
+source = "git+https://github.com/atterdag/rust-tss-esapi?rev=c5240d3836163d910b7ba2f194bd4eff768dbe53#c5240d3836163d910b7ba2f194bd4eff768dbe53"
 dependencies = [
  "bitfield",
  "enumflags2",
@@ -958,8 +957,7 @@ dependencies = [
 [[package]]
 name = "tss-esapi-sys"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7f972672926a3d3d18ecc04524720e4d20b7d1664a3fb73dbf7d4274196dbd9"
+source = "git+https://github.com/atterdag/rust-tss-esapi?rev=c5240d3836163d910b7ba2f194bd4eff768dbe53#c5240d3836163d910b7ba2f194bd4eff768dbe53"
 dependencies = [
  "pkg-config",
  "target-lexicon",

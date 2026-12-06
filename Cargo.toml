@@ -24,3 +24,10 @@ all = { level = "deny", priority = -1 }
 # ADR-0008: private items too (test code is exempt), and every unsafe block says why it is sound.
 missing_docs_in_private_items = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# TEMPORARY, not to be merged: tss-esapi 7.7.0 cannot read a policy session's TPM nonce, which
+# closing the unlock window needs (#504, #505). The accessor is backported to the 7.x line in
+# parallaxsecond/rust-tss-esapi#707. This pins the commit of that pull request until a 7.x release
+# carries it; then this section goes and the version in linuxhello-tpm-provider is raised.
+[patch.crates-io]
+tss-esapi = { git = "https://github.com/atterdag/rust-tss-esapi", rev = "c5240d3836163d910b7ba2f194bd4eff768dbe53" }
