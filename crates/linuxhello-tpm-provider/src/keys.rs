@@ -29,6 +29,10 @@
 //! from the TPM's lockout, which the match branch of the root key will ask to sign each use
 //! (ADR-0029, decision 4). Its password is a random value the Agent keeps.
 //!
+//! It also makes each user's unlock index U, one byte in the TPM that only the PIN writes and that
+//! a reboot empties, with the PIN-proof key K that proves the PIN to it (ADR-0029, decisions 2 and
+//! 3; the nested module `unlock`).
+//!
 //! Not here yet: persistent handles (the blobs are kept on disk, so a primary is made again,
 //! identically, from the owner hierarchy's seed, when needed).
 //!
@@ -59,6 +63,9 @@ use zeroize::Zeroizing;
 use crate::wire::TpmLimits;
 
 pub use crate::wire::{Blobs, AUTH_BYTES};
+pub use unlock::Unlock;
+
+mod unlock;
 
 /// How many wrong tries before its limit the TPM is left alone: the provider never spends the last
 /// one, so that no PIN, and no loop of wrong and right PINs, can drive the TPM into a lockout that
@@ -486,6 +493,18 @@ impl Tpm {
     /// exists, open to that
     /// (`a_check_and_a_change_salt_their_session_to_the_key_the_record_names`, R-25, #367).
     fn encrypted_session(&mut self, salt_key: KeyHandle) -> Result<AuthSession, TpmError> {
+        self.salted_session(salt_key, true)
+    }
+
+    /// A salted HMAC session as [`Self::encrypted_session`], whose command parameter is encrypted
+    /// and whose answer is encrypted only when `answer_too`: a command whose answer does not start
+    /// with a sized buffer (`Sign` answers with a signature) is refused by the TPM when asked to
+    /// encrypt it.
+    fn salted_session(
+        &mut self,
+        salt_key: KeyHandle,
+        answer_too: bool,
+    ) -> Result<AuthSession, TpmError> {
         let session = self
             .context
             .start_auth_session(
@@ -500,7 +519,7 @@ impl Tpm {
             .ok_or_else(|| TpmError::Failed("the TPM gave no session".to_string()))?;
         let (attributes, mask) = SessionAttributesBuilder::new()
             .with_decrypt(true)
-            .with_encrypt(true)
+            .with_encrypt(answer_too)
             .build();
         self.context
             .tr_sess_set_attributes(session, attributes, mask)
@@ -656,6 +675,13 @@ impl From<TpmError> for Step {
 /// (`a_history_key_of_another_template_is_refused`). Only the `unique` field is left out: the TPM
 /// fills it in.
 fn check_history_template(public: &Public) -> Result<(), TpmError> {
+    check_proof_key_template(public, "the history key is not one this provider made")
+}
+
+/// Refuses a keyed-hash key that is not one [`proof_template`] makes, with `refusal` as the text:
+/// the check behind [`check_history_template`], and the check of the PIN-proof key K of an unlock
+/// index. Only the `unique` field is left out: the TPM fills it in.
+fn check_proof_key_template(public: &Public, refusal: &str) -> Result<(), TpmError> {
     let want = proof_template().map_err(failed)?;
     match (public, &want) {
         (
@@ -680,9 +706,7 @@ fn check_history_template(public: &Public) -> Result<(), TpmError> {
         {
             Ok(())
         }
-        _ => Err(TpmError::Failed(
-            "the history key is not one this provider made".to_string(),
-        )),
+        _ => Err(TpmError::Failed(refusal.to_string())),
     }
 }
 
