@@ -186,6 +186,34 @@ impl TpmClient {
         }
     }
 
+    /// Changes the PIN of a user enrolled with an unlock index, from `old` to `new`: the root
+    /// key's password and the PIN-proof key's, so the window opens with the new PIN only. Returns
+    /// the new root key and `Unlock`, which replace the old ones in the Agent's record.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout; [`ClientError::Failed`] otherwise, a wrong `old`
+    /// included. The old record then still opens with the old PIN.
+    pub fn change_pin(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        old: Auth,
+        new: Auth,
+    ) -> Result<(Blobs, Unlock), ClientError> {
+        let answer = self.exchange(&Request::ChangePin {
+            root,
+            unlock,
+            old,
+            new,
+        })?;
+        match decode_enrolled(&answer) {
+            Some(Ok(changed)) => Ok(changed),
+            Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
     /// [`TpmClient::verify`] for a root key enrolled with the match branch of `unlock`.
     ///
     /// # Errors

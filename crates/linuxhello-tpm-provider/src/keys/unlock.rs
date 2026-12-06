@@ -189,6 +189,52 @@ impl Tpm {
         }
     }
 
+    /// Changes the PIN of a user enrolled with an unlock index: the password of the root key R
+    /// and of the PIN-proof key K, from `old` to `new`, without making new keys (#514). K must
+    /// change with R: U's pin branch asks for K's password, so without it the window would open
+    /// with the old PIN after the next reboot and not with the new one
+    /// (`a_pin_change_moves_the_window_to_the_new_pin`). A password change keeps a key's name, and
+    /// U's policy names K by its name, so U and its policy stay as they are. R's policy, the match
+    /// branch, stays too. Returns R's new blobs and the `Unlock` with K's new private blob; the old
+    /// blobs still open with the old PIN, as with [`Tpm::change_auth`].
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::Failed`] with a wrong `old` (which counts in the TPM's lockout) or any other
+    /// refusal; [`TpmError::Locked`] in lockout. When R changed but K did not, this is an error
+    /// too, and the caller keeps its old record, whose R still opens with the old PIN.
+    pub fn change_pin(
+        &mut self,
+        root: &Blobs,
+        unlock: &Unlock,
+        old: &[u8; AUTH_BYTES],
+        new: &[u8; AUTH_BYTES],
+    ) -> Result<(Blobs, Unlock), TpmError> {
+        let k_public = Public::unmarshall(&unlock.key.public).map_err(failed)?;
+        check_proof_key_template(&k_public, "the PIN-proof key is not one this provider made")?;
+        let k_private = Private::try_from(unlock.key.private.clone()).map_err(failed)?;
+        let new_root = self.change_auth_bound(root, old, new, Some(unlock))?;
+        let primary = self.primary;
+        let k = self.load_under_primary(k_public.clone(), k_private)?;
+        let old = auth_of(old)?;
+        let new = auth_of(new)?;
+        // K is a keyed-hash key, which cannot receive a salt, so the session is salted to the
+        // storage primary, as K's own creation was.
+        let changed = self.encrypted_session(primary).and_then(|session| {
+            let changed = self.context.tr_set_auth(k.into(), old).and_then(|()| {
+                self.context.execute_with_session(Some(session), |c| {
+                    c.object_change_auth(k.into(), primary.into(), new)
+                })
+            });
+            self.end(session);
+            changed.map_err(classify)
+        });
+        let _ = self.context.flush_context(k.into());
+        let mut changed_unlock = unlock.clone();
+        changed_unlock.key = blobs_of(&k_public, &changed?)?;
+        Ok((new_root, changed_unlock))
+    }
+
     /// Opens the root key of `root` through its match branch, as a fingerprint or face match does:
     /// in a policy session, `PolicyNV(U == 1)`, then `PolicySigned` with A over this session's own
     /// TPM nonce, then a throwaway child of R made with that session, as [`Tpm::verify`] proves a

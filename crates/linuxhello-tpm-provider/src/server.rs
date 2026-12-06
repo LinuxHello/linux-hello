@@ -218,13 +218,31 @@ impl Server {
         if client_gone(&stream) {
             return;
         }
-        if let Request::EnrolWithUnlock {
-            pin,
-            agent,
-            agent_auth,
-        } = &request
-        {
-            let body = match self.tpm.enrol_with_unlock(pin, agent, agent_auth) {
+        let keys_and_unlock = match &request {
+            Request::EnrolWithUnlock {
+                pin,
+                agent,
+                agent_auth,
+            } => Some(self.tpm.enrol_with_unlock(pin, agent, agent_auth)),
+            // A PIN change counts a wrong current PIN, so it is held back like a check when one
+            // more wrong try would lock the TPM for everyone.
+            Request::ChangePin { .. } if matches!(self.tpm.has_headroom(), Ok(false)) => {
+                eprintln!(
+                    "linuxhello-tpm-provider: not asking the TPM: one more wrong try would lock it for everyone"
+                );
+                let _ = write_frame(&mut stream, &[STATUS_FAILED]);
+                return;
+            }
+            Request::ChangePin {
+                root,
+                unlock,
+                old,
+                new,
+            } => Some(self.tpm.change_pin(root, unlock, old, new)),
+            _ => None,
+        };
+        if let Some(outcome) = keys_and_unlock {
+            let body = match outcome {
                 Ok((root, unlock)) => {
                     self.health.note(false);
                     encode_enrolled(&root, &unlock).unwrap_or_else(|| vec![STATUS_FAILED])
@@ -323,8 +341,8 @@ impl Server {
                     Some((key, macs)) => (STATUS_OK, Some(key), macs),
                     None => (STATUS_WRONG, None, Vec::new()),
                 }),
-            Request::EnrolWithUnlock { .. } => Err(TpmError::Failed(
-                "an enrolment is answered elsewhere".into(),
+            Request::EnrolWithUnlock { .. } | Request::ChangePin { .. } => Err(TpmError::Failed(
+                "an enrolment and a PIN change are answered elsewhere".into(),
             )),
             Request::VerifyBound { root, unlock, auth } => self
                 .tpm

@@ -215,6 +215,12 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
             unlock: unlock(false),
             auth: auth(3),
         },
+        Request::ChangePin {
+            root: blobs(),
+            unlock: unlock(true),
+            old: auth(3),
+            new: auth(4),
+        },
         Request::CloseWindow {
             root: blobs(),
             unlock: unlock(true),
@@ -377,6 +383,23 @@ fn the_unlock_requests_survive_the_wire() {
             } => {
                 assert!(root == blobs() && u == unlock(with_match));
                 assert_eq!(*a, [3; AUTH_BYTES]);
+            }
+            _ => panic!("another request"),
+        }
+        match roundtrip(&Request::ChangePin {
+            root: blobs(),
+            unlock: unlock(with_match),
+            old: auth(3),
+            new: auth(4),
+        }) {
+            Request::ChangePin {
+                root,
+                unlock: u,
+                old,
+                new,
+            } => {
+                assert!(root == blobs() && u == unlock(with_match));
+                assert_eq!((*old, *new), ([3; AUTH_BYTES], [4; AUTH_BYTES]));
             }
             _ => panic!("another request"),
         }

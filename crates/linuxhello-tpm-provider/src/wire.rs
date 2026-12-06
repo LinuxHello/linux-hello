@@ -182,6 +182,19 @@ pub enum Request {
         /// A's password.
         agent_auth: Auth,
     },
+    /// Change the PIN of a user enrolled with an unlock index: the password of the root key and of
+    /// K, from `old` to `new`. The answer is [`encode_enrolled`]'s, with the new root key and the
+    /// `Unlock` holding K's new blob.
+    ChangePin {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The current authorisation.
+        old: Auth,
+        /// The new authorisation.
+        new: Auth,
+    },
     /// [`Request::Verify`] for a root key that may have the match branch of `unlock` as its policy.
     VerifyBound {
         /// The root key.
@@ -232,6 +245,8 @@ const OP_CLOSE_WINDOW: u8 = 10;
 const OP_OPEN_BY_MATCH: u8 = 11;
 /// The operation byte of [`Request::VerifyBound`].
 const OP_VERIFY_BOUND: u8 = 12;
+/// The operation byte of [`Request::ChangePin`].
+const OP_CHANGE_PIN: u8 = 13;
 
 /// The bytes of a policy digest in an [`Unlock`]: SHA-256.
 const DIGEST_BYTES: usize = 32;
@@ -380,6 +395,12 @@ fn request_length(request: &Request) -> usize {
                 + unlock_length(unlock)
                 + field(&[0; AUTH_BYTES])
         }
+        Request::ChangePin { root, unlock, .. } => {
+            field(&root.public)
+                + field(&root.private)
+                + unlock_length(unlock)
+                + 2 * field(&[0; AUTH_BYTES])
+        }
         Request::CloseWindow {
             root,
             unlock,
@@ -481,6 +502,19 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             put_unlock(&mut body, unlock)?;
             put(&mut body, &**pin)?;
         }
+        Request::ChangePin {
+            root,
+            unlock,
+            old,
+            new,
+        } => {
+            body.push(OP_CHANGE_PIN);
+            put(&mut body, &root.public)?;
+            put(&mut body, &root.private)?;
+            put_unlock(&mut body, unlock)?;
+            put(&mut body, &**old)?;
+            put(&mut body, &**new)?;
+        }
         Request::VerifyBound { root, unlock, auth } => {
             body.push(OP_VERIFY_BOUND);
             put(&mut body, &root.public)?;
@@ -569,6 +603,12 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             unlock: reader.unlock()?,
             pin: reader.auth()?,
         },
+        OP_CHANGE_PIN => Request::ChangePin {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            old: reader.auth()?,
+            new: reader.auth()?,
+        },
         OP_VERIFY_BOUND => Request::VerifyBound {
             root: reader.blobs()?,
             unlock: reader.unlock()?,
@@ -638,8 +678,8 @@ pub fn decode_response(body: &[u8]) -> Option<Response> {
     })
 }
 
-/// The body of an answer to [`Request::EnrolWithUnlock`] that made a key: [`STATUS_OK`], the root
-/// key's blobs and the [`Unlock`]. A refusal is the status byte alone. `None` if a blob is over
+/// The body of an answer to [`Request::EnrolWithUnlock`] or [`Request::ChangePin`] that made or
+/// changed a key: [`STATUS_OK`], the root key's blobs and the [`Unlock`]. A refusal is the status byte alone. `None` if a blob is over
 /// 65535 bytes.
 pub fn encode_enrolled(root: &Blobs, unlock: &Unlock) -> Option<Vec<u8>> {
     let mut body = vec![STATUS_OK];
@@ -649,7 +689,7 @@ pub fn encode_enrolled(root: &Blobs, unlock: &Unlock) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// The answer to [`Request::EnrolWithUnlock`] in `body`: the root key and its [`Unlock`], or the
+/// The answer to [`Request::EnrolWithUnlock`] or [`Request::ChangePin`] in `body`: the root key and its [`Unlock`], or the
 /// status when it is a refusal. `None` for anything that is not exactly one such answer.
 pub fn decode_enrolled(body: &[u8]) -> Option<Result<(Blobs, Unlock), u8>> {
     match body {

@@ -342,3 +342,39 @@ fn a_suspend_after_closing_keeps_the_window_closed() {
     let mut tpm = soft.open();
     assert_eq!(tpm.window(&unlock), Ok(Some(0)));
 }
+
+#[test]
+fn a_pin_change_moves_the_window_to_the_new_pin() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    let (new_root, new_unlock) = tpm.change_pin(&root, &unlock, &PIN, &WRONG).unwrap();
+    assert_eq!(new_unlock.index, unlock.index);
+    assert_eq!(new_unlock.key.public, unlock.key.public, "K keeps its name");
+    drop(tpm);
+    soft.reboot();
+    let mut tpm = soft.open();
+    let (before, _) = tpm.counters().unwrap();
+    assert_eq!(tpm.open_window(&new_root, &new_unlock, &PIN), Ok(false));
+    let (after, _) = tpm.counters().unwrap();
+    assert_eq!(after, before + 1, "the old PIN counts as a wrong one");
+    assert_eq!(tpm.open_window(&new_root, &new_unlock, &WRONG), Ok(true));
+    assert_eq!(
+        tpm.verify_bound(&new_root, &WRONG, Some(&new_unlock)),
+        Ok(true)
+    );
+    assert_eq!(
+        tpm.open_by_match(&new_root, &new_unlock, &agent, &AGENT),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_wrong_current_pin_changes_nothing() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    assert!(tpm.change_pin(&root, &unlock, &WRONG, &AGENT).is_err());
+    assert_eq!(tpm.verify_bound(&root, &PIN, Some(&unlock)), Ok(true));
+    assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
+}
