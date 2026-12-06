@@ -140,8 +140,9 @@ sleep 1
 check "a_virtual_finger_is_enrolled" 'sudo fprintd-list lh | grep -q "right-index-finger"'
 
 # The user's layer: take away what an earlier run may have left, so that fingerprint is allowed.
-busctl --system call $N /io/github/LinuxHello/Agent1 $N SetUserPolicy s "" >/dev/null 2>&1
-sudo -u lh busctl --system call $N /io/github/LinuxHello/Agent1 $N SetUserPolicy s "" >/dev/null 2>&1
+# A change over the bus needs the user's PIN (ADR-0018, amendment of 2026-12-06), so the layers are
+# removed as root removes them (`linuxhello-ctl policy reset` does the same).
+sudo rm -f /var/lib/linuxhello/users/0/policy.toml "/var/lib/linuxhello/users/$LHUID/policy.toml"
 
 check "a_matching_finger_signs_in" '(sudo python3 /tmp/vscan.py lh-finger 2.5 &) ; sudo -u lh python3 /tmp/auth_flow.py $LHUID - | grep -q "^RESULT success"'
 sleep 1

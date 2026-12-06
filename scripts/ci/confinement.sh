@@ -124,13 +124,20 @@ done
 check "another_user_cannot_open_a_prompt_for_someone_else" 'call nobody $N $P $N OpenPrompt sx $(echo $ID | tr 0-9a-f 1-9a-f0) $LHUID | grep -q "not allowed"'
 check "another_user_cannot_take_the_name" 'call nobody org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus RequestName su $N 0 | grep -q "Access denied"'
 
-# The user policy layer (ADR-0018): kept by the Agent under its state directory, set over the bus.
+# The user policy layer (ADR-0018): kept by the Agent under its state directory. A change over the
+# bus needs the user's PIN on a prompt of the caller's own connection (amendment of 2026-12-06,
+# P-56); lh has no PIN here and busctl opens a new connection per call, so every change over the
+# bus is refused, and the checks store the layers they need as the Agent's own user instead.
+store_layer() { printf '%s\n' "$1" | sudo -u linuxhello sh -c 'umask 077; d=/var/lib/linuxhello/users/'"$LHUID"'; mkdir -p "$d" && cat > "$d/policy.toml.new" && mv "$d/policy.toml.new" "$d/policy.toml"'; }
 POLICY='[methods]
 biometrics_allowed = false'
-check "a_user_sets_its_own_policy_layer" 'call lh $N $P $N SetUserPolicy s "$POLICY"; [ $? -eq 0 ]'
+check "a_user_cannot_set_its_policy_layer_over_the_bus_without_its_pin" 'call lh $N $P $N SetUserPolicy ss $ID "$POLICY" | grep -q "not allowed"'
+check "the_refused_change_stored_nothing" 'call lh $N $P $N GetUserPolicy | grep -qx "s \"\""'
+check "the_one_argument_form_is_refused" '! call lh $N $P $N SetUserPolicy s "$POLICY" >/dev/null'
+store_layer "$POLICY"
 check "the_user_reads_its_own_policy_layer" 'call lh $N $P $N GetUserPolicy | grep -q "biometrics_allowed = false"'
 check "another_user_sees_only_its_own_empty_layer" 'call nobody $N $P $N GetUserPolicy | grep -qx "s \"\""'
-check "a_policy_the_schema_rejects_is_refused" 'call lh $N $P $N SetUserPolicy s "invalid = toml" | grep -q "TOML parse error"'
+check "a_policy_the_schema_rejects_is_refused" 'call lh $N $P $N SetUserPolicy ss $ID "invalid = toml" | grep -q "TOML parse error"'
 check "the_refused_policy_left_the_stored_layer_alone" 'call lh $N $P $N GetUserPolicy | grep -q "biometrics_allowed = false"'
 check "the_user_reads_its_own_effective_policy" 'call lh $N $P $N GetEffectivePolicy | grep -q "methods.biometrics_allowed = false"'
 check "another_user_effective_policy_has_nothing_of_it" '! call nobody $N $P $N GetEffectivePolicy | grep -q "biometrics_allowed = false"'
@@ -222,7 +229,7 @@ check "another_user_cannot_ask_for_a_face_check" '! sudo -u lh python3 -c "impor
 # Login by face alone, so that these checks give the same result whether or not fprintd is
 # installed in the machine (a real fprintd would wait for a finger, and a stand-in for a face would
 # then not end the sign-in); that is a stricter layer than the default and is accepted.
-call lh $N $P $N SetUserPolicy s $'[context.login]\nmethods = ["face"]\nfactors = 1\n' >/dev/null
+store_layer $'[context.login]\nmethods = ["face"]\nfactors = 1'
 stub 0
 check "a_face_that_howdy_accepts_is_a_success" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
 # Asked for an infrared camera, as the Agent asks when the policy requires one, the helper finds no
@@ -303,8 +310,8 @@ check "has_says_the_user_has_a_face_model" '[ "$(ask /run/linuxhello-face/face.s
 check "the_recording_socket_refuses_to_check" '[ "$(ask /run/linuxhello-face/enrol.sock "check lh")" = none ]'
 check "clearing_deletes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "clear lh")" = 0 ] && [ ! -e /lib/security/howdy/models/lh.dat ] && [ "$(ask /run/linuxhello-face/face.sock "has lh")" = 1 ]'
 sudo rm -rf /lib/security/howdy
-call lh $N $P $N SetUserPolicy s $'[methods]\nbiometrics_allowed = false\n' >/dev/null
-check "the_layer_is_a_private_file_of_the_agents_user" '[ "$(sudo stat -c "%U %a" /var/lib/linuxhello/users/$LHUID/policy.toml)" = "linuxhello 600" ]'
+store_layer "$POLICY"
+check "the_user_can_neither_read_nor_write_its_layer_file_past_the_agent" '! sudo -u lh cat /var/lib/linuxhello/users/$LHUID/policy.toml >/dev/null 2>&1 && ! sudo -u lh sh -c "echo x >> /var/lib/linuxhello/users/$LHUID/policy.toml" 2>/dev/null'
 
 # A subscriber hears the Agent's real signal; a bystander and two forgers cause nothing.
 cat > /tmp/flow.py <<'PY'
