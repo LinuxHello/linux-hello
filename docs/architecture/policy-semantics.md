@@ -7,7 +7,7 @@ owner: "@atterdag"
 concepts: [policy, fail-closed, routing-policy]
 tags: [architecture, policy]
 sources: ["https://github.com/LinuxHello/linux-hello-architecture/blob/main/arc42/08-crosscutting-concepts.md", "../../policy/policy.example.toml"]
-date: 2026-11-01
+date: 2026-12-06
 ---
 
 # Policy semantics
@@ -54,7 +54,9 @@ A relying-party pattern is either an exact domain (`bank.example`) or `*.` follo
 | Every context | `login`, `unlock`: pin, fingerprint, face; `sudo`: pin, fingerprint; `session`: pin, fingerprint, face and `reverify_after` 8h |
 | Relying parties | provider `tpm`. Unmatched relying parties get `tpm`, `presence`, 1 factor, and no second credential. |
 
-Face is Howdy, which has no liveness check and whose IR use cannot be verified by Linux Hello. By default a photograph-class attack therefore works in the contexts that list face: `login`, `unlock` and `session`. `sudo` does not list face by default, so it is not open to it until an administrator adds face to that context.
+Face is a convenience factor, not a strong one. The face method is Howdy, the Linux face-recognition program that Linux Hello runs in its face helper, and Howdy has no liveness check: it does not test whether it sees a living person, so a good photograph or mask of the user can pass. With `face_requires_ir` on, which is the default, the face helper refuses a camera that offers no greyscale picture format, the kind an infrared (IR) camera gives, so an ordinary colour webcam is never used for face. Linux Hello cannot check more than that: it cannot see whether the camera's infrared light is on, so any camera that offers a greyscale format is taken to be infrared.
+
+By default a photograph-class attack therefore remains possible in the contexts that list face: `login`, `unlock` and `session`. `sudo` does not list face by default, so it is not open to it until an administrator adds face to that context. An administrator who does not accept that risk removes face from a context's methods, and the PIN or a fingerprint is then needed there.
 
 By default `session` has `reverify_after` 8h: 8 hours after the person last proved who they are, a passkey asks for the face, a finger or the PIN again. Without it, one login would unlock passkey use until logout, however long the machine is left. That is why the default sets it, and why it is the most restrictive setting a user layer can tighten, not loosen (*Layering*).
 
