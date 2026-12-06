@@ -47,6 +47,8 @@ Where a screen does show a module's messages, as the lock screen and a console l
 
 You need Ubuntu 24.04 or 26.04 with AppArmor (Ubuntu's default), a TPM 2.0 chip (`ls /dev/tpmrm0` shows it), Rust with the static target (`rustup target add x86_64-unknown-linux-musl`), and the TSS2 runtime libraries the TPM provider links to (the installer names any that are missing).
 
+For the fingerprint you need Ubuntu 26.04. fprintd, the Linux service that reads fingerprint sensors, asks polkit (the service that decides which program may do which privileged action) whether its caller may check a finger. Linux Hello's polkit rule says yes only to the Agent's own systemd service, so that no other program running as the Agent's user can check fingers (#372). polkit can tell which service a program runs in only from version 125; Ubuntu 26.04 has 127, Ubuntu 24.04 has 124. On 24.04 the rule therefore says yes to nobody, and a finger that matches is still refused (seen in the Ubuntu 24.04 test VM, `make vm-test-fingerprint`).
+
 **Keep a root shell open while you try it.** Open a second terminal and run `sudo -s` there before you install. If something in the PAM stack goes wrong, that shell can still run the uninstaller.
 
 ## Install
@@ -99,7 +101,7 @@ This is what to expect today. The first run on real hardware was in an Ubuntu 26
 | Method | State in the prototype |
 | :-- | :-- |
 | PIN | Built, and tested on a software TPM in the test machines. In the hardware run it signed in at the Linux Hello login screen. |
-| Fingerprint | Built, and tested against a stand-in for fprintd. In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; that is fixed in `main` (#421) and waits for a new run on the reader. |
+| Fingerprint | Built, and tested against the real fprintd (1.94.5) with libfprint's virtual fingerprint device in an Ubuntu 26.04 test VM (`make vm-test-fingerprint` in the workstation repository): a match signs in, a finger that does not match is refused, a cancel frees the reader, and the Agent answers within 0.02 s of the touch (the budget is 1 s). Ubuntu 26.04 only; see [Before you install](#before-you-install). In the hardware run it unlocked the lock screen. That run found that after a finger that did not match, the reader stayed taken for every later attempt until the Agent restarted; that is fixed in `main` (#421) and waits for a new run on the reader. |
 | Face | Built, and tested against a stand-in for Howdy. In the hardware run, with Howdy 3.0.2, it signed in at the login screen and unlocked the lock screen, once a system call filter was relaxed: on Ubuntu 26.04 the Agent's service had killed Howdy before it could look, which is fixed in `main` (#420). It needs `--face` when you install. Howdy now runs in a service of its own, the face helper (#272); that change is tested in CI with a stand-in for Howdy, and waits for a new run with a real camera. |
 
 Each run on another computer can still find something the test machine did not, so a failure is a finding, not a mistake on your part.
