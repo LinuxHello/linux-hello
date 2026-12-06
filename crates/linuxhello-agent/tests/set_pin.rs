@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{call, connect, is_error, my_uid, next_within, pid, run, signals, Daemon};
+use linuxhello_agent::audit::{Audit, AuditSink, Event};
 use linuxhello_agent::bus::{serve_with_extras, Extras, PinChange};
 use linuxhello_agent::methods::pin::enrol::PinEnrolment;
 use linuxhello_agent::methods::pin::tpm::EnrolError;
-use linuxhello_agent::methods::pin::PinInbox;
+use linuxhello_agent::methods::pin::{PinInbox, PinVerifier, VerifyError};
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinsocket::{PinSocket, REPLY_ACCEPTED};
@@ -49,6 +50,26 @@ impl PinEnrolment for Memory {
     }
 }
 
+impl PinVerifier for Memory {
+    fn available(&self, uid: u32) -> bool {
+        self.has_pin(uid)
+    }
+
+    fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError> {
+        Ok(self.0.lock().unwrap().get(&uid).is_some_and(|p| p == pin))
+    }
+}
+
+/// An audit sink that keeps what it is given.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Event>>>);
+
+impl AuditSink for Recorder {
+    fn record(&self, event: &Event) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
 /// Sends one frame carrying `pin` on the socket and returns the reply byte.
 fn send_pin(path: &Path, pin: &[u8]) -> u8 {
     let mut stream = UnixStream::connect(path).expect("connect");
@@ -70,6 +91,7 @@ struct World {
     _service: zbus::Connection,
     socket: std::path::PathBuf,
     memory: Arc<Memory>,
+    audit: Recorder,
     id: String,
     _dir: tempfile::TempDir,
 }
@@ -93,17 +115,20 @@ async fn world() -> World {
         },
     ));
     let memory = Arc::new(Memory::default());
+    let audit = Recorder::default();
     let service = serve_with_extras(
         Builder::address(daemon.address.as_str()),
         Config::new(vec![]),
         Some(UserPolicyStore::new(dir.path().join("users"))),
         Extras {
+            audit: Some(Audit::new(Box::new(audit.clone()))),
             pin_socket: Some(socket),
             pin_lock: Some(lock),
             pin_change: Some(PinChange {
                 inbox,
                 enrolment: Arc::clone(&memory) as Arc<dyn PinEnrolment>,
             }),
+            pin_verifier: Some(Arc::clone(&memory) as Arc<dyn PinVerifier>),
             ..Extras::default()
         },
     )
@@ -114,6 +139,7 @@ async fn world() -> World {
         _service: service,
         socket: socket_path,
         memory,
+        audit,
         id: pid("p1"),
         _dir: dir,
     }
@@ -367,5 +393,223 @@ fn a_job_on_another_prompt_does_not_end_the_job_that_waits() {
         announce_and_send_on(&victim, &y, &world, b"567890").await;
         assert_eq!(result_of(&mut heard_victim).await.0, "success");
         assert_eq!(world.memory.0.lock().unwrap()[&my_uid()], b"567890");
+    });
+}
+
+/// The caller's stored policy layer, read over the bus.
+async fn stored_layer(client: &zbus::Connection) -> String {
+    call(client, "GetUserPolicy", &())
+        .await
+        .expect("get the policy")
+        .body()
+        .deserialize()
+        .expect("the policy")
+}
+
+/// A layer that switches biometrics off.
+fn no_biometrics() -> String {
+    format!("[methods]\n{}\n", "biometrics_allowed = false")
+}
+
+/// Calls `SetUserPolicy` on the prompt of `world` with `text`.
+async fn set_policy(
+    client: &zbus::Connection,
+    world: &World,
+    text: &str,
+) -> zbus::Result<zbus::Message> {
+    call(client, "SetUserPolicy", &(world.id.as_str(), text)).await
+}
+
+#[test]
+fn user_policy_change_without_fresh_verification_is_refused() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts");
+        call(&client, "ClosePrompt", &(world.id.as_str(),))
+            .await
+            .expect("close the prompt");
+        async_io::Timer::after(Duration::from_millis(300)).await;
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn a_policy_change_with_the_right_pin_is_stored_and_ends_in_success() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        let mut heard = signals(&client, "Result").await;
+
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts");
+        announce_and_send(&client, &world, b"123456").await;
+        assert_eq!(
+            result_of(&mut heard).await,
+            ("success".to_string(), String::new(), 0)
+        );
+        assert_eq!(stored_layer(&client).await, no_biometrics());
+
+        set_policy(&client, &world, "")
+            .await
+            .expect("the removal starts");
+        announce_and_send(&client, &world, b"123456").await;
+        assert_eq!(result_of(&mut heard).await.0, "success");
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn a_wrong_pin_stores_no_policy_and_counts() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        let mut heard = signals(&client, "Result").await;
+
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts");
+        announce_and_send(&client, &world, b"000000").await;
+        assert_eq!(
+            result_of(&mut heard).await,
+            ("failure".to_string(), "not-recognised".to_string(), 0)
+        );
+        assert_eq!(stored_layer(&client).await, "");
+
+        // The world allows two wrong PINs: the second locks the user out.
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts again");
+        announce_and_send(&client, &world, b"000000").await;
+        assert_eq!(result_of(&mut heard).await.0, "locked-out");
+
+        // Locked out, even the right PIN stores nothing.
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts a third time");
+        announce_and_send(&client, &world, b"123456").await;
+        assert_eq!(result_of(&mut heard).await.0, "locked-out");
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn a_policy_text_the_schema_refuses_is_refused_before_any_pin() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        let typo = format!("[methods]\n{}\n", "biometrics_alowed = false");
+        let refused = set_policy(&client, &world, &typo).await;
+        assert!(
+            is_error(&refused, "io.github.LinuxHello.Error.InvalidPolicy"),
+            "{refused:?}"
+        );
+        let text = common::error_text(&refused).expect("the error carries a text");
+        assert!(text.contains("biometrics_alowed"), "{text}");
+        // No job started: the prompt takes a valid change at once.
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("a valid change starts on the same prompt");
+    });
+}
+
+#[test]
+fn a_policy_that_leaves_a_context_unusable_ends_in_failure_after_the_pin() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        let mut heard = signals(&client, "Result").await;
+        let unusable = format!(
+            "[context.sudo]\n{}\n{}\n",
+            "methods = [\"pin\"]", "factors = 2"
+        );
+        set_policy(&client, &world, &unusable)
+            .await
+            .expect("the text parses, so the change starts");
+        announce_and_send(&client, &world, b"123456").await;
+        assert_eq!(result_of(&mut heard).await.0, "failure");
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn a_policy_change_needs_the_callers_own_prompt_and_a_pin() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        // No PIN yet.
+        open(&client, &world).await;
+        let no_pin = set_policy(&client, &world, &no_biometrics()).await;
+        assert!(
+            is_error(&no_pin, "io.github.LinuxHello.Error.InvalidArgument"),
+            "{no_pin:?}"
+        );
+        // A prompt that was never opened.
+        world.memory.set(my_uid(), b"123456").unwrap();
+        let unopened = pid("never");
+        let denied = call(
+            &client,
+            "SetUserPolicy",
+            &(unopened.as_str(), no_biometrics().as_str()),
+        )
+        .await;
+        assert!(
+            is_error(&denied, "io.github.LinuxHello.Error.Denied"),
+            "{denied:?}"
+        );
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn the_one_argument_form_of_set_user_policy_is_refused() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        let old = call(&client, "SetUserPolicy", &(no_biometrics(),)).await;
+        assert!(old.is_err(), "{old:?}");
+        assert_eq!(stored_layer(&client).await, "");
+    });
+}
+
+#[test]
+fn a_policy_change_is_audited_as_a_policy_change() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), b"123456").unwrap();
+        open(&client, &world).await;
+        let mut heard = signals(&client, "Result").await;
+        set_policy(&client, &world, &no_biometrics())
+            .await
+            .expect("the change starts");
+        announce_and_send(&client, &world, b"123456").await;
+        assert_eq!(result_of(&mut heard).await.0, "success");
+        async_io::Timer::after(Duration::from_millis(200)).await;
+        let words: Vec<String> = world
+            .audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(Event::fields)
+            .map(|(_, value)| value)
+            .collect();
+        assert!(words.iter().any(|w| w == "policy_change"), "{words:?}");
+        assert!(!words.iter().any(|w| w == "pin_change"), "{words:?}");
     });
 }

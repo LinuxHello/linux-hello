@@ -220,6 +220,7 @@ async fn run() -> zbus::Result<()> {
     let verifier: Arc<dyn PinVerifier> =
         Arc::new(KeyAwareVerifier::new(tpm.clone(), Arc::clone(&key_probe)));
     let verifier_for_fingers = Arc::clone(&verifier);
+    let verifier_for_pin_change = Arc::clone(&verifier);
     let pin_socket = serve_pin_socket(Arc::clone(&inbox));
     let store = UserPolicyStore::new(USER_POLICY_ROOT).with_admin_layer(ADMIN_POLICY_DIR, 0);
     let policies = store.clone();
@@ -256,6 +257,9 @@ async fn run() -> zbus::Result<()> {
         // A `sudo` or `session` caller must be at this machine for a sensor to start (ADR-0023,
         // amendment of 2026-11-23; R-04, #347): logind is asked on the system bus.
         session_probe: Some(Arc::new(LogindProbe::system())),
+        // The PIN that `SetUserPolicy` asks before it stores a layer (ADR-0018, amendment of
+        // 2026-12-06).
+        pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
     };
     let connection = serve_with_extras(
         Builder::system(),
