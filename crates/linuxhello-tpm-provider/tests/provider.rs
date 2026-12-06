@@ -44,6 +44,17 @@ fn provider(soft: &SoftTpm, agent_uid: u32) -> (PathBuf, tempfile::TempDir, mpsc
 }
 
 #[test]
+fn the_agent_key_is_made_through_the_socket() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let first = client.make_agent_key(auth(7)).unwrap();
+    assert!(!first.public.is_empty() && !first.private.is_empty());
+    let second = client.make_agent_key(auth(7)).unwrap();
+    assert_ne!(first.public, second.public, "each call makes a new key");
+}
+
+#[test]
 fn the_agent_enrols_verifies_and_changes_the_pin_through_the_socket() {
     let Some(soft) = SoftTpm::start() else { return };
     let (path, _dir, _stop) = provider(&soft, me());
