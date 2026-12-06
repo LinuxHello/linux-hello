@@ -115,8 +115,8 @@ fn method_state_is_not_broadcast_to_other_users() {
 
 /// P-07: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: how a match satisfies a TPM policy is undecided"]
-fn unlock_requires_a_satisfied_tpm_policy_session() {
+#[ignore = "placeholder, blocked: the TPM policy of ADR-0029 is not built yet"]
+fn unlock_needs_the_pin_again_after_every_boot() {
     unimplemented!("P-07: write this test when it is unblocked");
 }
 
@@ -212,15 +212,8 @@ fn one_users_failed_pins_cannot_lock_out_another_user() {
 
 /// P-15: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: the unlock state manager does not exist yet"]
-fn unlock_expires_after_the_configured_duration() {
-    unimplemented!("P-15: write this test when it is unblocked");
-}
-
-/// P-15: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, blocked: the unlock state manager does not exist yet"]
-fn unlock_ends_when_the_session_locks() {
+#[ignore = "placeholder, blocked: the unlock state manager and the TPM policy of ADR-0029 do not exist yet"]
+fn unlock_ends_when_the_session_locks_or_the_user_logs_out() {
     unimplemented!("P-15: write this test when it is unblocked");
 }
 
