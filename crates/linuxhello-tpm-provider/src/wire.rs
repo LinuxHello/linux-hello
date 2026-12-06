@@ -75,6 +75,12 @@ pub enum Request {
         /// The authorisation of the new key.
         auth: Auth,
     },
+    /// Make the Agent's own key, A (ADR-0029, decision 4), whose password is `auth`; the answer
+    /// carries its blobs. Needs no PIN and counts nothing.
+    MakeAgentKey {
+        /// The password of the new key: a random value the Agent keeps.
+        auth: Auth,
+    },
     /// Whether `auth` is the authorisation of the root key in `blobs`.
     Verify {
         /// The key.
@@ -134,6 +140,8 @@ const OP_LIMITS: u8 = 4;
 const OP_LOADS: u8 = 5;
 /// The operation byte of [`Request::HistoryMacs`].
 const OP_HISTORY_MACS: u8 = 6;
+/// The operation byte of [`Request::MakeAgentKey`].
+const OP_MAKE_AGENT_KEY: u8 = 7;
 
 /// A cursor over a body: takes length-prefixed fields and says when there are none left.
 struct Reader<'a>(&'a [u8]);
@@ -194,7 +202,7 @@ fn request_length(request: &Request) -> usize {
     1 + match request {
         Request::Limits => 0,
         Request::Loads { blobs } => field(&blobs.public) + field(&blobs.private),
-        Request::Enrol { .. } => field(&[0; AUTH_BYTES]),
+        Request::Enrol { .. } | Request::MakeAgentKey { .. } => field(&[0; AUTH_BYTES]),
         Request::Verify { blobs, .. } => {
             field(&blobs.public) + field(&blobs.private) + field(&[0; AUTH_BYTES])
         }
@@ -233,6 +241,10 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
         }
         Request::Enrol { auth } => {
             body.push(OP_ENROL);
+            put(&mut body, &**auth)?;
+        }
+        Request::MakeAgentKey { auth } => {
+            body.push(OP_MAKE_AGENT_KEY);
             put(&mut body, &**auth)?;
         }
         Request::Verify { blobs, auth } => {
@@ -288,6 +300,9 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             blobs: reader.blobs()?,
         },
         OP_ENROL => Request::Enrol {
+            auth: reader.auth()?,
+        },
+        OP_MAKE_AGENT_KEY => Request::MakeAgentKey {
             auth: reader.auth()?,
         },
         OP_VERIFY => Request::Verify {

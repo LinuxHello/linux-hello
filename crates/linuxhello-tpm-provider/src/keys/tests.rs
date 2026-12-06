@@ -127,3 +127,97 @@ fn a_history_key_of_another_template_is_refused() {
     assert!(check_history_template(&keyed_hash_with(true, false)).is_err());
     assert!(check_history_template(&public_with(false, None)).is_err());
 }
+
+/// A public area like the one `make_agent_key` makes, with `change` applied to its attributes and
+/// an `auth_policy` when asked.
+fn agent_key_with(
+    change: impl FnOnce(ObjectAttributesBuilder) -> ObjectAttributesBuilder,
+    policy: Option<Vec<u8>>,
+) -> Public {
+    use tss_esapi::interface_types::ecc::EccCurve;
+    use tss_esapi::structures::{
+        EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme, PublicEccParametersBuilder,
+        SymmetricDefinitionObject as Symmetric,
+    };
+    let attributes = change(
+        ObjectAttributesBuilder::new()
+            .with_fixed_tpm(true)
+            .with_fixed_parent(true)
+            .with_sensitive_data_origin(true)
+            .with_user_with_auth(true)
+            .with_sign_encrypt(true)
+            .with_no_da(true),
+    )
+    .build()
+    .unwrap();
+    let mut builder = PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::Ecc)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attributes)
+        .with_ecc_parameters(
+            PublicEccParametersBuilder::new()
+                .with_ecc_scheme(EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)))
+                .with_curve(EccCurve::NistP256)
+                .with_is_signing_key(true)
+                .with_is_decryption_key(false)
+                .with_restricted(false)
+                .with_symmetric(Symmetric::Null)
+                .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+                .build()
+                .unwrap(),
+        )
+        .with_ecc_unique_identifier(EccPoint::default());
+    if let Some(policy) = policy {
+        builder = builder.with_auth_policy(Digest::try_from(policy).unwrap());
+    }
+    builder.build().unwrap()
+}
+
+#[test]
+fn the_agent_key_template_is_accepted() {
+    // ADR-0029, decision 4: the key the provider makes for the Agent passes its own check, and a
+    // public area built here the same way is the same key.
+    assert_eq!(
+        check_agent_key_template(&agent_key_template().unwrap()),
+        Ok(())
+    );
+    assert_eq!(
+        check_agent_key_template(&agent_key_with(|a| a, None)),
+        Ok(())
+    );
+}
+
+#[test]
+fn an_agent_key_without_no_da_is_refused() {
+    // A fault in the Agent must never lock the TPM for everyone.
+    assert!(check_agent_key_template(&agent_key_with(|a| a.with_no_da(false), None)).is_err());
+}
+
+#[test]
+fn an_agent_key_with_a_policy_is_refused() {
+    assert!(check_agent_key_template(&agent_key_with(|a| a, Some(vec![7; 32]))).is_err());
+}
+
+#[test]
+fn an_agent_key_the_tpm_did_not_make_is_refused() {
+    // A key whose secret its maker chose, or one brought from another TPM, could sign without this
+    // TPM and approve a use of the match branch from anywhere.
+    assert!(check_agent_key_template(&agent_key_with(
+        |a| a.with_sensitive_data_origin(false),
+        None
+    ))
+    .is_err());
+    assert!(check_agent_key_template(&agent_key_with(|a| a.with_fixed_tpm(false), None)).is_err());
+}
+
+#[test]
+fn a_restricted_agent_key_is_refused() {
+    // A restricted key signs only digests the TPM made itself, so it could never sign the nonce of
+    // PolicySigned; accepting one would hide that until the first use.
+    assert!(check_agent_key_template(&agent_key_with(|a| a.with_restricted(true), None)).is_err());
+}
+
+#[test]
+fn a_root_key_is_not_an_agent_key() {
+    assert!(check_agent_key_template(&public_with(false, None)).is_err());
+}

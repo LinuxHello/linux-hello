@@ -25,6 +25,10 @@
 //! the key of an HMAC and is never sent. A plain password session would put it on the interface
 //! in clear (`tpm_sessions_encrypt_the_authorisation_value` and its control).
 //!
+//! The provider also makes the Agent's own key, A: a signing key under the same primary, exempt
+//! from the TPM's lockout, which the match branch of the root key will ask to sign each use
+//! (ADR-0029, decision 4). Its password is a random value the Agent keeps.
+//!
 //! Not here yet: persistent handles (the blobs are kept on disk, so a primary is made again,
 //! identically, from the owner hierarchy's seed, when needed).
 //!
@@ -37,11 +41,13 @@ use tss_esapi::constants::response_code::Tss2ResponseCodeKind;
 use tss_esapi::constants::{CapabilityType, PropertyTag, SessionType};
 use tss_esapi::handles::KeyHandle;
 use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
+use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::key_bits::RsaKeyBits;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::interface_types::session_handles::AuthSession;
 use tss_esapi::structures::{
-    Auth, CapabilityData, Digest, KeyedHashScheme, MaxBuffer, Private, Public, PublicBuilder,
+    Auth, CapabilityData, Digest, EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme,
+    KeyedHashScheme, MaxBuffer, Private, Public, PublicBuilder, PublicEccParametersBuilder,
     PublicKeyedHashParameters, RsaExponent, SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -216,6 +222,30 @@ impl Tpm {
         });
         self.end(session);
         let created = created.map_err(classify)?;
+        blobs_of(&created.out_public, &created.out_private)
+    }
+
+    /// Makes the Agent's own key, A (of the template `agent_key_template`), whose password is `auth`, and returns
+    /// its blobs (ADR-0029, decision 4). The password crosses the TPM interface only in a session
+    /// salted to the primary, as for [`Tpm::enrol`] and for the same reason: there is no record yet
+    /// to name a key to trust (`tpm_sessions_encrypt_the_value_of_the_agent_key`). The key is not
+    /// loaded, and nothing counts in the TPM's dictionary-attack counter. The key the TPM answers
+    /// with is checked against the template before its blobs are handed out, so the Agent never
+    /// stores a key of another shape.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError`] when the TPM refuses, or answers with a key that is not of the template.
+    pub fn make_agent_key(&mut self, auth: &[u8; AUTH_BYTES]) -> Result<Blobs, TpmError> {
+        let auth = auth_of(auth)?;
+        let primary = self.primary;
+        let session = self.encrypted_session(primary)?;
+        let created = self.context.execute_with_session(Some(session), |c| {
+            c.create(primary, agent_key_template()?, Some(auth), None, None, None)
+        });
+        self.end(session);
+        let created = created.map_err(classify)?;
+        check_agent_key_template(&created.out_public)?;
         blobs_of(&created.out_public, &created.out_private)
     }
 
@@ -519,6 +549,77 @@ fn proof_template() -> Result<Public, tss_esapi::Error> {
         ))
         .with_keyed_hash_unique_identifier(Digest::default())
         .build()
+}
+
+/// The template of the Agent's own key, A (ADR-0029, decision 4): an ECC key on NIST P-256 that
+/// signs with ECDSA over SHA-256, made by the TPM (`sensitiveDataOrigin`) and bound to it
+/// (`fixedTPM`, `fixedParent`), used with its password (`userWithAuth`), and exempt from the TPM's
+/// lockout (`noDA`), so that a fault in the Agent cannot lock the TPM for everyone. It is not
+/// restricted, because it must sign the TPM's nonce for `PolicySigned`, and it has no policy.
+fn agent_key_template() -> Result<Public, tss_esapi::Error> {
+    let attributes = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_user_with_auth(true)
+        .with_sign_encrypt(true)
+        .with_no_da(true)
+        .build()?;
+    PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::Ecc)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attributes)
+        .with_ecc_parameters(
+            PublicEccParametersBuilder::new()
+                .with_ecc_scheme(EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)))
+                .with_curve(EccCurve::NistP256)
+                .with_is_signing_key(true)
+                .with_is_decryption_key(false)
+                .with_restricted(false)
+                .with_symmetric(SymmetricDefinitionObject::Null)
+                .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+                .build()?,
+        )
+        .with_ecc_unique_identifier(EccPoint::default())
+        .build()
+}
+
+/// Refuses an Agent key that is not one [`agent_key_template`] makes: another type or curve, a
+/// policy, or other attributes. Above all one without `noDA`, whose use could count toward the
+/// lockout (`an_agent_key_without_no_da_is_refused`); one without `sensitiveDataOrigin` or
+/// `fixedTPM`, whose secret could be known outside this TPM
+/// (`an_agent_key_the_tpm_did_not_make_is_refused`); and a restricted one, which could never sign a
+/// nonce (`a_restricted_agent_key_is_refused`). Only the `unique` field is left out: the TPM fills
+/// it in.
+fn check_agent_key_template(public: &Public) -> Result<(), TpmError> {
+    let want = agent_key_template().map_err(failed)?;
+    match (public, &want) {
+        (
+            Public::Ecc {
+                object_attributes,
+                name_hashing_algorithm,
+                auth_policy,
+                parameters,
+                ..
+            },
+            Public::Ecc {
+                object_attributes: want_attributes,
+                name_hashing_algorithm: want_name,
+                auth_policy: want_policy,
+                parameters: want_parameters,
+                ..
+            },
+        ) if object_attributes == want_attributes
+            && name_hashing_algorithm == want_name
+            && auth_policy == want_policy
+            && parameters == want_parameters =>
+        {
+            Ok(())
+        }
+        _ => Err(TpmError::Failed(
+            "the Agent key is not one this provider made".to_string(),
+        )),
+    }
 }
 
 /// A history key's blobs and the keyed hashes it made, in the order of the inputs.

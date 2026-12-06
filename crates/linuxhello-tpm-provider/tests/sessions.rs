@@ -161,6 +161,21 @@ fn tpm_sessions_encrypt_the_value_of_a_new_key() {
 }
 
 #[test]
+fn tpm_sessions_encrypt_the_value_of_the_agent_key() {
+    // ADR-0029, decision 4: the Agent key's password is a secret of the Agent, so it crosses the
+    // TPM interface only encrypted, like a PIN.
+    let Some((_soft, recorder, mut tpm)) = world() else {
+        return;
+    };
+    tpm.make_agent_key(&OLD).unwrap();
+    assert!(recorder.size() > 200, "the recorder saw almost nothing");
+    assert!(
+        !recorder.saw(&OLD),
+        "the value of the Agent key crossed the TPM interface in clear"
+    );
+}
+
+#[test]
 fn tpm_sessions_keep_the_value_of_a_check_off_the_interface() {
     let Some((_soft, recorder, mut tpm)) = world() else {
         return;

@@ -25,6 +25,10 @@ fn every_request_survives_encoding() {
         Request::Enrol { auth: a } => assert_eq!(*a, [7; AUTH_BYTES]),
         _ => panic!("another request"),
     }
+    match roundtrip(&Request::MakeAgentKey { auth: auth(9) }) {
+        Request::MakeAgentKey { auth: a } => assert_eq!(*a, [9; AUTH_BYTES]),
+        _ => panic!("another request"),
+    }
     match roundtrip(&Request::Verify {
         blobs: blobs(),
         auth: auth(8),
