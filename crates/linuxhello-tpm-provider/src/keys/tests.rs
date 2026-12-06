@@ -47,18 +47,31 @@ fn public_with(no_da: bool, policy: Option<Vec<u8>>) -> Public {
 
 #[test]
 fn the_key_that_enrol_makes_is_accepted() {
-    assert_eq!(check_template(&public_with(false, None)), Ok(()));
+    assert_eq!(check_template(&public_with(false, None), None), Ok(()));
 }
 
 #[test]
 fn a_key_with_no_da_is_refused() {
     // R-19, #361: such a key never locks, however many wrong PINs are tried.
-    assert!(check_template(&public_with(true, None)).is_err());
+    assert!(check_template(&public_with(true, None), None).is_err());
 }
 
 #[test]
 fn a_key_with_an_auth_policy_is_refused() {
-    assert!(check_template(&public_with(false, Some(vec![7; 32]))).is_err());
+    assert!(check_template(&public_with(false, Some(vec![7; 32])), None).is_err());
+}
+
+#[test]
+fn a_root_key_with_a_policy_of_another_shape_is_refused() {
+    // ADR-0029, decision 1: the only policy a root key may have is the match branch its record
+    // names; any other could be a way into the key that needs no PIN.
+    let with_policy = public_with(false, Some(vec![7; 32]));
+    assert!(check_template(&with_policy, Some(&[8; 32])).is_err());
+    assert_eq!(check_template(&with_policy, Some(&[7; 32])), Ok(()));
+    assert_eq!(
+        check_template(&public_with(false, None), Some(&[7; 32])),
+        Ok(())
+    );
 }
 
 #[test]
@@ -80,7 +93,7 @@ fn a_key_of_another_type_is_refused() {
         .with_keyed_hash_unique_identifier(Digest::default())
         .build()
         .unwrap();
-    assert!(check_template(&other).is_err());
+    assert!(check_template(&other, None).is_err());
 }
 
 #[test]

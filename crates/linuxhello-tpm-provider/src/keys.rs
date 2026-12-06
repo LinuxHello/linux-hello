@@ -264,7 +264,24 @@ impl Tpm {
     /// [`TpmError::Locked`] while the TPM is in lockout; [`TpmError::Failed`] for a blob that does
     /// not load or any other refusal. Neither is a wrong PIN.
     pub fn verify(&mut self, blobs: &Blobs, auth: &[u8; AUTH_BYTES]) -> Result<bool, TpmError> {
-        let key = self.load(blobs)?;
+        self.verify_bound(blobs, auth, None)
+    }
+
+    /// [`Tpm::verify`] for a root key that may have the match branch of `unlock` as its policy
+    /// (ADR-0029, decision 1; [`Tpm::enrol_with_unlock`]). The PIN works on such a key exactly as
+    /// on one without a policy (`the_pin_still_opens_a_root_key_with_the_match_branch`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Tpm::verify`], and [`TpmError::Failed`] for a root key whose policy is neither empty
+    /// nor the match branch of `unlock` (`a_root_key_with_a_policy_of_another_shape_is_refused`).
+    pub fn verify_bound(
+        &mut self,
+        blobs: &Blobs,
+        auth: &[u8; AUTH_BYTES],
+        unlock: Option<&Unlock>,
+    ) -> Result<bool, TpmError> {
+        let key = self.load_root(blobs, unlock)?;
         let session = match self.encrypted_session(key) {
             Ok(session) => session,
             Err(error) => {
@@ -295,7 +312,25 @@ impl Tpm {
         old: &[u8; AUTH_BYTES],
         new: &[u8; AUTH_BYTES],
     ) -> Result<Blobs, TpmError> {
-        let key = self.load(blobs)?;
+        self.change_auth_bound(blobs, old, new, None)
+    }
+
+    /// [`Tpm::change_auth`] for a root key that may have the match branch of `unlock` as its
+    /// policy. The policy stays: the match branch still opens the key after a PIN change
+    /// (`a_pin_change_keeps_the_match_branch`). K's password is not changed here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tpm::change_auth`], and [`TpmError::Failed`] for a root key whose policy is neither
+    /// empty nor the match branch of `unlock`.
+    pub fn change_auth_bound(
+        &mut self,
+        blobs: &Blobs,
+        old: &[u8; AUTH_BYTES],
+        new: &[u8; AUTH_BYTES],
+        unlock: Option<&Unlock>,
+    ) -> Result<Blobs, TpmError> {
+        let key = self.load_root(blobs, unlock)?;
         let primary = self.primary;
         let old = auth_of(old)?;
         let new = auth_of(new)?;
@@ -327,7 +362,7 @@ impl Tpm {
     /// a blob that is not a key at all); [`TpmError::Locked`] in lockout.
     pub fn root_key_loads(&mut self, blobs: &Blobs) -> Result<bool, TpmError> {
         let public = Public::unmarshall(&blobs.public).map_err(failed)?;
-        check_template(&public)?;
+        check_template(&public, None)?;
         let private = Private::try_from(blobs.private.clone()).map_err(failed)?;
         let primary = self.primary;
         let loaded = self
@@ -445,10 +480,19 @@ impl Tpm {
         Ok(macs)
     }
 
-    /// Loads the root key of `blobs` under the primary.
+    /// Loads the root key of `blobs` under the primary. It must have no policy.
     fn load(&mut self, blobs: &Blobs) -> Result<KeyHandle, TpmError> {
+        self.load_root(blobs, None)
+    }
+
+    /// Loads the root key of `blobs` under the primary. Its policy must be empty, or the match
+    /// branch recorded in `unlock` ([`check_template`]).
+    fn load_root(&mut self, blobs: &Blobs, unlock: Option<&Unlock>) -> Result<KeyHandle, TpmError> {
         let public = Public::unmarshall(&blobs.public).map_err(failed)?;
-        check_template(&public)?;
+        check_template(
+            &public,
+            unlock.and_then(|unlock| unlock.match_branch.as_ref()),
+        )?;
         let private = Private::try_from(blobs.private.clone()).map_err(failed)?;
         let primary = self.primary;
         self.context
@@ -543,6 +587,31 @@ fn storage_template() -> Result<Public, tss_esapi::Error> {
         RsaKeyBits::Rsa2048,
         RsaExponent::default(),
     )
+}
+
+/// [`storage_template`] with `policy` as its authorisation policy: the root key with the match
+/// branch (ADR-0029, decision 1). Its password, and `userWithAuth`, stay as they are, so the PIN
+/// opens it without a policy session.
+fn root_template(policy: Digest) -> Result<Public, tss_esapi::Error> {
+    match storage_template()? {
+        Public::Rsa {
+            object_attributes,
+            name_hashing_algorithm,
+            parameters,
+            unique,
+            ..
+        } => PublicBuilder::new()
+            .with_public_algorithm(PublicAlgorithm::Rsa)
+            .with_name_hashing_algorithm(name_hashing_algorithm)
+            .with_object_attributes(object_attributes)
+            .with_auth_policy(policy)
+            .with_rsa_parameters(parameters)
+            .with_rsa_unique_identifier(unique)
+            .build(),
+        _ => Err(tss_esapi::Error::WrapperError(
+            tss_esapi::WrapperErrorKind::InconsistentParams,
+        )),
+    }
 }
 
 /// The template of the throwaway child that proves a PIN: an HMAC key (keyed hash, SHA-256) that
@@ -711,12 +780,15 @@ fn check_proof_key_template(public: &Public, refusal: &str) -> Result<(), TpmErr
 }
 
 /// Refuses a key that is not the key `enrol` makes: another type, other attributes (above
-/// all one without dictionary-attack protection, `noDA`), a policy, or other parameters. Anyone
+/// all one without dictionary-attack protection, `noDA`), other parameters, or a policy other than
+/// none or `match_branch`, the digest of the match branch that [`Tpm::enrol_with_unlock`] gave
+/// the key and recorded in its [`Unlock`]. Any other policy could be a second way into the key
+/// that needs no PIN (`a_root_key_with_a_policy_of_another_shape_is_refused`). Anyone
 /// with access to the TPM can make a child of the deterministic primary with an authorisation and
 /// attributes of their choice; without this check such a key would load and verify, and its wrong
 /// guesses would never lock (`a_key_with_no_da_is_refused`, review finding R-19, #361). Only the
 /// `unique` field is left out: the TPM fills it in.
-fn check_template(public: &Public) -> Result<(), TpmError> {
+fn check_template(public: &Public, match_branch: Option<&[u8; 32]>) -> Result<(), TpmError> {
     let want = storage_template().map_err(failed)?;
     match (public, &want) {
         (
@@ -736,7 +808,8 @@ fn check_template(public: &Public) -> Result<(), TpmError> {
             },
         ) if object_attributes == want_attributes
             && name_hashing_algorithm == want_name
-            && auth_policy == want_policy
+            && (auth_policy == want_policy
+                || match_branch.is_some_and(|branch| auth_policy.value() == branch.as_slice()))
             && parameters == want_parameters =>
         {
             Ok(())
