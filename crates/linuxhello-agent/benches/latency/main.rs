@@ -12,6 +12,12 @@
 //! same Linux user: a real second uid needs root and the system bus, which the confinement run
 //! (`make vm-test-agent` in the workstation repository) covers.
 //!
+//! The writer of the "+ writer" situations changes the user's policy layer on disk itself and
+//! then asks the Agent for the effective policy, because `SetUserPolicy` needs the user's PIN
+//! (ADR-0018, amendment of 2026-12-06). So the load on the timed calls is the Agent reading the
+//! changed layer under its request lock, not the Agent writing it. Each turn the writer checks
+//! that the Agent read the value it stored, and stops the benchmark if not.
+//!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 #[path = "../../tests/common/mod.rs"]
@@ -43,7 +49,8 @@ struct Situation {
     name: &'static str,
     /// Callers at once, each with its own connection and its own prompt.
     callers: usize,
-    /// Whether a second connection calls `SetUserPolicy` in a loop.
+    /// Whether a second thread stores the user's policy layer in a loop and reads the effective
+    /// policy back over the bus.
     writer: bool,
 }
 
@@ -121,26 +128,50 @@ fn caller(daemon: &Daemon, index: usize, method: &str) -> Result<Vec<Duration>, 
     })
 }
 
-/// Runs one method in one situation and returns all timed calls of all callers.
-fn measure(daemon: &Daemon, situation: &Situation, method: &str) -> Result<Vec<Duration>, String> {
+/// The writer of the "+ writer" situations: until `done`, stores the user's layer in `store`,
+/// alternating two texts, and asks the Agent for the effective policy each turn. Fails when a
+/// call fails or when the Agent's answer does not hold the value just stored. Removes the layer
+/// when it stops, so that the next situation starts from no layer.
+fn writer(daemon: &Daemon, store: &UserPolicyStore, done: &AtomicBool) -> Result<(), String> {
+    let result = run(async {
+        let connection = connect(daemon).await;
+        let mut turn = 0_usize;
+        while !done.load(Ordering::Relaxed) {
+            let allowed = turn % 2 == 1;
+            store
+                .set(my_uid(), &policy_text(allowed))
+                .map_err(|e| format!("storing the layer: {e:?}"))?;
+            let (text, _managed): (String, Vec<String>) =
+                call(&connection, "GetEffectivePolicy", &())
+                    .await
+                    .and_then(|reply| reply.body().deserialize())
+                    .map_err(|e| format!("GetEffectivePolicy: {e}"))?;
+            if !text.contains(&format!("biometrics_allowed = {allowed}")) {
+                return Err("the Agent did not read the changed layer".to_string());
+            }
+            turn += 1;
+        }
+        Ok::<(), String>(())
+    });
+    let removed = store
+        .set(my_uid(), "")
+        .map_err(|e| format!("removing the layer: {e:?}"));
+    result.and(removed)
+}
+
+/// Runs one method in one situation and returns all timed calls of all callers; `store` is the
+/// Agent's user policy store, which the writer changes.
+fn measure(
+    daemon: &Daemon,
+    store: &UserPolicyStore,
+    situation: &Situation,
+    method: &str,
+) -> Result<Vec<Duration>, String> {
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let writer = situation.writer.then(|| {
-            scope.spawn(|| {
-                run(async {
-                    let connection = connect(daemon).await;
-                    let texts = [policy_text(false), policy_text(true)];
-                    let mut turn = 0;
-                    while !done.load(Ordering::Relaxed) {
-                        call(&connection, "SetUserPolicy", &texts[turn % 2])
-                            .await
-                            .map_err(|e| format!("SetUserPolicy: {e}"))?;
-                        turn += 1;
-                    }
-                    Ok::<(), String>(())
-                })
-            })
-        });
+        let writer = situation
+            .writer
+            .then(|| scope.spawn(|| writer(daemon, store, &done)));
         let callers: Vec<_> = (0..situation.callers)
             .map(|index| scope.spawn(move || caller(daemon, index, method)))
             .collect();
@@ -171,6 +202,7 @@ fn ms(duration: Duration) -> String {
 fn main() -> ExitCode {
     let daemon = Daemon::start();
     let store_dir = private_tempdir();
+    let store = UserPolicyStore::new(store_dir.path());
     let _service = run(serve_with(
         Builder::address(daemon.address.as_str()),
         Config::new(vec![]),
@@ -187,7 +219,7 @@ fn main() -> ExitCode {
     let mut p99s = Vec::new();
     for method in METHODS {
         for situation in &SITUATIONS {
-            let mut samples = match measure(&daemon, situation, method) {
+            let mut samples = match measure(&daemon, &store, situation, method) {
                 Ok(samples) => samples,
                 Err(error) => {
                     eprintln!("the benchmark stopped: {error}");
