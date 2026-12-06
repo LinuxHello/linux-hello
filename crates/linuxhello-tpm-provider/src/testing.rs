@@ -88,6 +88,64 @@ impl SoftTpm {
         open_when_ready(&self.tcti())
     }
 
+    /// Simulates a reboot: the TPM is shut down orderly, loses its power and starts again with
+    /// `Startup(Clear)`, which empties every index of type `clear_stclear` and forgets every loaded
+    /// key and session. The caller drops its [`Tpm`] before and opens a new one after.
+    ///
+    /// # Panics
+    ///
+    /// As [`SoftTpm::suspend`].
+    pub fn reboot(&self) {
+        self.power_cycle(tss_esapi::constants::StartupType::Clear);
+    }
+
+    /// Simulates a suspend to RAM and a resume: the TPM saves its state at `Shutdown(State)`, loses
+    /// its power and is started again with `Startup(State)`, which restores it, so an index of type
+    /// `clear_stclear` keeps its value. The caller drops its [`Tpm`] before and opens a new one after.
+    ///
+    /// # Panics
+    ///
+    /// When swtpm refuses the shutdown or the start, when `swtpm_ioctl` cannot cut its power, and
+    /// when swtpm has already started itself again after the power cut (`TPM_RC_INITIALIZE`): then
+    /// the start the test asked for never happened, and a test would pass on a simulation that is
+    /// not the one it names.
+    pub fn suspend(&self) {
+        self.power_cycle(tss_esapi::constants::StartupType::State);
+    }
+
+    /// Shuts the TPM down with `kind`, cuts its power with `swtpm_ioctl -i` (the control channel's
+    /// `CMD_INIT`, which swtpm takes as a power cycle) and starts it with the same `kind`.
+    fn power_cycle(&self, kind: tss_esapi::constants::StartupType) {
+        use tss_esapi::constants::response_code::Tss2ResponseCodeKind;
+        let tcti = self
+            .tcti()
+            .parse::<tss_esapi::TctiNameConf>()
+            .expect("the TCTI of the software TPM");
+        let mut context =
+            tss_esapi::Context::new(tcti.clone()).expect("connect to the software TPM");
+        context.shutdown(kind).expect("shut the software TPM down");
+        drop(context);
+        let status = Command::new("swtpm_ioctl")
+            .args(["--tcp", &format!("127.0.0.1:{}", self.port + 1), "-i"])
+            .stdout(Stdio::null())
+            .status()
+            .expect("run swtpm_ioctl");
+        assert!(status.success(), "swtpm_ioctl -i failed: {status}");
+        let mut context = tss_esapi::Context::new(tcti).expect("connect to the software TPM again");
+        match context.startup(kind) {
+            Ok(()) => {}
+            Err(tss_esapi::Error::Tss2Error(rc))
+                if rc.kind() == Some(Tss2ResponseCodeKind::Initialize) =>
+            {
+                panic!(
+                    "swtpm started itself after the power cut, so the start of type {kind:?} this \
+                     test asked for was not made"
+                )
+            }
+            Err(error) => panic!("start the software TPM: {error}"),
+        }
+    }
+
     /// Whether this swtpm answers a real command within a few seconds. A connection that is accepted
     /// proves little: another listener on the port, a swtpm that is still starting and one that died a
     /// moment after it listened all accept. Asking for a property of the TPM proves that it is this
