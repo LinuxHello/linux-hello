@@ -56,3 +56,18 @@ function toggled(userPolicy, policyJson, context, method, on) {
     var list = METHODS.filter(function (m) { return m === method ? on : row.methods[m]; });
     return withMethods(userPolicy, context, list);
 }
+
+// The words for policyResult: how the last save of the person's own layer ended.
+function saveResultText(policyResult) {
+    if (policyResult === "") return "";
+    if (policyResult === "saving") return "Saving…";
+    if (policyResult === "saved") return "Saved.";
+    if (policyResult.indexOf("failure: not-recognised") === 0) return "The PIN is not right. Nothing was changed.";
+    if (policyResult.indexOf("locked") === 0) return "The PIN is locked after too many wrong tries. Try again later. Nothing was changed.";
+    if (policyResult.indexOf("cancelled") === 0) return "Nothing was changed.";
+    if (policyResult === "Unavailable" || policyResult === "NoAnswer") return "Linux Hello did not answer. Nothing was changed.";
+    if (policyResult === "InvalidPolicy") return "That change is not allowed by the policy; nothing was saved.";
+    if (policyResult === "InvalidArgument") return "Set a PIN first: changing where each method works needs your PIN.";
+    if (policyResult.indexOf("failure") === 0) return "Linux Hello did not save that change: it would leave a way of signing in with no method, or your administrator does not allow it.";
+    return "The change was not saved (" + policyResult + ").";
+}

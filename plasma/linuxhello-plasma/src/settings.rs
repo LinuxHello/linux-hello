@@ -3,9 +3,12 @@
 //!
 //! `refresh()` reads the conditions (`GetStatus`), the PIN's state (`GetPinState`), the PIN rules
 //! (`GetPinRules`), the policy in force with what the administrator manages (`GetEffectivePolicy`)
-//! and the user's own layer (`GetUserPolicy`), and hands each to QML as JSON. `setUserPolicy(text)`
-//! writes the user's layer (`SetUserPolicy`); the Agent refuses what the administrator forbids, the
-//! page only shows it. `setPin(new)` and `changePin(current, new)` run a PIN change as
+//! and the user's own layer (`GetUserPolicy`), and hands each to QML as JSON. `setUserPolicyText(text, pin)`
+//! writes the user's layer: `SetUserPolicy` on a prompt, with the PIN on the PIN socket, as the
+//! Agent asks before it changes how the person signs in (ADR-0018, amendment of 2026-12-06;
+//! `saving_the_policy_sends_the_toml_unchanged_and_the_pin_only_over_the_pin_socket`). The Agent
+//! refuses what the administrator forbids, the page only shows it; how the save ended is
+//! `policyResult`. `setPin(new)` and `changePin(current, new)` run a PIN change as
 //! `linuxhello-ctl pin` does: `OpenPrompt`, `Subscribe`, `SetPin` or `ChangePin`, then for each PIN
 //! `ExpectPin` and the PIN itself on the Agent's PIN socket, never on the bus (ADR-0021,
 //! `a_pin_goes_only_over_the_pin_socket_and_never_on_the_bus`), then the prompt's `Result`.
@@ -89,6 +92,9 @@ pub struct AgentSettingsRust {
     pub(crate) finger_progress: QString,
     /// The last reset: empty, `resetting`, `reset`, or why not (`cancelled: `, `failure: …`).
     pub(crate) reset_result: QString,
+    /// The last save of the user's layer: empty, `saving`, `saved`, or why not
+    /// (`failure: not-recognised` for a wrong PIN, `InvalidPolicy`, …).
+    pub(crate) policy_result: QString,
 }
 
 /// What `refresh` read, as JSON texts for QML, and the first error met.
@@ -214,17 +220,33 @@ where
     reply.body().deserialize::<T>()
 }
 
-/// Writes the user's own policy layer. `text` goes to the Agent unchanged
-/// (`set_user_policy_sends_the_toml_unchanged`).
+/// Writes the user's own policy layer: `SetUserPolicy` on a prompt, with the caller's PIN on the
+/// PIN socket after it, as the Agent asks (ADR-0018, amendment of 2026-12-06). `text` goes to the
+/// Agent unchanged, and the PIN never goes on the bus
+/// (`saving_the_policy_sends_the_toml_unchanged_and_the_pin_only_over_the_pin_socket`). `Ok(())`
+/// once the layer is stored; otherwise as for [`pin_flow`] (`InvalidPolicy` for a text the schema
+/// refuses, `failure: not-recognised` for a wrong PIN).
 ///
 /// # Errors
 ///
-/// The Agent's error name, such as `InvalidPolicy` or `Denied`.
-pub(crate) async fn write_policy(connection: &Connection, text: &str) -> Result<(), String> {
-    call(connection, "SetUserPolicy", &(text,))
-        .await
-        .map(|_| ())
-        .map_err(|e| error_name(&e))
+/// As described; never the PIN.
+pub(crate) async fn write_policy_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    text: &str,
+    pin: Zeroizing<Vec<u8>>,
+) -> Result<(), String> {
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "policy",
+        ("SetUserPolicy", Some(text)),
+        &[pin],
+        &mut |_, _, _| {},
+    )
+    .await
 }
 
 /// Sends one PIN on the PIN socket: two bytes of length, the PIN, and the Agent's reply byte.
@@ -553,22 +575,21 @@ impl AgentSettings {
         });
     }
 
-    /// Writes the user's own policy layer, then reads everything again.
-    pub fn set_user_policy_text(self: Pin<&mut Self>, text: &QString) {
+    /// Writes the user's own policy layer after the PIN, on a thread of its own, then reads
+    /// everything again; says how it ended in `policyResult` (`saved`, or why not).
+    pub fn set_user_policy_text(self: Pin<&mut Self>, text: &QString, pin: &QString) {
         let text = text.to_string();
-        let qt = self.qt_thread();
-        std::thread::spawn(move || {
-            let result = futures_lite::future::block_on(async {
-                let connection = Connection::system().await.map_err(|e| error_name(&e))?;
-                write_policy(&connection, &text).await
-            });
-            let _ = qt.queue(move |mut object| {
-                object
-                    .as_mut()
-                    .set_error(QString::from(result.err().unwrap_or_default().as_str()));
-                object.as_mut().refresh();
-            });
-        });
+        let pin = Zeroizing::new(pin.to_string().into_bytes());
+        self.run_action(
+            Self::set_policy_result,
+            "saving",
+            "saved",
+            move |connection, socket| {
+                Box::pin(async move {
+                    write_policy_flow(connection, socket, my_uid(), &text, pin).await
+                })
+            },
+        );
     }
 
     /// Sets the caller's first PIN.
