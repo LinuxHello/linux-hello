@@ -65,6 +65,21 @@ impl TpmClient {
         }
     }
 
+    /// Makes the Agent's own key, A, whose password is `auth` (ADR-0029, decision 4). Needs no PIN
+    /// and counts nothing in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the provider or the TPM does not give a key.
+    pub fn make_agent_key(&self, auth: Auth) -> Result<Blobs, ClientError> {
+        let answer = self.call(&Request::MakeAgentKey { auth })?;
+        match (answer.status, answer.blobs) {
+            (STATUS_OK, Some(blobs)) => Ok(blobs),
+            (STATUS_LOCKED, _) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
     /// Whether `auth` is the authorisation of the root key in `blobs`.
     ///
     /// # Errors

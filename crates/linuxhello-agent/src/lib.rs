@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agentkey;
 pub mod api;
 pub mod audit;
 pub mod bus;
