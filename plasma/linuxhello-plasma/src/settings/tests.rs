@@ -85,11 +85,11 @@ impl FakeAgent {
         self.calls.lock().unwrap().push("GetUserPolicy".into());
         "# mine\n".into()
     }
-    async fn set_user_policy(&self, text: &str) {
+    async fn set_user_policy(&self, id: &str, text: &str) {
         self.calls
             .lock()
             .unwrap()
-            .push(format!("SetUserPolicy {text}"));
+            .push(format!("SetUserPolicy {id} {text}"));
     }
     async fn open_prompt(&self, id: &str, subject: i64) {
         self.calls
@@ -228,14 +228,61 @@ fn a_refused_call_is_shown_as_its_error_name() {
 
 #[test]
 #[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
-fn set_user_policy_sends_the_toml_unchanged() {
+fn saving_the_policy_sends_the_toml_unchanged_and_the_pin_only_over_the_pin_socket() {
     let daemon = Daemon::start();
-    futures_lite::future::block_on(async {
-        let (_agent, calls, client) = setup(&daemon, false).await;
-        let text = "[context.sudo]\nmethods = [\"pin\"] # ünïcode\n";
-        assert_eq!(write_policy(&client, text).await, Ok(()));
-        assert_eq!(*calls.lock().unwrap(), [format!("SetUserPolicy {text}")]);
+    let dir = std::env::temp_dir().join(format!("lh-settings-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("pin.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let got = Arc::clone(&received);
+    let pins = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut frame = Vec::new();
+        stream.read_to_end(&mut frame).unwrap();
+        got.lock().unwrap().push(frame[2..].to_vec());
+        stream.write_all(&[0]).unwrap();
     });
+    futures_lite::future::block_on(async {
+        let (agent, calls, client) = setup(&daemon, false).await;
+        let text = "[context.sudo]\nmethods = [\"pin\"] # ünïcode\n";
+        let answer = answer_when_called(agent, Arc::clone(&calls), "ExpectPin", ("success", ""));
+        let outcome = write_policy_flow(
+            &client,
+            &socket,
+            1000,
+            text,
+            Zeroizing::new(b"246810".to_vec()),
+        )
+        .await;
+        let _agent = answer.join().unwrap();
+        pins.join().unwrap();
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(*received.lock().unwrap(), [b"246810".to_vec()]);
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| !c.contains("246810")),
+            "the PIN was on the bus: {calls:?}"
+        );
+        let members: Vec<&str> = calls.iter().map(|c| c.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            members,
+            [
+                "OpenPrompt",
+                "Subscribe",
+                "SetUserPolicy",
+                "ExpectPin",
+                "ClosePrompt"
+            ]
+        );
+        let set = calls
+            .iter()
+            .find(|c| c.starts_with("SetUserPolicy "))
+            .unwrap();
+        assert!(set.ends_with(&format!(" {text}")), "{set:?}");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

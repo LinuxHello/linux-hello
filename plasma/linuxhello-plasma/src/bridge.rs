@@ -56,13 +56,14 @@ pub mod qobject {
         #[qproperty(QString, finger_result)]
         #[qproperty(QString, finger_progress)]
         #[qproperty(QString, reset_result)]
+        #[qproperty(QString, policy_result)]
         type AgentSettings = super::AgentSettingsRust;
 
         #[qinvokable]
         fn refresh(self: Pin<&mut AgentSettings>);
 
         #[qinvokable]
-        fn set_user_policy_text(self: Pin<&mut AgentSettings>, text: &QString);
+        fn set_user_policy_text(self: Pin<&mut AgentSettings>, text: &QString, pin: &QString);
 
         #[qinvokable]
         fn set_pin(self: Pin<&mut AgentSettings>, new_pin: &QString);
