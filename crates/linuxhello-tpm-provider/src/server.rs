@@ -22,8 +22,8 @@ pub mod watchdog;
 
 use crate::keys::{Tpm, TpmError};
 use crate::wire::{
-    decode_request, encode_limits, encode_response, read_frame, write_frame, Blobs, Request,
-    Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_request, encode_enrolled, encode_limits, encode_response, read_frame, write_frame,
+    Blobs, Request, Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a client may take to send its whole request: a slow or silent one is dropped. It is a
@@ -218,6 +218,30 @@ impl Server {
         if client_gone(&stream) {
             return;
         }
+        if let Request::EnrolWithUnlock {
+            pin,
+            agent,
+            agent_auth,
+        } = &request
+        {
+            let body = match self.tpm.enrol_with_unlock(pin, agent, agent_auth) {
+                Ok((root, unlock)) => {
+                    self.health.note(false);
+                    encode_enrolled(&root, &unlock).unwrap_or_else(|| vec![STATUS_FAILED])
+                }
+                Err(TpmError::Locked) => {
+                    self.health.note(false);
+                    vec![STATUS_LOCKED]
+                }
+                Err(TpmError::Failed(text)) => {
+                    eprintln!("linuxhello-tpm-provider: the TPM refused a request: {text}");
+                    self.health.note(true);
+                    vec![STATUS_FAILED]
+                }
+            };
+            let _ = write_frame(&mut stream, &body);
+            return;
+        }
         if matches!(request, Request::Limits) {
             let body = match self.tpm.limits() {
                 Ok(limits) => encode_limits(&limits),
@@ -248,7 +272,11 @@ impl Server {
         // TPM, and the Agent reads it as "cannot check now", never as a wrong PIN.
         if matches!(
             request,
-            Request::Verify { .. } | Request::ChangeAuth { .. } | Request::HistoryMacs { .. }
+            Request::Verify { .. }
+                | Request::ChangeAuth { .. }
+                | Request::HistoryMacs { .. }
+                | Request::VerifyBound { .. }
+                | Request::OpenWindow { .. }
         ) && matches!(self.tpm.has_headroom(), Ok(false))
         {
             eprintln!(
@@ -295,6 +323,35 @@ impl Server {
                     Some((key, macs)) => (STATUS_OK, Some(key), macs),
                     None => (STATUS_WRONG, None, Vec::new()),
                 }),
+            Request::EnrolWithUnlock { .. } => Err(TpmError::Failed(
+                "an enrolment is answered elsewhere".into(),
+            )),
+            Request::VerifyBound { root, unlock, auth } => self
+                .tpm
+                .verify_bound(&root, &auth, Some(&unlock))
+                .map(|right| (status_of(right), None::<Blobs>, Vec::new())),
+            Request::OpenWindow { root, unlock, pin } => self
+                .tpm
+                .open_window(&root, &unlock, &pin)
+                .map(|right| (status_of(right), None::<Blobs>, Vec::new())),
+            Request::CloseWindow {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+            } => self
+                .tpm
+                .close_window(&root, &unlock, &agent, &agent_auth)
+                .map(|_| (STATUS_OK, None::<Blobs>, Vec::new())),
+            Request::OpenByMatch {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+            } => self
+                .tpm
+                .open_by_match(&root, &unlock, &agent, &agent_auth)
+                .map(|opened| (status_of(opened), None::<Blobs>, Vec::new())),
         };
         match outcome {
             Ok((status, blobs, macs)) => {
@@ -365,6 +422,15 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
             .uid
             .as_raw(),
     )
+}
+
+/// [`STATUS_OK`] for `true`, [`STATUS_WRONG`] for `false`.
+fn status_of(yes: bool) -> u8 {
+    if yes {
+        STATUS_OK
+    } else {
+        STATUS_WRONG
+    }
 }
 
 #[cfg(test)]

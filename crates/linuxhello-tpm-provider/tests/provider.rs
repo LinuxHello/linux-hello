@@ -55,6 +55,52 @@ fn the_agent_key_is_made_through_the_socket() {
 }
 
 #[test]
+fn the_unlock_window_opens_closes_and_gates_the_match_through_the_socket() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let agent = client.make_agent_key(auth(7)).unwrap();
+    let (root, unlock) = client
+        .enrol_with_unlock(auth(1), agent.clone(), auth(7))
+        .unwrap();
+    assert!(unlock.match_branch.is_some());
+    let by_match = || client.open_by_match(root.clone(), unlock.clone(), agent.clone(), auth(7));
+
+    // Open after enrolment; closed by the Agent's key; only the PIN opens it again.
+    assert_eq!(by_match(), Ok(true));
+    assert_eq!(
+        client.close_window(root.clone(), unlock.clone(), agent.clone(), auth(7)),
+        Ok(())
+    );
+    assert_eq!(by_match(), Ok(false));
+    assert_eq!(
+        client.open_window(root.clone(), unlock.clone(), auth(2)),
+        Ok(false)
+    );
+    assert_eq!(by_match(), Ok(false));
+    assert_eq!(
+        client.open_window(root.clone(), unlock.clone(), auth(1)),
+        Ok(true)
+    );
+    assert_eq!(by_match(), Ok(true));
+
+    // The PIN still checks against the root key; a wrong password for A closes nothing.
+    assert_eq!(
+        client.verify_bound(root.clone(), unlock.clone(), auth(1)),
+        Ok(true)
+    );
+    assert_eq!(
+        client.verify_bound(root.clone(), unlock.clone(), auth(2)),
+        Ok(false)
+    );
+    assert_eq!(
+        client.close_window(root.clone(), unlock.clone(), agent.clone(), auth(8)),
+        Err(ClientError::Failed)
+    );
+    assert_eq!(by_match(), Ok(true));
+}
+
+#[test]
 fn the_agent_enrols_verifies_and_changes_the_pin_through_the_socket() {
     let Some(soft) = SoftTpm::start() else { return };
     let (path, _dir, _stop) = provider(&soft, me());

@@ -38,6 +38,8 @@ use tss_esapi::structures::{
 use tss_esapi::traits::UnMarshall;
 use tss_esapi::tss2_esys::TPMA_NV;
 
+pub use crate::wire::Unlock;
+
 use super::{
     auth_of, blobs_of, check_agent_key_template, check_proof_key_template, classify, failed,
     proof_template, root_template, Blobs, Step, Tpm, TpmError, AUTH_BYTES,
@@ -53,31 +55,6 @@ const LAST_INDEX: u32 = 0x01BF_FFFF;
 
 /// The attribute the TPM sets on an index once it has been written (`TPMA_NV_WRITTEN`).
 const WRITTEN: TPMA_NV = 1 << 29;
-
-/// What the provider needs to use a user's unlock index again: K's blobs, U's handle, the
-/// digests of U's two policy branches, and the digest of R's match branch. Nothing here is secret.
-/// A changed field gives nothing: K's name and the two branch digests are part of U's policy, so
-/// the TPM refuses a write made with another one, and [`Tpm::window`] refuses an index whose policy
-/// is not the one these digests make (`an_unlock_index_of_another_shape_is_refused`). The match
-/// branch's digest only lets a root key with exactly that policy load; making such a key needs
-/// the PIN, since R's password is the PIN.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unlock {
-    /// The blobs of K, the PIN-proof key: a keyed-hash key under the storage primary whose
-    /// password is the stretched PIN.
-    pub key: Blobs,
-    /// The handle of U in the TPM's non-volatile storage, from `0x0180_0000` to `0x01BF_FFFF`.
-    pub index: u32,
-    /// The digest of U's pin branch: `PolicyCommandCode(NV_Write)` and `PolicySecret(K)`.
-    pub pin_branch: [u8; 32],
-    /// The digest of U's lock branch: `PolicyCommandCode(NV_Write)`, `PolicyNvWritten(yes)` and
-    /// `PolicySigned(A)`.
-    pub lock_branch: [u8; 32],
-    /// The digest of R's match branch, `PolicyNV(U == 1)` and `PolicySigned(A)`, when R was made
-    /// with it ([`Tpm::enrol_with_unlock`]); `None` for a root key without a policy, which stays
-    /// PIN-only (`a_root_key_without_the_match_branch_stays_pin_only`).
-    pub match_branch: Option<[u8; 32]>,
-}
 
 impl Tpm {
     /// Makes the user's PIN-proof key K with the password `pin`, and the unlock index U whose policy

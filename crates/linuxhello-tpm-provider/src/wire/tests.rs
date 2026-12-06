@@ -200,6 +200,33 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
             key: None,
             inputs: vec![auth(6)],
         },
+        Request::EnrolWithUnlock {
+            pin: auth(1),
+            agent: blobs(),
+            agent_auth: auth(2),
+        },
+        Request::OpenWindow {
+            root: blobs(),
+            unlock: unlock(true),
+            pin: auth(3),
+        },
+        Request::VerifyBound {
+            root: blobs(),
+            unlock: unlock(false),
+            auth: auth(3),
+        },
+        Request::CloseWindow {
+            root: blobs(),
+            unlock: unlock(true),
+            agent: blobs(),
+            agent_auth: auth(4),
+        },
+        Request::OpenByMatch {
+            root: blobs(),
+            unlock: unlock(false),
+            agent: blobs(),
+            agent_auth: auth(4),
+        },
     ] {
         let reserved = request_length(&request);
         let body = encode_request(&request).unwrap();
@@ -289,4 +316,162 @@ fn a_history_request_with_no_input_or_more_than_two_is_refused() {
     assert!(decode_response(&three).is_none());
     let short = [STATUS_OK, 0, 1, 7, 0, 1, 8, 1, 0, 31];
     assert!(decode_response(&short).is_none());
+}
+
+/// An unlock index record, with or without the match branch.
+fn unlock(with_match: bool) -> Unlock {
+    Unlock {
+        key: Blobs {
+            public: vec![5; 40],
+            private: vec![6; 90],
+        },
+        index: 0x0180_0003,
+        pin_branch: [7; 32],
+        lock_branch: [8; 32],
+        match_branch: with_match.then_some([9; 32]),
+    }
+}
+
+#[test]
+fn the_unlock_requests_survive_the_wire() {
+    match roundtrip(&Request::EnrolWithUnlock {
+        pin: auth(1),
+        agent: blobs(),
+        agent_auth: auth(2),
+    }) {
+        Request::EnrolWithUnlock {
+            pin,
+            agent,
+            agent_auth,
+        } => {
+            assert_eq!((*pin, *agent_auth), ([1; AUTH_BYTES], [2; AUTH_BYTES]));
+            assert!(agent == blobs());
+        }
+        _ => panic!("another request"),
+    }
+    for with_match in [false, true] {
+        match roundtrip(&Request::OpenWindow {
+            root: blobs(),
+            unlock: unlock(with_match),
+            pin: auth(3),
+        }) {
+            Request::OpenWindow {
+                root,
+                unlock: u,
+                pin,
+            } => {
+                assert!(root == blobs() && u == unlock(with_match));
+                assert_eq!(*pin, [3; AUTH_BYTES]);
+            }
+            _ => panic!("another request"),
+        }
+        match roundtrip(&Request::VerifyBound {
+            root: blobs(),
+            unlock: unlock(with_match),
+            auth: auth(3),
+        }) {
+            Request::VerifyBound {
+                root,
+                unlock: u,
+                auth: a,
+            } => {
+                assert!(root == blobs() && u == unlock(with_match));
+                assert_eq!(*a, [3; AUTH_BYTES]);
+            }
+            _ => panic!("another request"),
+        }
+        match roundtrip(&Request::CloseWindow {
+            root: blobs(),
+            unlock: unlock(with_match),
+            agent: blobs(),
+            agent_auth: auth(4),
+        }) {
+            Request::CloseWindow {
+                root,
+                unlock: u,
+                agent,
+                agent_auth,
+            } => {
+                assert!(root == blobs() && u == unlock(with_match) && agent == blobs());
+                assert_eq!(*agent_auth, [4; AUTH_BYTES]);
+            }
+            _ => panic!("another request"),
+        }
+        match roundtrip(&Request::OpenByMatch {
+            root: blobs(),
+            unlock: unlock(with_match),
+            agent: blobs(),
+            agent_auth: auth(4),
+        }) {
+            Request::OpenByMatch {
+                root,
+                unlock: u,
+                agent,
+                agent_auth,
+            } => {
+                assert!(root == blobs() && u == unlock(with_match) && agent == blobs());
+                assert_eq!(*agent_auth, [4; AUTH_BYTES]);
+            }
+            _ => panic!("another request"),
+        }
+    }
+}
+
+#[test]
+fn an_unlock_record_of_the_wrong_shape_is_refused() {
+    let good = encode_request(&Request::OpenWindow {
+        root: blobs(),
+        unlock: unlock(true),
+        pin: auth(3),
+    })
+    .unwrap();
+    for length in 0..good.len() {
+        assert!(decode_request(&good[..length]).is_none(), "cut at {length}");
+    }
+    // The unlock record starts after the operation byte and the root key's two fields.
+    let at = 1 + 2 + blobs().public.len() + 2 + blobs().private.len();
+    let index_at = at + 2 + 40 + 2 + 90;
+    // A handle of three bytes instead of four.
+    let mut short_index = good[..index_at].to_vec();
+    short_index.extend_from_slice(&[0, 3, 1, 0x80, 0]);
+    short_index.extend_from_slice(&good[index_at + 6..]);
+    assert!(decode_request(&short_index).is_none());
+    // A match-branch flag that is neither 0 nor 1.
+    let flag_at = index_at + 6 + 2 * (2 + 32);
+    assert_eq!(good[flag_at], 1);
+    let mut bad_flag = good.to_vec();
+    bad_flag[flag_at] = 2;
+    assert!(decode_request(&bad_flag).is_none());
+    // A branch digest of 31 bytes.
+    let mut short_digest = good[..index_at + 6].to_vec();
+    short_digest.extend_from_slice(&[0, 31]);
+    short_digest.extend_from_slice(&[7; 31]);
+    short_digest.extend_from_slice(&good[index_at + 6 + 34..]);
+    assert!(decode_request(&short_digest).is_none());
+}
+
+#[test]
+fn an_enrolment_answer_survives_the_wire_and_a_bad_one_is_refused() {
+    for with_match in [false, true] {
+        let body = encode_enrolled(&blobs(), &unlock(with_match)).unwrap();
+        assert_eq!(
+            decode_enrolled(&body),
+            Some(Ok((blobs(), unlock(with_match))))
+        );
+        for length in 1..body.len() {
+            assert!(
+                decode_enrolled(&body[..length]).is_none(),
+                "cut at {length}"
+            );
+        }
+        let mut longer = body.clone();
+        longer.push(0);
+        assert!(decode_enrolled(&longer).is_none());
+    }
+    for status in [STATUS_WRONG, STATUS_LOCKED, STATUS_FAILED] {
+        assert_eq!(decode_enrolled(&[status]), Some(Err(status)));
+    }
+    assert!(decode_enrolled(&[]).is_none());
+    assert!(decode_enrolled(&[STATUS_OK]).is_none());
+    assert!(decode_enrolled(&[4]).is_none());
 }

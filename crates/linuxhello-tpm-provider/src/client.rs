@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::wire::{
-    decode_limits, decode_response, encode_request, read_frame, write_frame, Auth, Blobs, Request,
-    TpmLimits, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_enrolled, decode_limits, decode_response, encode_request, read_frame, write_frame, Auth,
+    Blobs, Request, TpmLimits, Unlock, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a call to the provider may take: a TPM command takes a fraction of a second, and a
@@ -156,6 +156,115 @@ impl TpmClient {
             })),
             (STATUS_WRONG, None) => Ok(None),
             (STATUS_LOCKED, _) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// Enrols with the match branch (ADR-0029, decision 1): the provider makes the PIN-proof key
+    /// and the unlock index, writes 1 to it with `pin`, then the root key whose password is `pin`
+    /// and whose policy lets the Agent's key `agent` open it while the index holds 1. Returns the
+    /// root key and its [`Unlock`], both for the Agent to keep.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout, [`ClientError::Failed`] otherwise.
+    pub fn enrol_with_unlock(
+        &self,
+        pin: Auth,
+        agent: Blobs,
+        agent_auth: Auth,
+    ) -> Result<(Blobs, Unlock), ClientError> {
+        let answer = self.exchange(&Request::EnrolWithUnlock {
+            pin,
+            agent,
+            agent_auth,
+        })?;
+        match decode_enrolled(&answer) {
+            Some(Ok(enrolled)) => Ok(enrolled),
+            Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// [`TpmClient::verify`] for a root key enrolled with the match branch of `unlock`.
+    ///
+    /// # Errors
+    ///
+    /// As [`TpmClient::verify`].
+    pub fn verify_bound(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        auth: Auth,
+    ) -> Result<bool, ClientError> {
+        self.yes_or_no(&Request::VerifyBound { root, unlock, auth })
+    }
+
+    /// Opens the unlock window with the PIN: `Ok(true)` once the index holds 1, `Ok(false)` for a
+    /// wrong PIN, which counts in the TPM's lockout. The PIN is needed after every reboot
+    /// (invariant 1).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout, [`ClientError::Failed`] otherwise.
+    pub fn open_window(&self, root: Blobs, unlock: Unlock, pin: Auth) -> Result<bool, ClientError> {
+        self.yes_or_no(&Request::OpenWindow { root, unlock, pin })
+    }
+
+    /// Closes the unlock window with the Agent's key: on lock, logout and before suspend (P-15).
+    /// `Ok(())` also when the window was closed already.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the window could not be closed. The caller must then treat it as
+    /// open.
+    pub fn close_window(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        agent: Blobs,
+        agent_auth: Auth,
+    ) -> Result<(), ClientError> {
+        let answer = self.call(&Request::CloseWindow {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+        })?;
+        match answer.status {
+            STATUS_OK => Ok(()),
+            STATUS_LOCKED => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// Opens the root key through the match branch, as a fingerprint or face match does:
+    /// `Ok(true)` when the TPM let it open, `Ok(false)` when the window is not open (P-06).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] for a refusal, such as a signature by another key.
+    pub fn open_by_match(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        agent: Blobs,
+        agent_auth: Auth,
+    ) -> Result<bool, ClientError> {
+        self.yes_or_no(&Request::OpenByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+        })
+    }
+
+    /// The answer to a request whose status says yes ([`STATUS_OK`]) or no ([`STATUS_WRONG`]).
+    fn yes_or_no(&self, request: &Request) -> Result<bool, ClientError> {
+        match self.call(request)?.status {
+            STATUS_OK => Ok(true),
+            STATUS_WRONG => Ok(false),
+            STATUS_LOCKED => Err(ClientError::Locked),
             _ => Err(ClientError::Failed),
         }
     }
