@@ -271,6 +271,10 @@ impl Server {
                 .tpm
                 .enrol(&auth)
                 .map(|b| (STATUS_OK, Some(b), Vec::new())),
+            Request::MakeAgentKey { auth } => self
+                .tpm
+                .make_agent_key(&auth)
+                .map(|b| (STATUS_OK, Some(b), Vec::new())),
             Request::Verify { blobs, auth } => self.tpm.verify(&blobs, &auth).map(|right| {
                 let status = if right { STATUS_OK } else { STATUS_WRONG };
                 (status, None::<Blobs>, Vec::new())
