@@ -5,8 +5,8 @@
 //! and lets it be written only through its own policy. That policy has two branches: the *pin*
 //! branch, which needs a proof of the PIN, and the *lock* branch, which needs a signature by the
 //! Agent's key A and will let the Agent write 0 when the session locks. This module makes U and K,
-//! writes 1 with the PIN, and reads U. Writing 0 with A, which closes the window, is #505; the root
-//! key's match branch that reads U is #500.
+//! writes 1 with the PIN, writes 0 with A, which closes the window, and reads U. The root key's
+//! match branch that reads U is #500.
 //!
 //! Why K: a policy cannot name the root key R's password directly, so U's pin branch asks for the
 //! password of K, a keyed-hash key whose password is the same stretched PIN (decision 3). A wrong
@@ -157,6 +157,108 @@ impl Tpm {
         outcome
     }
 
+    /// Closes the unlock window of `unlock`: writes 0 to U through its lock branch, which the
+    /// Agent calls when the session locks, when the user logs out and before the machine suspends
+    /// (ADR-0029, decisions 2 and 6; P-15, `closing_the_window_writes_zero_to_the_unlock_index`).
+    ///
+    /// In a policy session: `PolicyCommandCode(NV_Write)`, `PolicyNvWritten(yes)`, then
+    /// `PolicySigned` with the Agent's key A from `agent`, whose password is `agent_auth`, over the
+    /// SHA-256 of this session's own TPM nonce and an absent expiry. The TPM makes a new nonce for
+    /// every session, so A's approval writes once and cannot be used again
+    /// (`a_signature_over_an_old_nonce_does_not_close_the_window`), and only A's signature fits U's
+    /// policy (`another_keys_signature_does_not_close_the_window`). A's password is proved in a
+    /// session salted to the root key of `root` (ADR-0021, decision 3).
+    ///
+    /// `Ok(false)` when U has not been written since the last reboot: the window is closed already,
+    /// and the TPM would refuse the lock branch there (`PolicyNvWritten`), so nothing is sent
+    /// (`closing_an_unwritten_window_writes_nothing`). `Ok(true)` once 0 is written. The PIN opens
+    /// the window again afterwards, and nothing else does (`the_pin_opens_the_window_again_after_it_was_closed`).
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::Failed`] when `agent` is not a key of the Agent's template, when the index is
+    /// not the one `unlock` describes, when `agent_auth` is not A's password, or for any other
+    /// refusal. The window is then still open: the caller must treat it as open, not as closed.
+    pub fn close_window(
+        &mut self,
+        root: &Blobs,
+        unlock: &Unlock,
+        agent: &Blobs,
+        agent_auth: &[u8; AUTH_BYTES],
+    ) -> Result<bool, TpmError> {
+        let agent_public = Public::unmarshall(&agent.public).map_err(failed)?;
+        check_agent_key_template(&agent_public)?;
+        let agent_private = Private::try_from(agent.private.clone()).map_err(failed)?;
+        let index = self.open_index(unlock.index)?;
+        let outcome = self.check_index(index, unlock).and_then(|written| {
+            if written {
+                self.write_with_agent(index, root, unlock, agent_public, agent_private, agent_auth)
+                    .map(|()| true)
+            } else {
+                Ok(false)
+            }
+        });
+        self.close_index(index);
+        outcome
+    }
+
+    /// [`Tpm::close_window`] once U is open at `index`, checked and written: loads R and A, and
+    /// writes 0 through the lock branch.
+    fn write_with_agent(
+        &mut self,
+        index: NvIndexHandle,
+        root: &Blobs,
+        unlock: &Unlock,
+        agent_public: Public,
+        agent_private: Private,
+        agent_auth: &[u8; AUTH_BYTES],
+    ) -> Result<(), TpmError> {
+        let r = self.load(root)?;
+        let a = match self.load_under_primary(agent_public, agent_private) {
+            Ok(a) => a,
+            Err(error) => {
+                let _ = self.context.flush_context(r.into());
+                return Err(error);
+            }
+        };
+        let outcome = self.write_zero(index, r, a, unlock, agent_auth);
+        let _ = self.context.flush_context(a.into());
+        let _ = self.context.flush_context(r.into());
+        outcome
+    }
+
+    /// The policy session and the write of [`Tpm::write_with_agent`]: the lock branch with A's
+    /// signature over this session's TPM nonce, `PolicyOR` of both branches, and `NV_Write` of 0.
+    fn write_zero(
+        &mut self,
+        index: NvIndexHandle,
+        r: KeyHandle,
+        a: KeyHandle,
+        unlock: &Unlock,
+        agent_auth: &[u8; AUTH_BYTES],
+    ) -> Result<(), TpmError> {
+        let policy = self.policy_session(SessionType::Policy)?;
+        let written = self
+            .context
+            .tr_sess_get_nonce_tpm(policy.into())
+            .map_err(classify)
+            .and_then(|nonce| {
+                let signature = self.sign_policy(r, a, agent_auth, &nonce)?;
+                self.signed_steps(policy, r, a, nonce, signature)
+            })
+            .and_then(|()| self.either_branch(policy, unlock))
+            .and_then(|()| {
+                let zero = MaxNvBuffer::try_from(vec![0_u8]).map_err(failed)?;
+                self.context
+                    .execute_with_session(Some(policy.into()), |c| {
+                        c.nv_write(NvAuth::NvIndex(index), index, zero, 0)
+                    })
+                    .map_err(classify)
+            });
+        self.end(policy.into());
+        written
+    }
+
     /// [`Tpm::make_unlock`] once the root key is loaded at `r`: makes K, works out the two branch
     /// digests and U's policy, and defines U.
     fn make_unlock_under(
@@ -245,64 +347,74 @@ impl Tpm {
         a: KeyHandle,
         agent_auth: &[u8; AUTH_BYTES],
     ) -> Result<Digest, TpmError> {
-        let signature = self.sign_empty_policy(r, a, agent_auth)?;
+        let signature = self.sign_policy(r, a, agent_auth, &Nonce::default())?;
         let trial = self.policy_session(SessionType::Trial)?;
-        let digest = self.signed_branch(trial, r, a, signature);
+        let digest = self
+            .signed_steps(trial, r, a, Nonce::default(), signature)
+            .and_then(|()| self.context.policy_get_digest(trial).map_err(classify));
         self.end(trial.into());
         digest
     }
 
-    /// The steps of the lock branch in `trial`, and its digest.
+    /// The steps of the lock branch in `session`, a trial or a real policy session:
+    /// `PolicyCommandCode(NV_Write)`, `PolicyNvWritten(yes)` and `PolicySigned` with A at `a`,
+    /// `nonce` and A's `signature` over it. The digest does not depend on `nonce`: `PolicySigned`
+    /// adds only A's name and the empty policyRef to it, so the digest made in a trial session with
+    /// an empty nonce is the one a real session with its TPM nonce reaches.
     ///
     /// `PolicySigned` needs no authorisation, but tss-esapi 7.7.0 refuses to send it without a
     /// first session (`MissingAuthSession`). A session that authorises nothing must encrypt
     /// something, or the TPM refuses it, so it gets the session salted to the root key at `r`,
     /// which encrypts the (empty) nonce on the way in and the timeout on the way out.
-    fn signed_branch(
+    fn signed_steps(
         &mut self,
-        trial: PolicySession,
+        session: PolicySession,
         r: KeyHandle,
         a: KeyHandle,
+        nonce: Nonce,
         signature: Signature,
-    ) -> Result<Digest, TpmError> {
+    ) -> Result<(), TpmError> {
         self.context
-            .policy_command_code(trial, CommandCode::NvWrite)
+            .policy_command_code(session, CommandCode::NvWrite)
             .map_err(classify)?;
         self.context
-            .policy_nv_written(trial, true)
+            .policy_nv_written(session, true)
             .map_err(classify)?;
-        let session = self.encrypted_session(r)?;
-        let signed = self.context.execute_with_session(Some(session), |c| {
+        let salted = self.encrypted_session(r)?;
+        let signed = self.context.execute_with_session(Some(salted), |c| {
             c.policy_signed(
-                trial,
+                session,
                 a.into(),
-                Nonce::default(),
+                nonce,
                 Digest::default(),
                 Nonce::default(),
                 None,
                 signature,
             )
         });
-        self.end(session);
-        signed.map_err(classify)?;
-        self.context.policy_get_digest(trial).map_err(classify)
+        self.end(salted);
+        signed.map_err(classify).map(|_| ())
     }
 
-    /// A's signature over the SHA-256 of the four zero bytes of an absent expiry: what
-    /// `PolicySigned` checks with an empty nonce, cpHash and policyRef. The hash is made by the TPM
+    /// A's signature over the SHA-256 of `nonce` followed by the four zero bytes of an absent
+    /// expiry: what `PolicySigned` checks with that nonce and an empty cpHash and policyRef. An
+    /// empty `nonce` serves for the trial session that works out the lock branch's digest. The hash is made by the TPM
     /// in the null hierarchy, whose ticket is the one an unrestricted key signs with. A's password
     /// is proved in a session salted to the root key at `r`.
-    fn sign_empty_policy(
+    fn sign_policy(
         &mut self,
         r: KeyHandle,
         a: KeyHandle,
         agent_auth: &[u8; AUTH_BYTES],
+        nonce: &Nonce,
     ) -> Result<Signature, TpmError> {
+        let mut signed = nonce.value().to_vec();
+        signed.extend_from_slice(&[0_u8; 4]);
         let (digest, ticket) = self
             .context
             .execute_without_session(|c| {
                 c.hash(
-                    MaxBuffer::try_from(vec![0_u8; 4])?,
+                    MaxBuffer::try_from(signed)?,
                     HashingAlgorithm::Sha256,
                     Hierarchy::Null,
                 )
@@ -608,3 +720,6 @@ fn step_error(step: Step) -> TpmError {
         Step::Tpm(error) => error,
     }
 }
+
+#[cfg(all(test, feature = "testing"))]
+mod tests;
