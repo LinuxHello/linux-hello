@@ -309,10 +309,13 @@ impl Server {
         }
         let outcome = match request {
             Request::Limits => Err(TpmError::Failed("limits are answered elsewhere".into())),
-            Request::Loads { blobs } => self.tpm.root_key_loads(&blobs).map(|loads| {
-                let status = if loads { STATUS_OK } else { STATUS_WRONG };
-                (status, None::<Blobs>, Vec::new())
-            }),
+            Request::Loads { blobs, unlock } => self
+                .tpm
+                .root_key_loads_bound(&blobs, unlock.as_ref())
+                .map(|loads| {
+                    let status = if loads { STATUS_OK } else { STATUS_WRONG };
+                    (status, None::<Blobs>, Vec::new())
+                }),
             Request::Enrol { auth } => self
                 .tpm
                 .enrol(&auth)
@@ -334,9 +337,10 @@ impl Server {
                 auth,
                 key,
                 inputs,
+                unlock,
             } => self
                 .tpm
-                .history_macs(&blobs, &auth, key.as_ref(), &inputs)
+                .history_macs_bound(&blobs, unlock.as_ref(), &auth, key.as_ref(), &inputs)
                 .map(|done| match done {
                     Some((key, macs)) => (STATUS_OK, Some(key), macs),
                     None => (STATUS_WRONG, None, Vec::new()),

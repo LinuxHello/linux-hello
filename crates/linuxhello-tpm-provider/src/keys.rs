@@ -361,8 +361,26 @@ impl Tpm {
     /// [`TpmError::Failed`] for a refusal that is not an integrity failure (no answer from the TPM,
     /// a blob that is not a key at all); [`TpmError::Locked`] in lockout.
     pub fn root_key_loads(&mut self, blobs: &Blobs) -> Result<bool, TpmError> {
+        self.root_key_loads_bound(blobs, None)
+    }
+
+    /// [`Tpm::root_key_loads`] for a root key that may have the match branch recorded in `unlock` as
+    /// its policy ([`check_template`]; `a_bound_root_key_is_seen_to_load`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Tpm::root_key_loads`]; a policy that is neither empty nor `unlock`'s match branch is
+    /// [`TpmError::Failed`].
+    pub fn root_key_loads_bound(
+        &mut self,
+        blobs: &Blobs,
+        unlock: Option<&Unlock>,
+    ) -> Result<bool, TpmError> {
         let public = Public::unmarshall(&blobs.public).map_err(failed)?;
-        check_template(&public, None)?;
+        check_template(
+            &public,
+            unlock.and_then(|unlock| unlock.match_branch.as_ref()),
+        )?;
         let private = Private::try_from(blobs.private.clone()).map_err(failed)?;
         let primary = self.primary;
         let loaded = self
@@ -403,6 +421,25 @@ impl Tpm {
         key: Option<&Blobs>,
         inputs: &[Zeroizing<[u8; AUTH_BYTES]>],
     ) -> Result<Option<KeyAndMacs>, TpmError> {
+        self.history_macs_bound(blobs, None, auth, key, inputs)
+    }
+
+    /// [`Tpm::history_macs`] for a root key that may have the match branch recorded in `unlock` as
+    /// its policy ([`check_template`]). The history key is loaded with the root key's password, as
+    /// without the branch: the root key keeps `userWithAuth` (ADR-0029, decision 1;
+    /// `a_bound_root_key_keeps_its_pin_history`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Tpm::history_macs`].
+    pub fn history_macs_bound(
+        &mut self,
+        blobs: &Blobs,
+        unlock: Option<&Unlock>,
+        auth: &[u8; AUTH_BYTES],
+        key: Option<&Blobs>,
+        inputs: &[Zeroizing<[u8; AUTH_BYTES]>],
+    ) -> Result<Option<KeyAndMacs>, TpmError> {
         let kept = match key {
             Some(key) => {
                 let public = Public::unmarshall(&key.public).map_err(failed)?;
@@ -412,7 +449,7 @@ impl Tpm {
             }
             None => None,
         };
-        let root = self.load(blobs)?;
+        let root = self.load_root(blobs, unlock)?;
         let outcome = self.history_macs_under(root, auth, kept, inputs);
         let _ = self.context.flush_context(root.into());
         match outcome {
@@ -478,11 +515,6 @@ impl Tpm {
             macs.push(mac);
         }
         Ok(macs)
-    }
-
-    /// Loads the root key of `blobs` under the primary. It must have no policy.
-    fn load(&mut self, blobs: &Blobs) -> Result<KeyHandle, TpmError> {
-        self.load_root(blobs, None)
     }
 
     /// Loads the root key of `blobs` under the primary. Its policy must be empty, or the match

@@ -378,3 +378,36 @@ fn a_wrong_current_pin_changes_nothing() {
     assert_eq!(tpm.verify_bound(&root, &PIN, Some(&unlock)), Ok(true));
     assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
 }
+
+#[test]
+fn a_bound_root_key_is_seen_to_load() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, unlock) = made(&mut tpm);
+    assert_eq!(tpm.root_key_loads_bound(&root, Some(&unlock)), Ok(true));
+    // Without its binding the policy is one the provider does not know, and is refused.
+    assert!(tpm.root_key_loads(&root).is_err());
+}
+
+#[test]
+fn a_bound_root_key_keeps_its_pin_history() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, unlock) = made(&mut tpm);
+    let inputs = [zeroize::Zeroizing::new([5; AUTH_BYTES])];
+    let (key, macs) = tpm
+        .history_macs_bound(&root, Some(&unlock), &PIN, None, &inputs)
+        .unwrap()
+        .expect("the PIN gets the hashes");
+    assert_eq!(macs.len(), 1);
+    assert_eq!(
+        tpm.history_macs_bound(&root, Some(&unlock), &WRONG, Some(&key), &inputs),
+        Ok(None),
+        "a wrong PIN gets no hashes"
+    );
+    let again = tpm
+        .history_macs_bound(&root, Some(&unlock), &PIN, Some(&key), &inputs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.1, macs, "the kept history key gives the same hash");
+}

@@ -119,7 +119,21 @@ impl TpmClient {
     /// [`ClientError::Locked`] in lockout, [`ClientError::Failed`] for anything that is not an
     /// answer about the key.
     pub fn key_loads(&self, blobs: Blobs) -> Result<bool, ClientError> {
-        match self.call(&Request::Loads { blobs })?.status {
+        self.key_loads_bound(blobs, None)
+    }
+
+    /// [`TpmClient::key_loads`] for a root key that may have the match branch of `unlock` as its
+    /// policy (ADR-0029).
+    ///
+    /// # Errors
+    ///
+    /// As [`TpmClient::key_loads`].
+    pub fn key_loads_bound(
+        &self,
+        blobs: Blobs,
+        unlock: Option<Unlock>,
+    ) -> Result<bool, ClientError> {
+        match self.call(&Request::Loads { blobs, unlock })?.status {
             STATUS_OK => Ok(true),
             STATUS_WRONG => Ok(false),
             STATUS_LOCKED => Err(ClientError::Locked),
@@ -142,12 +156,30 @@ impl TpmClient {
         key: Option<Blobs>,
         inputs: Vec<Auth>,
     ) -> Result<Option<HistoryAnswer>, ClientError> {
+        self.history_macs_bound(blobs, None, auth, key, inputs)
+    }
+
+    /// [`TpmClient::history_macs`] for a root key that may have the match branch of `unlock` as its
+    /// policy (ADR-0029).
+    ///
+    /// # Errors
+    ///
+    /// As [`TpmClient::history_macs`].
+    pub fn history_macs_bound(
+        &self,
+        blobs: Blobs,
+        unlock: Option<Unlock>,
+        auth: Auth,
+        key: Option<Blobs>,
+        inputs: Vec<Auth>,
+    ) -> Result<Option<HistoryAnswer>, ClientError> {
         let wanted = inputs.len();
         let answer = self.call(&Request::HistoryMacs {
             blobs,
             auth,
             key,
             inputs,
+            unlock,
         })?;
         match (answer.status, answer.blobs) {
             (STATUS_OK, Some(key)) if answer.macs.len() == wanted => Ok(Some(HistoryAnswer {

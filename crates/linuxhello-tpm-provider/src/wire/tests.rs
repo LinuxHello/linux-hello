@@ -161,11 +161,21 @@ fn a_limits_request_is_one_byte() {
 
 #[test]
 fn a_loads_request_survives_encoding_and_is_exactly_one_request() {
-    match roundtrip(&Request::Loads { blobs: blobs() }) {
-        Request::Loads { blobs: b } => assert_eq!(b, blobs()),
+    match roundtrip(&Request::Loads {
+        blobs: blobs(),
+        unlock: None,
+    }) {
+        Request::Loads {
+            blobs: b,
+            unlock: None,
+        } => assert_eq!(b, blobs()),
         _ => panic!("another request"),
     }
-    let body = encode_request(&Request::Loads { blobs: blobs() }).unwrap();
+    let body = encode_request(&Request::Loads {
+        blobs: blobs(),
+        unlock: None,
+    })
+    .unwrap();
     assert_eq!(body[0], 5);
     let mut longer = body.to_vec();
     longer.push(0);
@@ -177,7 +187,14 @@ fn a_loads_request_survives_encoding_and_is_exactly_one_request() {
 fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
     for request in [
         Request::Limits,
-        Request::Loads { blobs: blobs() },
+        Request::Loads {
+            blobs: blobs(),
+            unlock: None,
+        },
+        Request::Loads {
+            blobs: blobs(),
+            unlock: Some(unlock(true)),
+        },
         Request::Enrol { auth: auth(1) },
         Request::Verify {
             blobs: blobs(),
@@ -193,12 +210,21 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
             auth: auth(5),
             key: Some(blobs()),
             inputs: vec![auth(6), auth(7)],
+            unlock: None,
+        },
+        Request::HistoryMacs {
+            blobs: blobs(),
+            auth: auth(5),
+            key: Some(blobs()),
+            inputs: vec![auth(6), auth(7)],
+            unlock: Some(unlock(true)),
         },
         Request::HistoryMacs {
             blobs: blobs(),
             auth: auth(5),
             key: None,
             inputs: vec![auth(6)],
+            unlock: None,
         },
         Request::EnrolWithUnlock {
             pin: auth(1),
@@ -249,6 +275,7 @@ fn history(key: Option<Blobs>, inputs: Vec<Auth>) -> Request {
         auth: auth(9),
         key,
         inputs,
+        unlock: None,
     }
 }
 
@@ -261,6 +288,7 @@ fn a_history_request_and_its_answer_survive_the_wire() {
                 auth: a,
                 key: k,
                 inputs,
+                unlock: None,
             } => {
                 assert_eq!(b, blobs());
                 assert_eq!(*a, [9; AUTH_BYTES]);
@@ -497,4 +525,43 @@ fn an_enrolment_answer_survives_the_wire_and_a_bad_one_is_refused() {
     assert!(decode_enrolled(&[]).is_none());
     assert!(decode_enrolled(&[STATUS_OK]).is_none());
     assert!(decode_enrolled(&[4]).is_none());
+}
+
+#[test]
+fn a_loads_and_a_history_request_with_an_unlock_index_survive_the_wire() {
+    match roundtrip(&Request::Loads {
+        blobs: blobs(),
+        unlock: Some(unlock(true)),
+    }) {
+        Request::Loads {
+            blobs: b,
+            unlock: Some(u),
+        } => {
+            assert_eq!(b, blobs());
+            assert_eq!(u, unlock(true));
+        }
+        _ => panic!("another request"),
+    }
+    let bound = Request::HistoryMacs {
+        blobs: blobs(),
+        auth: auth(9),
+        key: Some(blobs()),
+        inputs: vec![auth(1)],
+        unlock: Some(unlock(false)),
+    };
+    let body = encode_request(&bound).unwrap();
+    assert_eq!(body[0], 15);
+    match decode_request(&body) {
+        Some(Request::HistoryMacs {
+            unlock: Some(u),
+            key: Some(_),
+            ..
+        }) => assert_eq!(u, unlock(false)),
+        _ => panic!("another request"),
+    }
+    // The index is the last field: without it, or with a byte more, it is no request.
+    assert!(decode_request(&body[..body.len() - 1]).is_none());
+    let mut longer = body.to_vec();
+    longer.push(0);
+    assert!(decode_request(&longer).is_none());
 }

@@ -95,6 +95,9 @@ pub enum Request {
     Loads {
         /// The key.
         blobs: Blobs,
+        /// Its unlock index, for a root key that may have the match branch of `unlock` as its policy
+        /// (ADR-0029); `None` for a root key without a policy.
+        unlock: Option<Unlock>,
     },
     /// Make a root key whose authorisation is `auth`.
     Enrol {
@@ -136,6 +139,9 @@ pub enum Request {
         key: Option<Blobs>,
         /// The stretched values to hash: one to [`MAX_HISTORY_INPUTS`].
         inputs: Vec<Auth>,
+        /// The root key's unlock index, for a root key that may have the match branch of `unlock` as
+        /// its policy (ADR-0029); `None` for a root key without a policy.
+        unlock: Option<Unlock>,
     },
     /// Enrol with the match branch (ADR-0029, decision 1): make K and U, write 1 to U with `pin`,
     /// then the root key whose password is `pin` and whose policy is the match branch with the
@@ -247,6 +253,12 @@ const OP_OPEN_BY_MATCH: u8 = 11;
 const OP_VERIFY_BOUND: u8 = 12;
 /// The operation byte of [`Request::ChangePin`].
 const OP_CHANGE_PIN: u8 = 13;
+/// The operation byte of [`Request::Loads`] with an unlock index: the request of [`OP_LOADS`], then
+/// the index. A request without one keeps [`OP_LOADS`] and its earlier form.
+const OP_LOADS_BOUND: u8 = 14;
+/// The operation byte of [`Request::HistoryMacs`] with an unlock index: the request of
+/// [`OP_HISTORY_MACS`], then the index.
+const OP_HISTORY_MACS_BOUND: u8 = 15;
 
 /// The bytes of a policy digest in an [`Unlock`]: SHA-256.
 const DIGEST_BYTES: usize = 32;
@@ -365,7 +377,9 @@ fn request_length(request: &Request) -> usize {
     let field = |bytes: &[u8]| 2 + bytes.len();
     1 + match request {
         Request::Limits => 0,
-        Request::Loads { blobs } => field(&blobs.public) + field(&blobs.private),
+        Request::Loads { blobs, unlock } => {
+            field(&blobs.public) + field(&blobs.private) + unlock.as_ref().map_or(0, unlock_length)
+        }
         Request::Enrol { .. } | Request::MakeAgentKey { .. } => field(&[0; AUTH_BYTES]),
         Request::Verify { blobs, .. } => {
             field(&blobs.public) + field(&blobs.private) + field(&[0; AUTH_BYTES])
@@ -374,9 +388,14 @@ fn request_length(request: &Request) -> usize {
             field(&blobs.public) + field(&blobs.private) + 2 * field(&[0; AUTH_BYTES])
         }
         Request::HistoryMacs {
-            blobs, key, inputs, ..
+            blobs,
+            key,
+            inputs,
+            unlock,
+            ..
         } => {
-            field(&blobs.public)
+            unlock.as_ref().map_or(0, unlock_length)
+                + field(&blobs.public)
                 + field(&blobs.private)
                 + field(&[0; AUTH_BYTES])
                 + 1
@@ -432,10 +451,17 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
     let mut body = Zeroizing::new(Vec::with_capacity(request_length(request)));
     match request {
         Request::Limits => body.push(OP_LIMITS),
-        Request::Loads { blobs } => {
-            body.push(OP_LOADS);
+        Request::Loads { blobs, unlock } => {
+            body.push(if unlock.is_some() {
+                OP_LOADS_BOUND
+            } else {
+                OP_LOADS
+            });
             put(&mut body, &blobs.public)?;
             put(&mut body, &blobs.private)?;
+            if let Some(unlock) = unlock {
+                put_unlock(&mut body, unlock)?;
+            }
         }
         Request::Enrol { auth } => {
             body.push(OP_ENROL);
@@ -463,11 +489,16 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             auth,
             key,
             inputs,
+            unlock,
         } => {
             if inputs.is_empty() || inputs.len() > MAX_HISTORY_INPUTS {
                 return None;
             }
-            body.push(OP_HISTORY_MACS);
+            body.push(if unlock.is_some() {
+                OP_HISTORY_MACS_BOUND
+            } else {
+                OP_HISTORY_MACS
+            });
             put(&mut body, &blobs.public)?;
             put(&mut body, &blobs.private)?;
             put(&mut body, &**auth)?;
@@ -482,6 +513,9 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             body.push(u8::try_from(inputs.len()).ok()?);
             for input in inputs {
                 put(&mut body, &**input)?;
+            }
+            if let Some(unlock) = unlock {
+                put_unlock(&mut body, unlock)?;
             }
         }
         Request::EnrolWithUnlock {
@@ -556,8 +590,13 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
     let mut reader = Reader(body);
     let request = match reader.byte()? {
         OP_LIMITS => Request::Limits,
-        OP_LOADS => Request::Loads {
+        op @ (OP_LOADS | OP_LOADS_BOUND) => Request::Loads {
             blobs: reader.blobs()?,
+            unlock: if op == OP_LOADS_BOUND {
+                Some(reader.unlock()?)
+            } else {
+                None
+            },
         },
         OP_ENROL => Request::Enrol {
             auth: reader.auth()?,
@@ -574,7 +613,7 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             old: reader.auth()?,
             new: reader.auth()?,
         },
-        OP_HISTORY_MACS => {
+        op @ (OP_HISTORY_MACS | OP_HISTORY_MACS_BOUND) => {
             let blobs = reader.blobs()?;
             let auth = reader.auth()?;
             let key = match reader.byte()? {
@@ -586,11 +625,17 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             let inputs = (0..count)
                 .map(|_| reader.auth())
                 .collect::<Option<Vec<_>>>()?;
+            let unlock = if op == OP_HISTORY_MACS_BOUND {
+                Some(reader.unlock()?)
+            } else {
+                None
+            };
             Request::HistoryMacs {
                 blobs,
                 auth,
                 key,
                 inputs,
+                unlock,
             }
         }
         OP_ENROL_WITH_UNLOCK => Request::EnrolWithUnlock {
