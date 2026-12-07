@@ -17,6 +17,7 @@ pub mod pinrecord;
 pub mod pinsocket;
 pub mod policy;
 pub mod state;
+pub mod unlock;
 
 /// A temporary directory that only its owner can use, whatever the umask of the shell that runs the
 /// tests: the code under test refuses a directory that others can write, and a developer's default

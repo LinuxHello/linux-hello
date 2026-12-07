@@ -14,6 +14,15 @@
 //! holds up a bus handler or another caller (finding R-20). Every answer that is not a clear "local"
 //! is a refusal of the sensors, and a missing logind is one too ([fail closed]).
 //!
+//! The same module also listens to logind for the unlock state manager (`crate::unlock`, #502):
+//! [`watch`] turns logind's signals into the events that end a user's unlock window. A session's
+//! `Lock` signal or its `LockedHint` property turning true is a lock; `SessionRemoved` is a logout;
+//! `PrepareForSleep(true)` is a suspend. While it watches it holds a *delay inhibitor* for sleep:
+//! logind then waits, at most its `InhibitDelayMaxSec` (5 seconds by default), until the Agent lets
+//! go, and the Agent lets go only after its closes have ended (`every_window_closes_before_suspend`).
+//! Only signals that the bus says come from logind's own name are read, and a session's user is read
+//! from logind, never from the message (`logind_signals_become_unlock_events`).
+//!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 //!
 //! [fail closed]: https://github.com/LinuxHello/linux-hello-architecture/blob/main/arc42/12-glossary.md#fail-closed
@@ -26,6 +35,10 @@ use zbus::Connection;
 use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::audit::SensorsRefusal;
+use crate::unlock::{Sessions, UnlockEvent};
+use futures_lite::StreamExt;
+use zbus::message::Type;
+use zbus::{MatchRule, MessageStream, OwnedFd};
 
 /// How long logind has to answer before the answer is "unknown": the limit of the amendment.
 pub const ASK_LIMIT: Duration = Duration::from_millis(500);
@@ -188,6 +201,206 @@ async fn ask(address: Option<String>, pid: u32) -> Locality {
     }
 }
 
+/// The object path of logind's manager.
+const MANAGER_PATH: &str = "/org/freedesktop/login1";
+
+/// The interface of logind's manager.
+const MANAGER: &str = "org.freedesktop.login1.Manager";
+
+/// The interface of a logind session.
+const SESSION: &str = "org.freedesktop.login1.Session";
+
+/// logind's list of sessions, asked over the system bus for the unlock state manager.
+pub struct LogindSessions {
+    /// The bus to ask on: the system bus, or another address in a test.
+    address: Option<String>,
+    /// How long logind has to answer.
+    limit: Duration,
+}
+
+impl LogindSessions {
+    /// The list of the Agent: the system bus and the limit of [`ASK_LIMIT`].
+    pub fn system() -> Self {
+        Self {
+            address: None,
+            limit: ASK_LIMIT,
+        }
+    }
+
+    /// The list on the bus at `address`, with its own `limit`, for a test with a fake logind.
+    pub fn at(address: &str, limit: Duration) -> Self {
+        Self {
+            address: Some(address.to_string()),
+            limit,
+        }
+    }
+}
+
+impl Sessions for LogindSessions {
+    /// The users of logind's `ListSessions`, asked on a thread of its own so that the limit holds;
+    /// `None` when logind does not answer in time or answers something else.
+    fn users_with_sessions(&self) -> Option<Vec<u32>> {
+        let address = self.address.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(futures_lite::future::block_on(list_users(address)));
+        });
+        receiver.recv_timeout(self.limit).ok().flatten()
+    }
+}
+
+/// Connects to the system bus, or to `address` in a test.
+async fn connect(address: Option<&str>) -> zbus::Result<Connection> {
+    match address {
+        Some(address) => zbus::connection::Builder::address(address).build().await,
+        None => Connection::system().await,
+    }
+}
+
+/// The users of logind's sessions, each once.
+async fn list_users(address: Option<String>) -> Option<Vec<u32>> {
+    let connection = connect(address.as_deref()).await.ok()?;
+    let reply = connection
+        .call_method(
+            Some(LOGIND),
+            MANAGER_PATH,
+            Some(MANAGER),
+            "ListSessions",
+            &(),
+        )
+        .await
+        .ok()?;
+    let sessions: Vec<(String, u32, String, String, OwnedObjectPath)> =
+        reply.body().deserialize().ok()?;
+    let mut users: Vec<u32> = sessions.into_iter().map(|session| session.1).collect();
+    users.sort_unstable();
+    users.dedup();
+    Some(users)
+}
+
+/// The user of the logind session at `path`, read from logind's `User` property; `None` when logind
+/// does not say.
+async fn user_of(connection: &Connection, path: &str) -> Option<u32> {
+    let reply = connection
+        .call_method(
+            Some(LOGIND),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SESSION, "User"),
+        )
+        .await
+        .ok()?;
+    let value: OwnedVariant = reply.body().deserialize().ok()?;
+    let (uid, _path): (u32, OwnedObjectPath) = value.try_clone().ok()?.try_into().ok()?;
+    Some(uid)
+}
+
+/// Whether a `PropertiesChanged` of `interface` with `changed` says a session is now locked: its
+/// `LockedHint` turned true. A change to false, or of another property, is no lock
+/// (`a_locked_hint_closes_the_window`).
+fn locked_hint_turned_on(interface: &str, changed: &HashMap<String, OwnedVariant>) -> bool {
+    interface == SESSION
+        && changed
+            .get("LockedHint")
+            .and_then(|value| bool::try_from(value).ok())
+            .unwrap_or(false)
+}
+
+/// Asks logind for a delay inhibitor of sleep; `None` when it refuses or does not answer, and the
+/// Agent then closes as fast as it can when the machine sleeps, without logind waiting for it.
+async fn inhibit(connection: &Connection) -> Option<OwnedFd> {
+    let reply = connection
+        .call_method(
+            Some(LOGIND),
+            MANAGER_PATH,
+            Some(MANAGER),
+            "Inhibit",
+            &(
+                "sleep",
+                "Linux Hello",
+                "Ends the biometric unlock windows before the machine sleeps",
+                "delay",
+            ),
+        )
+        .await;
+    match reply.and_then(|reply| reply.body().deserialize::<OwnedFd>()) {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            eprintln!("linuxhello-agent: logind gave no delay inhibitor for sleep: {error}");
+            None
+        }
+    }
+}
+
+/// Watches logind on the system bus, or on `address` in a test, and gives every event that ends a
+/// unlock window to `on_event`, which closes the windows and returns when it is done. It holds a
+/// delay inhibitor for sleep, let go only after `on_event` returned for `PrepareForSleep(true)`,
+/// and taken again on `PrepareForSleep(false)`. A session whose user logind does not say gives a
+/// lock of every window.
+///
+/// # Errors
+///
+/// When the bus cannot be reached or the match cannot be added; it returns when the bus closes.
+pub async fn watch(
+    address: Option<&str>,
+    mut on_event: impl FnMut(UnlockEvent),
+) -> zbus::Result<()> {
+    let connection = connect(address).await?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(LOGIND)
+        .path_namespace(MANAGER_PATH)
+        .build()?;
+    let mut stream = MessageStream::for_match_rule(rule, &connection, None).await?;
+    let mut inhibitor = inhibit(&connection).await;
+    while let Some(message) = stream.next().await {
+        let Ok(message) = message else { continue };
+        let header = message.header();
+        let (Some(interface), Some(member), Some(path)) =
+            (header.interface(), header.member(), header.path())
+        else {
+            continue;
+        };
+        let path = path.to_string();
+        match (interface.as_str(), member.as_str()) {
+            (MANAGER, "PrepareForSleep") => match message.body().deserialize::<bool>() {
+                Ok(true) => {
+                    on_event(UnlockEvent::PrepareForSleep);
+                    // Letting go of the inhibitor lets the machine sleep: only now.
+                    drop(inhibitor.take());
+                }
+                Ok(false) => {
+                    if inhibitor.is_none() {
+                        inhibitor = inhibit(&connection).await;
+                    }
+                }
+                Err(_) => {}
+            },
+            (MANAGER, "SessionRemoved") => on_event(UnlockEvent::SessionRemoved),
+            (SESSION, "Lock") => {
+                let uid = user_of(&connection, &path).await;
+                on_event(UnlockEvent::Locked { uid });
+            }
+            ("org.freedesktop.DBus.Properties", "PropertiesChanged") => {
+                let Ok((changed_interface, changed, _)) =
+                    message
+                        .body()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+                else {
+                    continue;
+                };
+                if locked_hint_turned_on(&changed_interface, &changed) {
+                    let uid = user_of(&connection, &path).await;
+                    on_event(UnlockEvent::Locked { uid });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `Remote`, the id of `Seat` and `Active` from the properties of a session, `None` when one is
 /// missing or has another type (`a_session_without_the_three_facts_is_unknown`).
 fn facts_of(properties: &HashMap<String, OwnedVariant>) -> Option<(bool, String, bool)> {
@@ -207,6 +420,27 @@ mod tests {
         assert!(needs_local_seat("sudo") && needs_local_seat("session"));
         assert!(!needs_local_seat("login") && !needs_local_seat("unlock"));
         assert!(!needs_local_seat("") && !needs_local_seat("Sudo"));
+    }
+
+    #[test]
+    fn a_locked_hint_closes_the_window() {
+        let hint = |value: bool| {
+            let mut changed = HashMap::new();
+            changed.insert("LockedHint".to_string(), OwnedVariant::from(value));
+            changed
+        };
+        assert!(locked_hint_turned_on(SESSION, &hint(true)));
+        assert!(
+            !locked_hint_turned_on(SESSION, &hint(false)),
+            "an unlock opens nothing"
+        );
+        assert!(
+            !locked_hint_turned_on(MANAGER, &hint(true)),
+            "another interface"
+        );
+        let mut other = HashMap::new();
+        other.insert("Active".to_string(), OwnedVariant::from(true));
+        assert!(!locked_hint_turned_on(SESSION, &other));
     }
 
     #[test]

@@ -262,6 +262,22 @@ impl PinRecordStore {
         }
     }
 
+    /// The users that have a directory in the store, whose name is a user id, in ascending order.
+    /// A directory whose name is not a number is passed over; an unreadable root gives none. Whether
+    /// a user's record can be trusted is for [`PinRecordStore::load`] to say.
+    pub fn uids(&self) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut uids: Vec<u32> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect();
+        uids.sort_unstable();
+        uids
+    }
+
     /// The path of the record of `uid`.
     pub fn path(&self, uid: u32) -> PathBuf {
         self.root.join(uid.to_string()).join(FILE_NAME)

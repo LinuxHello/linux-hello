@@ -1024,3 +1024,73 @@ fn a_failed_window_write_still_accepts_the_pin() {
     store.save(1000, &good).unwrap();
     assert!(!match_opens(&s, &agent), "the window stayed closed");
 }
+
+// Closing (#502): the verifier is the unlock state manager's closer over the same records.
+
+/// Whether a match would open the root key of `uid` now.
+fn match_opens_for(s: &Stack, uid: u32, agent: &linuxhello_agent::agentkey::AgentKey) -> bool {
+    let record = PinRecordStore::new(&s.records, me())
+        .load(uid)
+        .unwrap()
+        .unwrap();
+    let unlock = record.unlock.expect("an unlock index").unlock;
+    TpmClient::new(&s.socket)
+        .open_by_match(record.blobs, unlock, agent.blobs.clone(), agent.password())
+        .unwrap()
+}
+
+/// logind as the unlock state manager asks it: nobody is logged in.
+struct NobodyLoggedIn;
+
+impl linuxhello_agent::unlock::Sessions for NobodyLoggedIn {
+    fn users_with_sessions(&self) -> Option<Vec<u32>> {
+        Some(Vec::new())
+    }
+}
+
+#[test]
+fn the_unlock_state_manager_closes_real_windows_on_lock_and_at_start() {
+    use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = Arc::new(with_agent(&s, &agent, &Notes::default()));
+    // Two users with an index, whose windows are open after enrolment, and one PIN-only user.
+    verifier.enrol(1000, b"1234").unwrap();
+    verifier.enrol(1001, b"5678").unwrap();
+    TpmVerifier::new(PinRecordStore::new(&s.records, me()), &s.socket)
+        .with_params(Params::MINIMUM)
+        .enrol(1002, b"0000")
+        .unwrap();
+    assert_eq!(verifier.holders(), vec![1000, 1001]);
+    assert!(match_opens_for(&s, 1000, &agent) && match_opens_for(&s, 1001, &agent));
+    let state = UnlockState::new(verifier.clone(), Arc::new(NobodyLoggedIn));
+    // A lock of 1000's session closes 1000's window only.
+    let closed = state.handle(UnlockEvent::Locked { uid: Some(1000) });
+    assert!(closed.iter().all(|close| close.done && close.uid == 1000));
+    assert!(!match_opens_for(&s, 1000, &agent));
+    assert!(match_opens_for(&s, 1001, &agent));
+    // At start every window is closed; an index closed already is no failure.
+    let closed = state.handle(UnlockEvent::Started);
+    assert_eq!(closed.len(), 2);
+    assert!(closed.iter().all(|close| close.done), "{closed:?}");
+    assert!(!match_opens_for(&s, 1001, &agent));
+    // The PIN at the lock screen opens it again.
+    assert_eq!(verifier.verify_and_open(1001, b"5678", true), Ok(true));
+    assert!(match_opens_for(&s, 1001, &agent));
+}
+
+#[test]
+fn an_agent_without_its_key_or_with_another_holds_no_window() {
+    use linuxhello_agent::unlock::Closer;
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    with_agent(&s, &agent, &Notes::default())
+        .enrol(1000, b"1234")
+        .unwrap();
+    assert!(s.verifier.holders().is_empty(), "no Agent key");
+    assert!(s.verifier.close(1000).is_err());
+    let later = agent_key(&s, "later-key.toml");
+    let other = with_agent(&s, &later, &Notes::default());
+    assert!(other.holders().is_empty(), "an earlier Agent key's index");
+    assert!(other.close(1000).is_err());
+}

@@ -56,14 +56,44 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
 
   # Where the caller is (ADR-0023, amendment of 2026-11-23; review finding R-04, #347): before it
   # starts a sensor for a `sudo` or `session` prompt, the Agent asks logind which session the
-  # caller's process is in, and reads that session's Remote, Seat and Active. Two calls, nothing
-  # else of logind: it neither lists, nor locks, nor ends a session.
+  # caller's process is in, and reads that session's Remote, Seat and Active. It never locks or ends
+  # a session.
   dbus send bus=system path=/org/freedesktop/login1
        interface=org.freedesktop.login1.Manager member=GetSessionByPID
        peer=(name=org.freedesktop.login1),
   dbus send bus=system path=/org/freedesktop/login1/session/*
        interface=org.freedesktop.DBus.Properties member=GetAll
        peer=(name=org.freedesktop.login1),
+
+  # The unlock state manager (ADR-0029, #502): the Agent ends each user's biometric unlock window
+  # when a session locks, when the user's last session ends and before the machine sleeps. It hears
+  # logind's signals for those, reads a session's user (its `User` property) and the list of who is
+  # logged in, and holds a delay inhibitor of sleep, so that logind waits for its closes at most its
+  # own limit. A signal carries only logind's unique name, so the rule names logind's label;
+  # systemd-logind runs unconfined on Ubuntu (an assumption until the test VM's run checks it).
+  dbus send bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=ListSessions
+       peer=(name=org.freedesktop.login1),
+  dbus send bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=Inhibit
+       peer=(name=org.freedesktop.login1),
+  dbus send bus=system path=/org/freedesktop/login1/session/*
+       interface=org.freedesktop.DBus.Properties member=Get
+       peer=(name=org.freedesktop.login1),
+  dbus receive bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=PrepareForSleep
+       peer=(label=unconfined),
+  dbus receive bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=SessionRemoved
+       peer=(label=unconfined),
+  dbus receive bus=system path=/org/freedesktop/login1/session/*
+       interface=org.freedesktop.login1.Session member=Lock
+       peer=(label=unconfined),
+  dbus receive bus=system path=/org/freedesktop/login1/session/*
+       interface=org.freedesktop.DBus.Properties member=PropertiesChanged
+       peer=(label=unconfined),
+  # The inhibitor is the write end of a FIFO that logind made; the Agent holds it and closes it.
+  /run/systemd/inhibit/*.ref w,
 
   # The reset after a forgotten PIN (ADR-0027): the Agent asks polkit whether the caller may do it,
   # and polkit's agent asks the person for the account password. One method, nothing else.

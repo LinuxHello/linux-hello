@@ -15,6 +15,10 @@
 //! record without U, or with a U made under an earlier A, works with the PIN only, as before: the
 //! window is never opened for it, because an earlier A could not close it again.
 //!
+//! The same records serve the unlock state manager (#502), which closes the windows: the verifier
+//! is its [`Closer`]. It closes only an index made with the Agent's current key, the only one it
+//! can close.
+//!
 //! What counts as "not a wrong PIN" matters for the PIN lock: a record that cannot be trusted, a
 //! provider that does not answer, a TPM in lockout and a PIN that is not text are all *not* a wrong
 //! PIN, so they are never counted against the user (`PinMethod` treats them as unavailable).
@@ -38,6 +42,7 @@ use crate::pinkdf::{stretch, KdfError, Params, SALT_BYTES};
 use crate::pinrecord::{
     now_unix, KeyedHistory, PinRecord, PinRecordStore, RecordError, UnlockRecord, MAX_HISTORY,
 };
+use crate::unlock::{CloseFault, Closer};
 
 /// Why a PIN could not be set or changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +114,14 @@ impl TpmVerifier {
         if let Some(audit) = &self.audit {
             audit.record(Event::window(uid, note));
         }
+    }
+
+    /// The record's unlock index when it was made with the Agent's current key, the only one the
+    /// Agent can close; `None` without an index or without that key.
+    fn ours<'a>(&self, record: &'a PinRecord) -> Option<&'a Unlock> {
+        let unlock = record.unlock.as_ref()?;
+        let agent = self.agent.as_ref()?;
+        (agent.blobs.public == unlock.agent_public).then_some(&unlock.unlock)
     }
 
     /// The record's unlock index when it may be opened: there is one and it was made with the
@@ -491,5 +504,33 @@ impl KeyProbe for TpmVerifier {
             Ok(None) => super::PinRecordState::Absent,
             Err(_) => super::PinRecordState::Damaged,
         }
+    }
+}
+
+impl Closer for TpmVerifier {
+    /// The users whose record can be trusted and has an unlock index made with the Agent's current
+    /// key. Without that key there are none: no window of this Agent can be open.
+    fn holders(&self) -> Vec<u32> {
+        self.records
+            .uids()
+            .into_iter()
+            .filter(|uid| {
+                matches!(self.records.load(*uid), Ok(Some(record)) if self.ours(&record).is_some())
+            })
+            .collect()
+    }
+
+    /// Writes 0 to the index of `uid` with the Agent's key, signing the TPM's fresh number for that
+    /// one write (`closing_the_window_writes_zero_to_the_unlock_index` in the provider).
+    fn close(&self, uid: u32) -> Result<(), CloseFault> {
+        let Ok(Some(record)) = self.records.load(uid) else {
+            return Err(CloseFault);
+        };
+        let (Some(unlock), Some(agent)) = (self.ours(&record).cloned(), self.agent.as_ref()) else {
+            return Err(CloseFault);
+        };
+        self.client
+            .close_window(record.blobs, unlock, agent.blobs.clone(), agent.password())
+            .map_err(|_| CloseFault)
     }
 }

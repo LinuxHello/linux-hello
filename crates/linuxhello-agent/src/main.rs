@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
 use linuxhello_agent::audit::Audit;
-use linuxhello_agent::bus::logind::LogindProbe;
+use linuxhello_agent::bus::logind::{watch, LogindProbe, LogindSessions};
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
@@ -36,6 +36,7 @@ use linuxhello_agent::pinsocket::{PinSocket, PinTarget};
 use linuxhello_agent::policy::load;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::{prompt_hosts_from, Config};
+use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
@@ -140,6 +141,30 @@ fn agent_key() -> Option<Arc<AgentKey>> {
             None
         }
     }
+}
+
+/// How long the Agent waits before it listens to logind again after the bus closed.
+const LOGIND_RETRY: Duration = Duration::from_secs(5);
+
+/// Starts the unlock state manager on a thread of its own (#502): it closes every user's unlock
+/// window now, because the Agent cannot know what happened while it was not running, and then on
+/// every lock, logout and suspend that logind announces. When the system bus closes it listens
+/// again after [`LOGIND_RETRY`]; a lock it missed meanwhile leaves that window as the TPM has it.
+fn close_unlock_windows(closer: Arc<dyn Closer>) {
+    let state = UnlockState::new(closer, Arc::new(LogindSessions::system()))
+        .with_audit(Arc::new(Audit::journal()));
+    std::thread::spawn(move || {
+        state.handle(UnlockEvent::Started);
+        loop {
+            let watched = futures_lite::future::block_on(watch(None, |event| {
+                state.handle(event);
+            }));
+            if let Err(error) = watched {
+                eprintln!("linuxhello-agent: cannot listen to logind: {error}");
+            }
+            std::thread::sleep(LOGIND_RETRY);
+        }
+    });
 }
 
 /// The file that keeps the PIN lockout records across a restart, in the state directory.
@@ -249,6 +274,7 @@ async fn run() -> zbus::Result<()> {
         tpm = tpm.with_agent_key(agent);
     }
     let tpm = Arc::new(tpm);
+    close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
     let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));
