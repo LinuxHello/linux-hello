@@ -34,6 +34,9 @@ profile linuxhello-face-enrol flags=(attach_disconnected) {
   # The face models: the one place this profile may write, for `howdy add` and for deleting them.
   /{usr/,}lib/security/howdy/models/ rw,
   /{usr/,}lib/security/howdy/models/*.dat rw,
+  # Howdy 3 keeps them in /etc/howdy/models.
+  /etc/howdy/models/ rw,
+  /etc/howdy/models/*.dat rw,
   /etc/howdy/ r,
   /etc/howdy/** r,
   /etc/nsswitch.conf r,
@@ -56,6 +59,10 @@ profile linuxhello-face-enrol flags=(attach_disconnected) {
   deny ptrace,
   deny @{PROC}/*/mem rw,
   deny @{PROC}/kcore r,
+  # Howdy's Python libraries read the process's control group (to size a thread pool); Howdy works
+  # without it, and it would name the unit. Denied without a log line, so that a denial in the log
+  # is one that matters (#273).
+  deny @{PROC}/@{pid}/cgroup r,
 
   # No network and no capability.
   deny network inet,

@@ -33,6 +33,8 @@ profile linuxhello-face-helper /usr/libexec/linuxhello/linuxhello-face-helper fl
   /{usr/,}lib/security/howdy/** mr,
   # The face check writes no face model: recording and deleting are linuxhello-face-enrol's.
   deny /{usr/,}lib/security/howdy/models/** wl,
+  # Howdy 3 keeps them in /etc/howdy/models.
+  deny /etc/howdy/models/** wl,
   /etc/howdy/ r,
   /etc/howdy/** r,
   /etc/nsswitch.conf r,
@@ -55,6 +57,10 @@ profile linuxhello-face-helper /usr/libexec/linuxhello/linuxhello-face-helper fl
   deny ptrace,
   deny @{PROC}/*/mem rw,
   deny @{PROC}/kcore r,
+  # Howdy's Python libraries read the process's control group (to size a thread pool); Howdy works
+  # without it, and it would name the unit. Denied without a log line, so that a denial in the log
+  # is one that matters (#273).
+  deny @{PROC}/@{pid}/cgroup r,
 
   # No network and no capability.
   deny network inet,

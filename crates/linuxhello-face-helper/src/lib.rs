@@ -123,8 +123,13 @@ pub const COMPARE_SCRIPT: &str = "/lib/security/howdy/compare.py";
 /// Howdy's command-line program, `howdy`, which records a face model with `howdy add`.
 pub const CLI_SCRIPT: &str = "/lib/security/howdy/cli.py";
 
-/// Where Howdy keeps each user's face models, as `<name>.dat`.
+/// Where Howdy 2 keeps each user's face models, as `<name>.dat`: next to its scripts. Also the
+/// folder used when neither of Howdy's settings files ([`CONFIGS`]) exists.
 pub const MODELS: &str = "/lib/security/howdy/models";
+
+/// Where Howdy 3 keeps them: next to its settings in `/etc/howdy`. Its package moves the models of an
+/// earlier Howdy there when it is installed.
+pub const MODELS_HOWDY_3: &str = "/etc/howdy/models";
 
 /// Where Howdy's settings are, in the order they are looked for: Howdy 2.6 keeps them next to its
 /// scripts, Howdy 3 in `/etc/howdy`. The first that can be read counts.
@@ -247,7 +252,8 @@ pub struct Howdy {
 impl Howdy {
     /// Howdy as it is installed: `/usr/bin/python3 -E -s /lib/security/howdy/compare.py <name>`
     /// for a check, `/usr/bin/python3 -E -s /lib/security/howdy/cli.py add -y -U <name>` for a
-    /// recording, and the models in `/lib/security/howdy/models`.
+    /// recording, and the models next to its settings: [`MODELS`] for Howdy 2, [`MODELS_HOWDY_3`]
+    /// for Howdy 3 ([`models_beside`]).
     pub fn installed() -> Self {
         let python = |script: &str, rest: &[&str]| Program {
             program: PathBuf::from(PYTHON),
@@ -260,7 +266,7 @@ impl Howdy {
         Self {
             check: python(COMPARE_SCRIPT, &[]),
             add: python(CLI_SCRIPT, &["add", "-y", "-U"]),
-            models: PathBuf::from(MODELS),
+            models: models_beside(&CONFIGS.map(PathBuf::from), Path::new(MODELS)),
             presence: PathBuf::from(COMPARE_SCRIPT),
             configs: CONFIGS.iter().map(PathBuf::from).collect(),
             formats_of: camera_formats,
@@ -322,6 +328,19 @@ impl Howdy {
     fn model_of(&self, name: &str) -> PathBuf {
         self.models.join(format!("{name}.dat"))
     }
+}
+
+/// The folder of Howdy's face models: `models` next to the first of `configs` that is a file, as
+/// Howdy keeps them, or `fallback` when none is. Which folder it is depends only on which of the
+/// fixed settings paths exists, never on what a settings file says; what the check may read and the
+/// recording may write there is bounded by the face units and profiles
+/// (`howdys_models_are_kept_next_to_its_settings`).
+pub fn models_beside(configs: &[PathBuf], fallback: &Path) -> PathBuf {
+    configs
+        .iter()
+        .find(|config| config.is_file())
+        .and_then(|config| config.parent())
+        .map_or_else(|| fallback.to_path_buf(), |folder| folder.join("models"))
 }
 
 /// How one connection ended, for the journal and the tests.
