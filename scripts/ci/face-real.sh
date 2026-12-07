@@ -181,6 +181,27 @@ echo "     the model is in: $(model_at || true); the helper's has: $(ask /run/li
 
 check "a_recorded_face_is_a_success_with_the_real_howdy" 'o=$(sudo -u lh python3 /tmp/auth_flow.py $LHUID); echo "$o"; grep -q "^RESULT success" <<<"$o"'
 
+# Budget L4 (#209, Arc42 section 10.4): face unlock within 2 s. The VM has no lid, no resume and no
+# camera to wake, so what is measured is the part Linux Hello controls: from Authenticate until the
+# client sees the Agent's success, with the face already in view. It includes starting a face service,
+# Python, dlib and the face model, which happens for every request. Three runs: the page cache is
+# dropped before the first, so it loads Python's libraries and the model from disk as after a boot,
+# and the later ones find them in memory; the budget holds for each.
+budget_request_to_success() {
+  local out run figures=() slowest=0
+  sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+  for run in 1 2 3; do
+    out=$(sudo -u lh python3 /tmp/auth_flow.py "$LHUID")
+    grep -q "^RESULT success" <<<"$out" || { echo "run $run: no success: $out"; return 1; }
+    figures+=("$(sed -n 's/^ELAPSED //p' <<<"$out")")
+    sleep 1
+  done
+  python3 -c "import sys; f=[float(x) for x in sys.argv[1:]]; print('Authenticate to success %s s (budget 2 s)' % ' / '.join('%.2f' % x for x in f)); sys.exit(0 if max(f) <= 2.0 else 1)" "${figures[@]}" > /tmp/budget.figure
+  local rc=$?; cat /tmp/budget.figure; return $rc
+}
+check "a_matching_face_is_answered_within_two_seconds_of_the_request" 'budget_request_to_success'
+sed 's/^/     /' /tmp/budget.figure 2>/dev/null
+
 # A plain grey frame: bright enough for Howdy to look (a black one is "too dark", 13, which at a sign-in
 # makes the face unavailable rather than failed), and without a face, so Howdy times out: 11, not-recognised.
 check "a_picture_without_a_face_is_a_failure_with_a_reason" 'feed GRAY8 videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xff808080 && o=$(sudo -u lh python3 /tmp/auth_flow.py $LHUID); echo "$o"; grep -Eq "^RESULT failure .[a-z]" <<<"$o"'
