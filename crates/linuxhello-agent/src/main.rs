@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
 use linuxhello_agent::audit::Audit;
 use linuxhello_agent::bus::logind::LogindProbe;
 use linuxhello_agent::bus::polkit::Polkit;
@@ -24,7 +25,7 @@ use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod}
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
 use linuxhello_agent::methods::pin::{
-    CachedKeyProbe, KeyAwareVerifier, KeyProbe, PinInbox, PinMethod, PinVerifier,
+    opens_window, CachedKeyProbe, KeyAwareVerifier, KeyProbe, PinInbox, PinMethod, PinVerifier,
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
@@ -48,14 +49,16 @@ const ADMIN_POLICY_DIR: &str = "/etc/linuxhello/policy.d";
 /// The PIN socket (ADR-0021), in the runtime directory the unit creates for the Agent's user.
 const PIN_SOCKET: &str = "/run/linuxhello/pin.sock";
 
-/// The methods an authentication of the user `subject` on the prompt `target` runs: face and fingerprint when the
+/// The methods an authentication of the user `subject` on the prompt `target` in `context` runs: face and fingerprint when the
 /// account has a name in `/etc/passwd` (a method that is not installed reports itself unavailable
 /// and is not offered), and the PIN. The face asks for an infrared camera when the user's policy,
-/// read from `policies` at each authentication, says so (#141). The PIN method is offered only when a verifier can check a PIN,
-/// and none can yet: no user has a PIN record and the provider is not started by anything.
+/// read from `policies` at each authentication, says so (#141). The PIN method is offered only when
+/// a verifier can check a PIN; a right PIN opens the user's unlock window only when `context` is
+/// the login or the lock screen ([`opens_window`], ADR-0029).
 fn methods_of(
     subject: u32,
     target: &PinTarget,
+    context: &str,
     inbox: &Arc<PinInbox>,
     lock: &Arc<PinLockService>,
     verifier: &Arc<dyn PinVerifier>,
@@ -72,7 +75,7 @@ fn methods_of(
         wall_clock_seconds,
     )
     .into_iter()
-    .map(|method| Box::new(method) as Box<dyn Method>)
+    .map(|method| Box::new(method.opening_the_window(opens_window(context))) as Box<dyn Method>)
     .collect();
     let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
     if let Some(name) = username_of(subject, &passwd) {
@@ -111,6 +114,33 @@ fn prompt_hosts() -> Vec<u32> {
 /// library. Nothing serves it yet, so a PIN cannot be checked until the provider runs; and until a
 /// user has a record the PIN method is not offered to them at all.
 const TPM_SOCKET: &str = "/run/linuxhello-tpm/tpm.sock";
+
+/// The file that keeps the Agent's own TPM key A (ADR-0029, decision 4), in the state directory.
+const AGENT_KEY_FILE: &str = "/var/lib/linuxhello/agent-key.toml";
+
+/// The Agent's TPM key A, from its file, or made now through the provider when there is no file
+/// or it cannot be trusted. `None` when it can be neither read nor made, for example on the first
+/// start when the provider is not running yet: PINs then work as before, with no unlock window,
+/// until the next start.
+fn agent_key() -> Option<Arc<AgentKey>> {
+    let store = AgentKeyStore::new(AGENT_KEY_FILE, rustix::process::getuid().as_raw());
+    match store.load_or_make(|auth| TpmClient::new(TPM_SOCKET).make_agent_key(auth)) {
+        Ok((key, origin)) => {
+            if origin == Origin::Made {
+                eprintln!(
+                    "linuxhello-agent: made a new Agent TPM key; unlock windows made with an earlier one stay closed until the PIN is set again"
+                );
+            }
+            Some(Arc::new(key))
+        }
+        Err(error) => {
+            eprintln!(
+                "linuxhello-agent: no Agent TPM key ({error:?}); a PIN opens no unlock window until the next start"
+            );
+            None
+        }
+    }
+}
 
 /// The file that keeps the PIN lockout records across a restart, in the state directory.
 const PIN_LOCK_FILE: &str = "/var/lib/linuxhello/pinlock.toml";
@@ -210,10 +240,15 @@ async fn run() -> zbus::Result<()> {
     if !lock.tpm_limit_known() {
         cap_when_the_tpm_answers(Arc::clone(&lock));
     }
-    let tpm = Arc::new(TpmVerifier::new(
+    let mut tpm = TpmVerifier::new(
         PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
         TPM_SOCKET,
-    ));
+    )
+    .with_audit(Arc::new(Audit::journal()));
+    if let Some(agent) = agent_key() {
+        tpm = tpm.with_agent_key(agent);
+    }
+    let tpm = Arc::new(tpm);
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
     let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));
@@ -234,8 +269,10 @@ async fn run() -> zbus::Result<()> {
             inbox: Arc::clone(&inbox),
             enrolment: tpm,
         }),
-        methods: Some(Arc::new(move |subject, target| {
-            methods_of(subject, target, &inbox, &lock, &verifier, &policies)
+        methods: Some(Arc::new(move |subject, target, context| {
+            methods_of(
+                subject, target, context, &inbox, &lock, &verifier, &policies,
+            )
         })),
         auth_deadline: None,
         // The finger calls of the settings page.

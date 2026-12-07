@@ -7,6 +7,14 @@
 //! right or wrong. To set a PIN the first time it makes a salt, stretches, and asks the provider for
 //! a key under that authorisation; to change it, the TPM changes the key's authorisation in place.
 //!
+//! With the Agent's own TPM key A (ADR-0029, decision 4), setting a PIN also makes the user's
+//! unlock index U: the TPM's record that the PIN was entered since the machine started. The root
+//! key then gets a second way in, the *match branch*, which a fingerprint or face match may use
+//! only while U holds 1 and only with a fresh signature by A. A right PIN at the login or the lock
+//! screen writes 1 to U ("opens the window"); the Agent writes 0 when the session locks (#502). A
+//! record without U, or with a U made under an earlier A, works with the PIN only, as before: the
+//! window is never opened for it, because an earlier A could not close it again.
+//!
 //! What counts as "not a wrong PIN" matters for the PIN lock: a record that cannot be trusted, a
 //! provider that does not answer, a TPM in lockout and a PIN that is not text are all *not* a wrong
 //! PIN, so they are never counted against the user (`PinMethod` treats them as unavailable).
@@ -16,16 +24,19 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
-use linuxhello_tpm_provider::wire::Auth;
+use linuxhello_tpm_provider::wire::{Auth, Unlock};
 use zeroize::Zeroizing;
 
 use super::enrol::PinEnrolment;
 use super::{KeyProbe, PinVerifier, VerifyError};
+use crate::agentkey::AgentKey;
+use crate::audit::{Audit, Event, WindowNote};
 use crate::pinkdf::{stretch, KdfError, Params, SALT_BYTES};
 use crate::pinrecord::{
-    now_unix, KeyedHistory, PinRecord, PinRecordStore, RecordError, MAX_HISTORY,
+    now_unix, KeyedHistory, PinRecord, PinRecordStore, RecordError, UnlockRecord, MAX_HISTORY,
 };
 
 /// Why a PIN could not be set or changed.
@@ -55,6 +66,10 @@ pub struct TpmVerifier {
     client: TpmClient,
     /// The cost a new PIN is stretched with.
     params: Params,
+    /// The Agent's TPM key A; without it a new PIN gets no unlock index and no window is opened.
+    agent: Option<Arc<AgentKey>>,
+    /// Where a window left closed is recorded.
+    audit: Option<Arc<Audit>>,
 }
 
 impl TpmVerifier {
@@ -65,6 +80,47 @@ impl TpmVerifier {
             records,
             client: TpmClient::new(socket),
             params: Params::DEFAULT,
+            agent: None,
+            audit: None,
+        }
+    }
+
+    /// The same verifier with the Agent's key `agent`: a PIN set from now on gets an unlock index,
+    /// and a right PIN at the login or lock screen opens the window of a record made with it.
+    #[must_use]
+    pub fn with_agent_key(self, agent: Arc<AgentKey>) -> Self {
+        Self {
+            agent: Some(agent),
+            ..self
+        }
+    }
+
+    /// The same verifier recording to `audit` each window it leaves closed ([`WindowNote`]).
+    #[must_use]
+    pub fn with_audit(self, audit: Arc<Audit>) -> Self {
+        Self {
+            audit: Some(audit),
+            ..self
+        }
+    }
+
+    /// Records that the window of `uid` stays closed, because of `note`.
+    fn note(&self, uid: u32, note: WindowNote) {
+        if let Some(audit) = &self.audit {
+            audit.record(Event::window(uid, note));
+        }
+    }
+
+    /// The record's unlock index when it may be opened: there is one and it was made with the
+    /// Agent's current key. An index of an earlier key is recorded and left closed.
+    fn openable<'a>(&self, uid: u32, record: &'a PinRecord) -> Option<&'a Unlock> {
+        let unlock = record.unlock.as_ref()?;
+        match &self.agent {
+            Some(agent) if agent.blobs.public == unlock.agent_public => Some(&unlock.unlock),
+            _ => {
+                self.note(uid, WindowNote::EarlierAgentKey);
+                None
+            }
         }
     }
 
@@ -87,7 +143,26 @@ impl TpmVerifier {
         }
         let salt = random_salt().ok_or(EnrolError::Record)?;
         let auth = authorisation(pin, &salt, &self.params, uid).map_err(EnrolError::BadPin)?;
-        let blobs = self.client.enrol(auth).map_err(EnrolError::Tpm)?;
+        // With A the root key gets the match branch and the user an unlock index, whose window the
+        // PIN opens at once (`a_pin_set_with_the_agent_key_makes_an_unlock_index`). A failure there is
+        // the enrolment's failure: no PIN-only key is made in its place.
+        let (blobs, unlock) = match &self.agent {
+            Some(agent) => {
+                let (blobs, unlock) = self
+                    .client
+                    .enrol_with_unlock(auth, agent.blobs.clone(), agent.password())
+                    .map_err(EnrolError::Tpm)?;
+                let unlock = UnlockRecord {
+                    unlock,
+                    agent_public: agent.blobs.public.clone(),
+                };
+                (blobs, Some(unlock))
+            }
+            None => {
+                self.note(uid, WindowNote::PinOnlyEnrolment);
+                (self.client.enrol(auth).map_err(EnrolError::Tpm)?, None)
+            }
+        };
         let changed_at = now_unix();
         self.records
             .save(
@@ -99,6 +174,7 @@ impl TpmVerifier {
                     changed_at,
                     history: Vec::new(),
                     keyed: None,
+                    unlock,
                 },
             )
             .map_err(|_| EnrolError::Record)
@@ -143,7 +219,15 @@ impl TpmVerifier {
         // wrong PIN from an outage, so a change that began there would count a provider that did
         // not answer as a wrong PIN (`a_change_with_no_provider_is_not_a_wrong_pin`, R-18, #360).
         // `verify` tells them apart: a wrong PIN is `Ok(false)`, a fault is an error.
-        match self.client.verify(record.blobs.clone(), old_auth.clone()) {
+        let checked = match &record.unlock {
+            Some(unlock) => self.client.verify_bound(
+                record.blobs.clone(),
+                unlock.unlock.clone(),
+                old_auth.clone(),
+            ),
+            None => self.client.verify(record.blobs.clone(), old_auth.clone()),
+        };
+        match checked {
             Ok(true) => {}
             Ok(false) => return Err(EnrolError::WrongPin),
             Err(other) => return Err(EnrolError::Tpm(other)),
@@ -174,11 +258,29 @@ impl TpmVerifier {
         };
         let new_auth =
             authorisation(new, &new_salt, &self.params, uid).map_err(EnrolError::BadPin)?;
-        let blobs = self
-            .client
-            .change_auth(record.blobs, old_auth, new_auth)
-            // The current PIN was accepted just above, so a refusal now is a fault and not a wrong PIN.
-            .map_err(EnrolError::Tpm)?;
+        // With an unlock index the PIN is the password of K too, and both change together: else the
+        // old PIN would still open the window after the next start (#514;
+        // `a_pin_change_moves_the_window_to_the_new_pin`). The current PIN was accepted just above,
+        // so a refusal now is a fault and not a wrong PIN.
+        let (blobs, unlock) = match record.unlock {
+            Some(kept) => {
+                let (blobs, unlock) = self
+                    .client
+                    .change_pin(record.blobs, kept.unlock, old_auth, new_auth)
+                    .map_err(EnrolError::Tpm)?;
+                let unlock = UnlockRecord {
+                    unlock,
+                    agent_public: kept.agent_public,
+                };
+                (blobs, Some(unlock))
+            }
+            None => (
+                self.client
+                    .change_auth(record.blobs, old_auth, new_auth)
+                    .map_err(EnrolError::Tpm)?,
+                None,
+            ),
+        };
         let changed_at = now_unix();
         self.records
             .save(
@@ -190,6 +292,7 @@ impl TpmVerifier {
                     changed_at,
                     history: Vec::new(),
                     keyed,
+                    unlock,
                 },
             )
             .map_err(|_| EnrolError::Record)
@@ -234,15 +337,17 @@ impl TpmVerifier {
             authorisation(new, &salt, &params, uid).map_err(EnrolError::BadPin)?,
             authorisation(old, &salt, &params, uid).map_err(EnrolError::BadPin)?,
         ];
-        let answer =
-            match self
-                .client
-                .history_macs(record.blobs.clone(), old_auth.clone(), key, inputs)
-            {
-                Ok(Some(answer)) => answer,
-                Ok(None) => return Err(EnrolError::WrongPin),
-                Err(other) => return Err(EnrolError::Tpm(other)),
-            };
+        let answer = match self.client.history_macs_bound(
+            record.blobs.clone(),
+            record.unlock.as_ref().map(|unlock| unlock.unlock.clone()),
+            old_auth.clone(),
+            key,
+            inputs,
+        ) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Err(EnrolError::WrongPin),
+            Err(other) => return Err(EnrolError::Tpm(other)),
+        };
         let [new_mac, old_mac] = answer.macs[..] else {
             return Err(EnrolError::Tpm(ClientError::Failed));
         };
@@ -279,14 +384,45 @@ impl PinVerifier for TpmVerifier {
     }
 
     fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError> {
+        self.verify_and_open(uid, pin, false)
+    }
+
+    /// The PIN is checked against the root key, with its unlock index when the record has one; only
+    /// a right PIN with `opens_window` then writes 1 to the index, so a wrong PIN costs one count in
+    /// the TPM's lockout and not two. The window opens only for an index of the Agent's current key.
+    fn verify_and_open(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        opens_window: bool,
+    ) -> Result<bool, VerifyError> {
         let Ok(Some(record)) = self.records.load(uid) else {
             return Err(VerifyError);
         };
         let auth =
             authorisation(pin, &record.salt, &record.params, uid).map_err(|_| VerifyError)?;
-        self.client
-            .verify(record.blobs, auth)
-            .map_err(|_| VerifyError)
+        let Some(unlock) = &record.unlock else {
+            return self
+                .client
+                .verify(record.blobs, auth)
+                .map_err(|_| VerifyError);
+        };
+        let right = self
+            .client
+            .verify_bound(record.blobs.clone(), unlock.unlock.clone(), auth.clone())
+            .map_err(|_| VerifyError)?;
+        if right && opens_window {
+            if let Some(unlock) = self.openable(uid, &record).cloned() {
+                // A failed write leaves the window closed, which is safe; the PIN stays right.
+                if !matches!(
+                    self.client.open_window(record.blobs, unlock, auth),
+                    Ok(true)
+                ) {
+                    self.note(uid, WindowNote::NotOpened);
+                }
+            }
+        }
+        Ok(right)
     }
 }
 
@@ -337,7 +473,9 @@ impl KeyProbe for TpmVerifier {
         let Ok(Some(record)) = self.records.load(uid) else {
             return None;
         };
-        self.client.key_loads(record.blobs).ok()
+        self.client
+            .key_loads_bound(record.blobs, record.unlock.map(|unlock| unlock.unlock))
+            .ok()
     }
 
     fn pin_changed_at(&self, uid: u32) -> Option<u64> {

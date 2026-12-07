@@ -795,3 +795,232 @@ fn a_change_whose_history_cannot_be_asked_changes_nothing() {
     assert_eq!(record_text(&s), before);
     assert_eq!(s.verifier.verify(1000, b"pin-two"), Ok(true));
 }
+
+// The unlock window (ADR-0029): a PIN set with the Agent's key makes an unlock index, and a right
+// PIN at the login or lock screen opens it, so that a fingerprint or face match may open the root
+// key. The window is closed with the Agent's key before each check, as the Agent does when the
+// session locks, so that each check starts from a closed window.
+
+/// The journal fields of one audit event.
+type Fields = Vec<(&'static str, String)>;
+
+/// Audit events, kept as their journal fields.
+#[derive(Clone, Default)]
+struct Notes(Arc<std::sync::Mutex<Vec<Fields>>>);
+
+impl linuxhello_agent::audit::AuditSink for Notes {
+    fn record(&self, event: &linuxhello_agent::audit::Event) {
+        self.0.lock().unwrap().push(event.fields());
+    }
+}
+
+impl Notes {
+    /// The `LH_REASON` of every window event.
+    fn reasons(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fields| fields.contains(&("LH_EVENT", "window_closed_kept".to_string())))
+            .filter_map(|fields| {
+                fields
+                    .iter()
+                    .find(|(name, _)| *name == "LH_REASON")
+                    .map(|(_, value)| value.clone())
+            })
+            .collect()
+    }
+}
+
+/// An Agent key made through the stack's provider, kept in a file named `name`.
+fn agent_key(s: &Stack, name: &str) -> Arc<linuxhello_agent::agentkey::AgentKey> {
+    let store = linuxhello_agent::agentkey::AgentKeyStore::new(
+        s.records.parent().unwrap().join(name),
+        me(),
+    );
+    let (key, _) = store
+        .load_or_make(|auth| TpmClient::new(&s.socket).make_agent_key(auth))
+        .unwrap();
+    Arc::new(key)
+}
+
+/// A verifier of the stack's records and provider with the Agent key `agent`, recording to `notes`.
+fn with_agent(
+    s: &Stack,
+    agent: &Arc<linuxhello_agent::agentkey::AgentKey>,
+    notes: &Notes,
+) -> TpmVerifier {
+    TpmVerifier::new(PinRecordStore::new(&s.records, me()), &s.socket)
+        .with_params(Params::MINIMUM)
+        .with_agent_key(Arc::clone(agent))
+        .with_audit(Arc::new(linuxhello_agent::audit::Audit::new(Box::new(
+            notes.clone(),
+        ))))
+}
+
+/// The record of user 1000.
+fn record_1000(s: &Stack) -> linuxhello_agent::pinrecord::PinRecord {
+    PinRecordStore::new(&s.records, me())
+        .load(1000)
+        .unwrap()
+        .unwrap()
+}
+
+/// Whether a match would open user 1000's root key now: the provider's match branch, signed by
+/// `agent`.
+fn match_opens(s: &Stack, agent: &linuxhello_agent::agentkey::AgentKey) -> bool {
+    let record = record_1000(s);
+    let unlock = record.unlock.expect("an unlock index").unlock;
+    TpmClient::new(&s.socket)
+        .open_by_match(record.blobs, unlock, agent.blobs.clone(), agent.password())
+        .unwrap()
+}
+
+/// Closes user 1000's window with `agent`, as the Agent does when the session locks.
+fn close(s: &Stack, agent: &linuxhello_agent::agentkey::AgentKey) {
+    let record = record_1000(s);
+    let unlock = record.unlock.expect("an unlock index").unlock;
+    TpmClient::new(&s.socket)
+        .close_window(record.blobs, unlock, agent.blobs.clone(), agent.password())
+        .unwrap();
+    assert!(!match_opens(s, agent), "the window is closed");
+}
+
+#[test]
+fn a_pin_set_with_the_agent_key_makes_an_unlock_index() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    let record = record_1000(&s);
+    let unlock = record.unlock.expect("an unlock index");
+    assert_eq!(unlock.agent_public, agent.blobs.public);
+    assert!(unlock.unlock.match_branch.is_some());
+    // The status still sees the key, and the PIN still checks.
+    assert_eq!(verifier.key_loads(1000), Some(true));
+    assert_eq!(verifier.verify(1000, b"1234"), Ok(true));
+    assert_eq!(verifier.verify(1000, b"1235"), Ok(false));
+}
+
+#[test]
+fn a_right_pin_at_the_lock_screen_opens_the_window() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert!(match_opens(&s, &agent));
+}
+
+#[test]
+fn a_right_pin_for_sudo_does_not_open_the_window() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    assert_eq!(verifier.verify_and_open(1000, b"1234", false), Ok(true));
+    assert!(!match_opens(&s, &agent));
+    // `verify` alone, as every caller that is not the PIN method uses it, opens nothing either.
+    assert_eq!(verifier.verify(1000, b"1234"), Ok(true));
+    assert!(!match_opens(&s, &agent));
+}
+
+#[test]
+fn a_wrong_pin_does_not_open_the_window() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let notes = Notes::default();
+    let verifier = with_agent(&s, &agent, &notes);
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    assert_eq!(verifier.verify_and_open(1000, b"9999", true), Ok(false));
+    assert!(!match_opens(&s, &agent));
+    assert!(notes.reasons().is_empty(), "a wrong PIN is no failed write");
+}
+
+#[test]
+fn a_pin_change_moves_the_window_to_the_new_pin() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"old-pin").unwrap();
+    // With a history, so that the history key is made under the root key with the match branch.
+    verifier
+        .change_pin(1000, b"old-pin", b"new-pin", 3)
+        .unwrap();
+    assert!(record_1000(&s).keyed.is_some());
+    close(&s, &agent);
+    assert_eq!(verifier.verify_and_open(1000, b"old-pin", true), Ok(false));
+    assert!(!match_opens(&s, &agent));
+    assert_eq!(verifier.verify_and_open(1000, b"new-pin", true), Ok(true));
+    assert!(match_opens(&s, &agent));
+    // The history refuses the old PIN, as without an unlock index.
+    assert_eq!(
+        verifier.change_pin(1000, b"new-pin", b"old-pin", 3),
+        Err(EnrolError::Reused)
+    );
+    assert_eq!(verifier.key_loads(1000), Some(true));
+}
+
+#[test]
+fn a_record_without_an_unlock_index_stays_pin_only() {
+    let Some(s) = stack() else { return };
+    let notes = Notes::default();
+    let plain = TpmVerifier::new(PinRecordStore::new(&s.records, me()), &s.socket)
+        .with_params(Params::MINIMUM)
+        .with_audit(Arc::new(linuxhello_agent::audit::Audit::new(Box::new(
+            notes.clone(),
+        ))));
+    plain.enrol(1000, b"1234").unwrap();
+    assert_eq!(notes.reasons(), vec!["pin-only-enrolment".to_string()]);
+    assert!(record_1000(&s).unlock.is_none());
+    // A verifier that has A now still treats the record as PIN-only, and changes it as before.
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert_eq!(verifier.verify(1000, b"1235"), Ok(false));
+    verifier.change_pin(1000, b"1234", b"5678", 1).unwrap();
+    assert!(record_1000(&s).unlock.is_none());
+    assert_eq!(verifier.verify(1000, b"5678"), Ok(true));
+    assert_eq!(verifier.key_loads(1000), Some(true));
+}
+
+#[test]
+fn an_index_made_with_an_earlier_agent_key_is_never_opened() {
+    let Some(s) = stack() else { return };
+    let earlier = agent_key(&s, "earlier-key.toml");
+    with_agent(&s, &earlier, &Notes::default())
+        .enrol(1000, b"1234")
+        .unwrap();
+    close(&s, &earlier);
+    let notes = Notes::default();
+    let later = agent_key(&s, "later-key.toml");
+    let verifier = with_agent(&s, &later, &notes);
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert!(!match_opens(&s, &earlier), "the window stayed closed");
+    assert_eq!(notes.reasons(), vec!["earlier-agent-key".to_string()]);
+}
+
+#[test]
+fn a_failed_window_write_still_accepts_the_pin() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    // The record's index is replaced by one whose PIN branch does not match U's policy: the check of
+    // the PIN against the root key still passes, the write of 1 is refused.
+    let store = PinRecordStore::new(&s.records, me());
+    let mut record = record_1000(&s);
+    let good = record.clone();
+    record.unlock.as_mut().unwrap().unlock.pin_branch[0] ^= 1;
+    store.save(1000, &record).unwrap();
+    let notes = Notes::default();
+    let verifier = with_agent(&s, &agent, &notes);
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert_eq!(notes.reasons(), vec!["write-failed".to_string()]);
+    store.save(1000, &good).unwrap();
+    assert!(!match_opens(&s, &agent), "the window stayed closed");
+}

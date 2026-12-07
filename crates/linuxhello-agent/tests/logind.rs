@@ -209,7 +209,7 @@ fn offered(
                 )
             }
         };
-        let methods: MethodFactory = Arc::new(|_subject, _target| {
+        let methods: MethodFactory = Arc::new(|_subject, _target, _context| {
             vec![
                 Box::new(Sensor(AuthMethod::Pin)) as Box<dyn Method>,
                 Box::new(Sensor(AuthMethod::Fingerprint)),

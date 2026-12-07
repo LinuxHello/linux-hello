@@ -52,6 +52,35 @@ pub trait PinVerifier: Send + Sync {
     ///
     /// [`VerifyError`] when it could not be checked; that is neither right nor wrong.
     fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError>;
+
+    /// [`PinVerifier::verify`], and when the PIN is right and `opens_window` is set, also opens the
+    /// user's unlock window (ADR-0029): a fingerprint or face match may then open the user's root key
+    /// until the session locks. The answer is the PIN's alone: a window that could not be opened does
+    /// not fail a right PIN (`a_failed_window_write_still_accepts_the_pin`). A verifier without unlock
+    /// windows only checks the PIN.
+    ///
+    /// # Errors
+    ///
+    /// As [`PinVerifier::verify`].
+    fn verify_and_open(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        opens_window: bool,
+    ) -> Result<bool, VerifyError> {
+        let _ = opens_window;
+        self.verify(uid, pin)
+    }
+}
+
+/// The prompt contexts in which a right PIN opens the user's unlock window: the login screen and the
+/// lock screen, where the person sits at the machine. A PIN for `sudo` or inside a session does not,
+/// since it may come from a remote shell (`a_right_pin_for_sudo_does_not_open_the_window`).
+pub const CONTEXTS_THAT_OPEN_THE_WINDOW: [&str; 2] = ["login", "unlock"];
+
+/// Whether a right PIN in `context` opens the user's unlock window.
+pub fn opens_window(context: &str) -> bool {
+    CONTEXTS_THAT_OPEN_THE_WINDOW.contains(&context)
 }
 
 /// Whether a user's PIN key is still in the TPM, for the status (`tpm-cleared`).
@@ -217,6 +246,15 @@ impl PinVerifier for KeyAwareVerifier {
     fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError> {
         self.inner.verify(uid, pin)
     }
+
+    fn verify_and_open(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        opens_window: bool,
+    ) -> Result<bool, VerifyError> {
+        self.inner.verify_and_open(uid, pin, opens_window)
+    }
 }
 
 /// The verifier of an Agent that has no way to check a PIN yet: always unavailable.
@@ -331,6 +369,9 @@ pub struct PinMethod {
     verifier: Arc<dyn PinVerifier>,
     /// The time in seconds since the Unix epoch.
     clock: fn() -> u64,
+    /// Whether a right PIN opens the user's unlock window: only at the login and the lock screen
+    /// ([`opens_window`]).
+    opens_window: bool,
 }
 
 impl PinMethod {
@@ -356,7 +397,18 @@ impl PinMethod {
             lock,
             verifier,
             clock,
+            opens_window: false,
         })
+    }
+
+    /// The same method, opening the user's unlock window with a right PIN when `opens` is set: for a
+    /// prompt whose context is the login or the lock screen ([`opens_window`]).
+    #[must_use]
+    pub fn opening_the_window(self, opens: bool) -> Self {
+        Self {
+            opens_window: opens,
+            ..self
+        }
     }
 
     /// What a PIN that arrived comes to. The try is reserved before the verifier, and so the TPM,
@@ -371,7 +423,10 @@ impl PinMethod {
             // No answer, not a wrong PIN: the user's tries are all running, or the file is untrusted.
             Err(PinLockError::BadRecords | PinLockError::Busy) => return MethodEnd::Unavailable,
         };
-        match self.verifier.verify(self.subject, pin) {
+        match self
+            .verifier
+            .verify_and_open(self.subject, pin, self.opens_window)
+        {
             Ok(true) => match attempt.succeeded() {
                 Ok(()) => MethodEnd::Success,
                 Err(_) => MethodEnd::Unavailable,

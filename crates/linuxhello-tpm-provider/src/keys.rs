@@ -365,7 +365,7 @@ impl Tpm {
     }
 
     /// [`Tpm::root_key_loads`] for a root key that may have the match branch recorded in `unlock` as
-    /// its policy ([`check_template`]; `a_bound_root_key_is_seen_to_load`).
+    /// its policy (`check_template`; `a_bound_root_key_is_seen_to_load`).
     ///
     /// # Errors
     ///
@@ -425,7 +425,7 @@ impl Tpm {
     }
 
     /// [`Tpm::history_macs`] for a root key that may have the match branch recorded in `unlock` as
-    /// its policy ([`check_template`]). The history key is loaded with the root key's password, as
+    /// its policy (`check_template`). The history key is loaded with the root key's password, as
     /// without the branch: the root key keeps `userWithAuth` (ADR-0029, decision 1;
     /// `a_bound_root_key_keeps_its_pin_history`).
     ///

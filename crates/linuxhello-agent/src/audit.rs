@@ -57,6 +57,9 @@ const ID_SENSORS_REFUSED: &str = "c2d8a5e9f4b14a3d8e7f1b6a9d0c3e52";
 /// `MESSAGE_ID` of the end of a job: a sign-in, a PIN set or change, a reset or an enrolment.
 const ID_JOB_ENDED: &str = "a1c4e7f2b3d84a6f9e0c5b7d2f813a46";
 
+/// `MESSAGE_ID` of a user's unlock window left closed where it would have opened (ADR-0029).
+const ID_WINDOW: &str = "4be8d21f6c7a4e0d93f5a1b2c8e6d704";
+
 /// `MESSAGE_ID` of a record that says refusal records were dropped by the rate limit.
 const ID_SUPPRESSED: &str = "7d3f2c1e9b8a4f60a5e1c2d3b4a59687";
 
@@ -145,6 +148,32 @@ impl SensorsRefusal {
     }
 }
 
+/// Why a user's unlock window stays closed where it would have opened (ADR-0029): a fingerprint or
+/// face match then opens no key until the next PIN that does open it. Each is the safe direction,
+/// and each is recorded so that an administrator can see why the PIN keeps being asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowNote {
+    /// The PIN was right, but writing 1 to the unlock index failed
+    /// (`a_failed_window_write_still_accepts_the_pin`).
+    NotOpened,
+    /// A PIN was set without the Agent's TPM key, so the record has no unlock index.
+    PinOnlyEnrolment,
+    /// The record's unlock index was made with an earlier Agent key, which the Agent no longer has
+    /// and so could not close it (`an_index_made_with_an_earlier_agent_key_is_never_opened`).
+    EarlierAgentKey,
+}
+
+impl WindowNote {
+    /// The fixed word of the record's `LH_REASON`.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::NotOpened => "write-failed",
+            Self::PinOnlyEnrolment => "pin-only-enrolment",
+            Self::EarlierAgentKey => "earlier-agent-key",
+        }
+    }
+}
+
 /// What happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -170,6 +199,8 @@ enum Kind {
         /// How it ended.
         result: PromptResult,
     },
+    /// The user's unlock window stays closed, for the reason given.
+    Window(WindowNote),
     /// `count` records of the refusal kind named `of` were dropped by the rate limit.
     Suppressed {
         /// The event word of the dropped records.
@@ -267,6 +298,16 @@ impl Event {
         }
     }
 
+    /// The unlock window of `subject` stays closed, because of `note`. Only the fixed word of the
+    /// note is recorded.
+    pub fn window(subject: u32, note: WindowNote) -> Self {
+        Self {
+            kind: Kind::Window(note),
+            uid: Some(subject),
+            peer: None,
+        }
+    }
+
     /// `count` refusal records of `uid` of the kind `of` were dropped by the rate limit.
     fn suppressed(uid: u32, of: &'static str, count: u32) -> Self {
         Self {
@@ -342,6 +383,13 @@ impl Event {
                 result.as_wire(),
                 action.message(),
             ),
+            Kind::Window(_) => (
+                "4",
+                ID_WINDOW,
+                "window_closed_kept",
+                "fallback",
+                "unlock window left closed: the PIN will be asked for again",
+            ),
             Kind::Suppressed { .. } => (
                 "4",
                 ID_SUPPRESSED,
@@ -364,6 +412,9 @@ impl Event {
         }
         if let Kind::SensorsRefused(why) = self.kind {
             fields.push(("LH_REASON", why.word().to_string()));
+        }
+        if let Kind::Window(note) = self.kind {
+            fields.push(("LH_REASON", note.word().to_string()));
         }
         if let Kind::PolicyPinOnly(fault) = self.kind {
             fields.push(("LH_FAULT", fault.word().to_string()));
