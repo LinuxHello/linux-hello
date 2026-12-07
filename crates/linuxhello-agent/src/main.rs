@@ -146,14 +146,33 @@ fn agent_key() -> Option<Arc<AgentKey>> {
 /// How long the Agent waits before it listens to logind again after the bus closed.
 const LOGIND_RETRY: Duration = Duration::from_secs(5);
 
-/// Starts the unlock state manager on a thread of its own (#502): it closes every user's unlock
-/// window now, because the Agent cannot know what happened while it was not running, and then on
+/// How long the Agent waits at its start for the TPM provider to answer before it closes every
+/// window. systemd starts the provider first, but counts it as started before it listens, so the
+/// Agent's first close could otherwise find no provider and leave a window open (seen in the test
+/// VM after every boot, `unlock-window.sh`).
+const PROVIDER_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the Agent asks the TPM provider whether it answers, while it waits at its start.
+const PROVIDER_POLL: Duration = Duration::from_millis(200);
+
+/// Waits until the TPM provider answers, or until [`PROVIDER_WAIT`] has passed: the closes at
+/// start are tried either way, and a close that still finds no provider is audited as not closed.
+fn wait_for_the_provider() {
+    let until = std::time::Instant::now() + PROVIDER_WAIT;
+    while TpmClient::new(TPM_SOCKET).limits().is_err() && std::time::Instant::now() < until {
+        std::thread::sleep(PROVIDER_POLL);
+    }
+}
+
+/// Starts the unlock state manager on a thread of its own (#502): once the TPM provider answers
+/// ([`wait_for_the_provider`]), it closes every user's unlock window, because the Agent cannot know what happened while it was not running, and then on
 /// every lock, logout and suspend that logind announces. When the system bus closes it listens
 /// again after [`LOGIND_RETRY`]; a lock it missed meanwhile leaves that window as the TPM has it.
 fn close_unlock_windows(closer: Arc<dyn Closer>) {
     let state = UnlockState::new(closer, Arc::new(LogindSessions::system()))
         .with_audit(Arc::new(Audit::journal()));
     std::thread::spawn(move || {
+        wait_for_the_provider();
         state.handle(UnlockEvent::Started);
         loop {
             let watched = futures_lite::future::block_on(watch(None, |event| {
