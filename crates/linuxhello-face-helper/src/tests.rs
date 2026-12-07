@@ -110,11 +110,16 @@ fn the_real_commands_are_python_without_environment_or_user_packages_running_how
         howdy.add.arguments,
         ["-E", "-s", "/lib/security/howdy/cli.py", "add", "-y", "-U"]
     );
-    assert_eq!(howdy.models, std::path::Path::new(MODELS));
-    assert_eq!(
-        howdy.model_of("anna"),
-        std::path::Path::new("/lib/security/howdy/models/anna.dat")
+    // Which of the two folders depends on the Howdy installed here
+    // (`howdys_models_are_kept_next_to_its_settings`).
+    assert!(
+        [MODELS, MODELS_HOWDY_3]
+            .iter()
+            .any(|m| howdy.models == std::path::Path::new(m)),
+        "{:?}",
+        howdy.models
     );
+    assert_eq!(howdy.model_of("anna"), howdy.models.join("anna.dat"));
     assert_eq!(howdy.presence, std::path::Path::new(COMPARE_SCRIPT));
 }
 
@@ -547,4 +552,27 @@ fn ir_is_only_for_check_and_add() {
     }
     let (howdy, _) = howdy_with_camera(dir.path(), grey);
     assert_eq!(exchange(howdy, b"check anna IR\n").1, Outcome::Refused);
+}
+
+#[test]
+fn howdys_models_are_kept_next_to_its_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let howdy_2 = dir.path().join("lib/security/howdy");
+    let howdy_3 = dir.path().join("etc/howdy");
+    std::fs::create_dir_all(&howdy_2).unwrap();
+    std::fs::create_dir_all(&howdy_3).unwrap();
+    let configs = [howdy_2.join("config.ini"), howdy_3.join("config.ini")];
+    let fallback = std::path::Path::new("/fallback/models");
+    // Neither installed: Howdy 2's folder, where the stand-ins of the CI checks keep theirs.
+    assert_eq!(models_beside(&configs, fallback), fallback);
+    // Howdy 3 keeps its settings, and its face models, in /etc/howdy.
+    std::fs::write(&configs[1], "[video]\n").unwrap();
+    assert_eq!(models_beside(&configs, fallback), howdy_3.join("models"));
+    // Howdy 2 keeps both next to its scripts; its settings are looked for first, as for the camera.
+    std::fs::write(&configs[0], "[video]\n").unwrap();
+    assert_eq!(models_beside(&configs, fallback), howdy_2.join("models"));
+    // A folder of that name is not a settings file.
+    std::fs::remove_file(&configs[0]).unwrap();
+    std::fs::create_dir(&configs[0]).unwrap();
+    assert_eq!(models_beside(&configs, fallback), howdy_3.join("models"));
 }

@@ -34,6 +34,9 @@ profile linuxhello-face-enrol flags=(attach_disconnected) {
   # The face models: the one place this profile may write, for `howdy add` and for deleting them.
   /{usr/,}lib/security/howdy/models/ rw,
   /{usr/,}lib/security/howdy/models/*.dat rw,
+  # Howdy 3 keeps them in /etc/howdy/models.
+  /etc/howdy/models/ rw,
+  /etc/howdy/models/*.dat rw,
   /etc/howdy/ r,
   /etc/howdy/** r,
   /etc/nsswitch.conf r,

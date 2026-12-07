@@ -18,9 +18,11 @@ CollectMode=inactive-or-failed
 Type=simple
 ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-face-enrol (enforce)" /sys/kernel/security/apparmor/profiles'
 # Howdy makes its model folder on the first recording; under ProtectSystem=strict it cannot, so it
-# is made here, outside the sandbox, when Howdy is installed (the parent exists). A folder that is
-# there already, or a Howdy that is not, makes this fail, which is ignored.
+# is made here, outside the sandbox, when Howdy is installed (the parent exists): next to its
+# scripts for Howdy 2, in /etc/howdy for Howdy 3. A folder that is there already, or a Howdy that
+# is not, makes this fail, which is ignored.
 ExecStartPre=-+/usr/bin/mkdir -m 0755 /usr/lib/security/howdy/models
+ExecStartPre=-+/usr/bin/mkdir -m 0755 /etc/howdy/models
 ExecStart=/usr/libexec/linuxhello/linuxhello-face-helper enrol
 AppArmorProfile=linuxhello-face-enrol
 StandardInput=socket
@@ -49,8 +51,9 @@ DeviceAllow=char-video4linux rw
 # Nothing of the Agent's, nor the bus, even if the profile were wrong.
 InaccessiblePaths=-/var/lib/linuxhello -/run/linuxhello -/run/linuxhello-tpm -/run/dbus -/etc/linuxhello
 ProtectSystem=strict
-# The one folder this unit may write, and the face check's unit may not: Howdy's face models.
-ReadWritePaths=-/usr/lib/security/howdy/models
+# The one folder this unit may write, and the face check's unit may not: Howdy's face models, of
+# Howdy 2 or of Howdy 3.
+ReadWritePaths=-/usr/lib/security/howdy/models -/etc/howdy/models
 ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes

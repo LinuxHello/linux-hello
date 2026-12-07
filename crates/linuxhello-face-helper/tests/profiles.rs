@@ -84,8 +84,11 @@ const ENROL: Unit = Unit {
 /// Where the face units start the helper.
 const HELPER: &str = "/usr/libexec/linuxhello/linuxhello-face-helper";
 
-/// Where Howdy keeps the face models, as the units name it.
+/// Where Howdy 2 keeps the face models, as the units name it.
 const MODELS: &str = "/usr/lib/security/howdy/models";
+
+/// Where Howdy 3 keeps them.
+const MODELS_HOWDY_3: &str = "/etc/howdy/models";
 
 /// The `[Service]` settings of a unit.
 fn service(unit: &Unit) -> HashMap<String, Vec<String>> {
@@ -213,14 +216,19 @@ fn only_the_recording_unit_may_write_the_face_models() {
     assert!(!check.contains_key("ReadWritePaths"), "{check:?}");
     assert!(!check.contains_key("ExecStartPre") || check["ExecStartPre"].len() == 1);
     let enrol = service(&ENROL);
-    assert_eq!(only(&enrol, "ReadWritePaths"), format!("-{MODELS}"));
-    // The model folder is made outside the sandbox, without -p, so that it is made only where
-    // Howdy is installed; a failure is ignored.
     assert_eq!(
-        enrol["ExecStartPre"][1],
-        format!("-+/usr/bin/mkdir -m 0755 {MODELS}")
+        only(&enrol, "ReadWritePaths"),
+        format!("-{MODELS} -{MODELS_HOWDY_3}")
     );
-    assert_eq!(enrol["ExecStartPre"].len(), 2);
+    // Each model folder is made outside the sandbox, without -p, so that it is made only where
+    // that Howdy is installed; a failure is ignored.
+    assert_eq!(
+        enrol["ExecStartPre"][1..],
+        [
+            format!("-+/usr/bin/mkdir -m 0755 {MODELS}"),
+            format!("-+/usr/bin/mkdir -m 0755 {MODELS_HOWDY_3}")
+        ]
+    );
 }
 
 #[test]
@@ -284,6 +292,7 @@ fn the_helper_profiles_deny_the_agents_state_the_bus_the_network_and_capabilitie
 fn the_check_profile_writes_no_face_model() {
     let rules = profile_rules(&CHECK);
     assert!(rules.contains(&"deny /{usr/,}lib/security/howdy/models/** wl,".to_string()));
+    assert!(rules.contains(&"deny /etc/howdy/models/** wl,".to_string()));
     assert!(!rules
         .iter()
         .any(|r| r.contains("howdy/models") && !r.starts_with("deny ")));
@@ -310,7 +319,9 @@ fn the_recording_profile_is_the_check_profile_plus_writing_the_models() {
         writes,
         [
             "/{usr/,}lib/security/howdy/models/ rw,",
-            "/{usr/,}lib/security/howdy/models/*.dat rw,"
+            "/{usr/,}lib/security/howdy/models/*.dat rw,",
+            "/etc/howdy/models/ rw,",
+            "/etc/howdy/models/*.dat rw,"
         ]
     );
     // No attachment: only the unit puts the helper under it.
