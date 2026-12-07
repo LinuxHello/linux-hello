@@ -59,6 +59,10 @@ profile linuxhello-face-enrol flags=(attach_disconnected) {
   deny ptrace,
   deny @{PROC}/*/mem rw,
   deny @{PROC}/kcore r,
+  # Howdy's Python libraries read the process's control group (to size a thread pool); Howdy works
+  # without it, and it would name the unit. Denied without a log line, so that a denial in the log
+  # is one that matters (#273).
+  deny @{PROC}/@{pid}/cgroup r,
 
   # No network and no capability.
   deny network inet,

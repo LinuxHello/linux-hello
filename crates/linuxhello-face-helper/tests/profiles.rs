@@ -298,6 +298,21 @@ fn the_check_profile_writes_no_face_model() {
         .any(|r| r.contains("howdy/models") && !r.starts_with("deny ")));
 }
 
+#[test]
+fn howdy_reads_no_control_group_in_either_profile() {
+    for unit in [CHECK, ENROL] {
+        let rules = profile_rules(&unit);
+        assert!(
+            rules.contains(&"deny @{PROC}/@{pid}/cgroup r,".to_string()),
+            "{}",
+            unit.profile
+        );
+        assert!(!rules
+            .iter()
+            .any(|r| r.contains("cgroup") && !r.starts_with("deny ")));
+    }
+}
+
 /// The recording profile may do what the check profile does, and write the models, and nothing
 /// more: a rule added to one and forgotten in the other fails here.
 #[test]
