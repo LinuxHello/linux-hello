@@ -15,15 +15,29 @@ CollectMode=inactive-or-failed
 [Service]
 Type=simple
 ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-face-helper (enforce)" /sys/kernel/security/apparmor/profiles'
+# Howdy keeps its face models readable by root only. Before each check, root (outside the sandbox,
+# "+") makes the model folder of whichever Howdy is installed (mkdir without -p fails where that Howdy
+# is not), and gives the folder and every model in it to the group linuxhello-face, which may read
+# them and not write them. Doing it before every check also covers models the recording unit or
+# "howdy add" wrote since. find -P never follows a link and -type keeps it to real folders and
+# regular files; failures are ignored, because one of the two folders is always missing
+# (ADR-0023, amendment of 2026-12-07; #525).
+ExecStartPre=-+/usr/bin/mkdir -m 0750 /usr/lib/security/howdy/models
+ExecStartPre=-+/usr/bin/mkdir -m 0750 /etc/howdy/models
+ExecStartPre=-+/usr/bin/find -P /usr/lib/security/howdy/models /etc/howdy/models -maxdepth 0 -type d -exec /usr/bin/chown root:linuxhello-face {} + -exec /usr/bin/chmod 0750 {} +
+ExecStartPre=-+/usr/bin/find -P /usr/lib/security/howdy/models /etc/howdy/models -mindepth 1 -maxdepth 1 -type f -name *.dat -exec /usr/bin/chown root:linuxhello-face {} + -exec /usr/bin/chmod 0640 {} +
 ExecStart=/usr/libexec/linuxhello/linuxhello-face-helper
 AppArmorProfile=linuxhello-face-helper
 StandardInput=socket
 StandardOutput=socket
 StandardError=journal
-# Root, but with no capability at all: Howdy keeps its face models readable by root only, and the
-# owner of a file needs no capability to read it. Everything else root could do is taken away
-# below and by the profile.
-User=root
+# An account of its own, not root: if code got into Howdy through a camera picture, ordinary file
+# permissions stop it reading root-only files such as /etc/shadow and writing any file root owns,
+# even where the profile had a gap (threat T23). Its group reads the face models (see the
+# permission fix above); video gives it the camera.
+User=linuxhello-face
+Group=linuxhello-face
+SupplementaryGroups=video
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

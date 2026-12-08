@@ -7,3 +7,8 @@ u linuxhello - "Linux Hello Agent" /var/lib/linuxhello /usr/sbin/nologin
 # home. The group tss gives access to /dev/tpmrm0.
 u linuxhello-tpm - "Linux Hello TPM provider" - /usr/sbin/nologin
 m linuxhello-tpm tss
+# The user of the face check (linuxhello-face@.service), which runs Howdy on camera pictures before
+# anyone has signed in: no login, no shell, no home, and a group of its own, which may read Howdy's
+# face models (ADR-0023, amendment of 2026-12-07; #525). The camera comes from the unit
+# (SupplementaryGroups=video), not from here.
+u linuxhello-face - "Linux Hello face check" - /usr/sbin/nologin

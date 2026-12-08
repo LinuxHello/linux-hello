@@ -210,11 +210,87 @@ fn the_face_units_cannot_reach_the_agents_state_sockets_or_the_bus() {
     }
 }
 
+/// The account the face check runs as (ADR-0023, amendment of 2026-12-07).
+const ACCOUNT: &str = "linuxhello-face";
+
+/// What the face check's unit runs as root before each check, after the AppArmor check: make each
+/// Howdy's model folder where that Howdy is installed, then give the folder and its `*.dat` models
+/// to the account's group, readable and not writable by it. `find -P` never follows a link, and
+/// `-type` keeps it to real folders and regular files; a failure is ignored, because one of the two
+/// folders is always missing.
+fn permission_fix() -> Vec<String> {
+    let folders = format!("{MODELS} {MODELS_HOWDY_3}");
+    vec![
+        format!("-+/usr/bin/mkdir -m 0750 {MODELS}"),
+        format!("-+/usr/bin/mkdir -m 0750 {MODELS_HOWDY_3}"),
+        format!(
+            "-+/usr/bin/find -P {folders} -maxdepth 0 -type d \
+             -exec /usr/bin/chown root:{ACCOUNT} {{}} + -exec /usr/bin/chmod 0750 {{}} +"
+        ),
+        format!(
+            "-+/usr/bin/find -P {folders} -mindepth 1 -maxdepth 1 -type f -name *.dat \
+             -exec /usr/bin/chown root:{ACCOUNT} {{}} + -exec /usr/bin/chmod 0640 {{}} +"
+        ),
+    ]
+}
+
+#[test]
+fn the_face_check_runs_as_its_own_account() {
+    let check = service(&CHECK);
+    assert_eq!(only(&check, "User"), ACCOUNT);
+    assert_eq!(only(&check, "Group"), ACCOUNT);
+    assert_eq!(only(&check, "SupplementaryGroups"), "video");
+    // Recording writes root's model folder and stays root.
+    assert_eq!(only(&service(&ENROL), "User"), "root");
+    // A system account with a group of its own (an ID of "-" makes one of the same name), no
+    // home and no shell, and in no other group.
+    let sysusers = read("systemd/linuxhello.sysusers");
+    let lines: Vec<Vec<&str>> = sysusers
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .map(|l| l.split_whitespace().collect())
+        .filter(|f: &Vec<&str>| f.get(1) == Some(&ACCOUNT))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let user = &lines[0];
+    assert_eq!((user[0], user[2]), ("u", "-"), "{user:?}");
+    assert_eq!(
+        user[user.len() - 2..],
+        ["-", "/usr/sbin/nologin"],
+        "{user:?}"
+    );
+}
+
+#[test]
+fn the_face_models_are_readable_by_the_face_checks_group_and_written_by_root_only() {
+    let check = service(&CHECK);
+    // The AppArmor check, then the permission fix, and nothing else.
+    assert_eq!(check["ExecStartPre"][1..], permission_fix()[..]);
+    // The check itself still writes no folder.
+    assert!(!check.contains_key("ReadWritePaths"), "{check:?}");
+}
+
+#[test]
+fn the_model_permission_fix_does_not_follow_symlinks() {
+    for command in permission_fix() {
+        assert!(!command.contains(" -R "), "{command}");
+        if command.contains("/usr/bin/find") {
+            assert!(command.starts_with("-+/usr/bin/find -P "), "{command}");
+            assert!(command.contains(" -type "), "{command}");
+            for following in [" -L ", " -H ", " -follow "] {
+                assert!(!command.contains(following), "{command}");
+            }
+        }
+    }
+}
+
 #[test]
 fn only_the_recording_unit_may_write_the_face_models() {
     let check = service(&CHECK);
     assert!(!check.contains_key("ReadWritePaths"), "{check:?}");
-    assert!(!check.contains_key("ExecStartPre") || check["ExecStartPre"].len() == 1);
+    // Before each check, root changes only the owner and mode of the models, never their
+    // content; that is the permission fix and nothing more.
+    assert_eq!(check["ExecStartPre"].len(), 1 + permission_fix().len());
     let enrol = service(&ENROL);
     assert_eq!(
         only(&enrol, "ReadWritePaths"),
