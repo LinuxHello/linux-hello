@@ -281,6 +281,40 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: bash scripts/ci/confinement.sh
 
+  # The udev rule that gives each virtual security key to the one user named in it (ADR-0025,
+  # P-57), checked with a stand-in for the uhid helper and two sessions on a seat. Not a gate: it
+  # is not in quality-gates.txt. It runs only when the rule, its check or this file changes.
+  session-key-rule:
+    name: session-key-rule
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # on a pull request HEAD is GitHub's merge commit and HEAD^1 is the base
+      - name: Did anything the checks cover change?
+        id: scope
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && paths="$(git diff --name-only --no-renames HEAD^1 HEAD)"; then
+            if ! printf '%s\n' "$paths" | grep -Eq '^(security/udev/|scripts/ci/session-key-rule\.sh$|\.github/workflows/ci\.yml$)'; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "session key checks needed: $run"
+      - name: The uhid kernel module
+        if: steps.scope.outputs.run == 'true'
+        run: |
+          sudo modprobe uhid 2>/dev/null || {
+            sudo apt-get update -q && sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe uhid
+          }
+      - name: Install the rule as a package would and check who can open a virtual key
+        if: steps.scope.outputs.run == 'true'
+        run: bash scripts/ci/session-key-rule.sh
+
   unsafe-policy:
     name: unsafe-policy
     needs: changes

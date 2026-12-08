@@ -1,0 +1,32 @@
+# Linux Hello: a virtual security key belongs to the one user named in it, not to the seat
+# (ADR-0025, property P-57).
+#
+# Install as /usr/lib/udev/rules.d/71-linuxhello-session-key.rules.
+#
+# The uhid helper writes "linuxhello-uid-<uid>" into the uniq field of each virtual key it creates.
+# For the hidraw file of such a key this rule sets the owner to that uid, the group to root and the
+# mode to 0600, and removes the uaccess tag, so the user in front on the seat gets no access to
+# another user's key. It keeps ID_SECURITY_TOKEN, which the snap packages of Firefox and Chromium
+# need to open a security key. The number 71 puts it after the stock 70-uaccess.rules, which adds
+# the tag, and before 73-seat-late.rules, which acts on it.
+#
+# Fail closed: any device under the uhid path whose uniq starts with "linuxhello-uid-" loses the
+# tag and is closed to everyone but root; only a uniq that ends in digits alone names an owner.
+# Only devices that /dev/uhid created are matched, so a real USB device whose serial number reads
+# "linuxhello-uid-..." keeps the stock treatment.
+
+ACTION=="remove", GOTO="linuxhello_session_key_end"
+SUBSYSTEM!="hidraw", GOTO="linuxhello_session_key_end"
+DEVPATH!="/devices/virtual/misc/uhid/*", GOTO="linuxhello_session_key_end"
+IMPORT{parent}="HID_UNIQ"
+ENV{HID_UNIQ}!="linuxhello-uid-*", GOTO="linuxhello_session_key_end"
+
+OWNER="root", GROUP="root", MODE="0600", TAG-="uaccess"
+
+ENV{HID_UNIQ}=="linuxhello-uid-", GOTO="linuxhello_session_key_end"
+ENV{HID_UNIQ}=="linuxhello-uid-*[!0-9]*", GOTO="linuxhello_session_key_end"
+# The uid reaches the shell through the environment only, never through the command line.
+IMPORT{program}="/bin/sh -c 'echo LINUXHELLO_UID=$${HID_UNIQ#linuxhello-uid-}'"
+ENV{LINUXHELLO_UID}=="?*", OWNER="$env{LINUXHELLO_UID}"
+
+LABEL="linuxhello_session_key_end"
