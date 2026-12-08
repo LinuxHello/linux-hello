@@ -269,6 +269,19 @@ stub_py 'import os, socket, sys' 'def refused(attempt):' '    try:' '        att
   '          lambda: socket.create_connection(("1.1.1.1", 53), timeout=2), lambda: open("/etc/shadow").read()]' \
   'sys.exit(0 if all(refused(c) for c in checks) else 11)'
 check "howdy_cannot_reach_the_agents_state_its_sockets_the_bus_or_the_network" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+# The face check runs as an account of its own, not root (ADR-0023, amendment of 2026-12-07; #525),
+# so file permissions refuse what the profile might let through (threat T23). Two files in a folder
+# the profile lets Howdy read: a world-readable one, which shows the path is allowed, and a root-only
+# one, which must then be refused by its mode alone. The stand-in accepts only if it is not root, is
+# linuxhello-face, reads the first and is refused the second (#528).
+sudo install -m644 /dev/null /lib/security/howdy/readable.txt
+printf 'root only\n' | sudo install -m600 -o root -g root /dev/stdin /lib/security/howdy/root-only.txt
+stub_py 'import os, pwd, sys' 'ok = os.geteuid() != 0 and pwd.getpwuid(os.geteuid()).pw_name == "linuxhello-face"' \
+  'open("/lib/security/howdy/readable.txt").read()' \
+  'try:' '    open("/lib/security/howdy/root-only.txt").read()' '    ok = False' 'except PermissionError:' '    pass' \
+  'sys.exit(0 if ok else 11)'
+check "the_face_check_cannot_read_a_root_only_file" 'sudo -u lh python3 /tmp/auth_flow.py $LHUID | grep -q "^RESULT success"'
+sudo rm -f /lib/security/howdy/readable.txt /lib/security/howdy/root-only.txt
 # Howdy's Python libraries place memory on NUMA nodes while loading (mbind, get_mempolicy,
 # set_mempolicy). A stand-in that makes the three calls and then accepts must still end in a success:
 # if the face unit's system call filter forbids one of them, the kernel kills the child with SIGSYS and the
