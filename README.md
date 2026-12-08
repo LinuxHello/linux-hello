@@ -31,6 +31,19 @@ Homepage: [linuxhello.github.io](https://linuxhello.github.io/).
 - Per relying party custody: device-bound (TPM) or portable (KeePassXC), set by policy.
 - KDE Plasma first: one prompt that shows which method is active, the same on the login manager, lock screen and in-session.
 
+### Websites see Linux Hello as a security key
+
+A website that offers passkeys can ask for one of two kinds of authenticator, the thing that keeps the key and signs with it:
+
+- a **security key**, a separate device such as a USB key, which the website calls a *roaming* authenticator;
+- a **built-in authenticator**, part of the computer itself, such as Windows Hello or Touch ID, which the website calls a *platform* authenticator.
+
+Linux Hello will appear to websites as a security key, even though it lives inside your computer. This is a decision, not a fault: it lets passkeys work in the browsers people install today, unchanged, with nothing to add to them ([ADR-0005, amendment of 2026-12-08](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0005-provider-path.md)).
+
+What it means for you: a website that accepts either kind, as the test websites tried so far do, works with Linux Hello. How many real websites accept only a built-in authenticator is not known. A website that asks only for a built-in authenticator will not use Linux Hello. It may not offer you a passkey at all, or the browser may say that your device cannot be used with this site. Use your password or another sign-in method there.
+
+Passkeys in the browser are not built yet (see *Status* above). This describes how Linux Hello will appear once they are; tests of the prototype in Chrome, Chromium and Firefox showed this behaviour ([spike 0118](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/0118-real-sites-and-installed-browsers.md)).
+
 ## Layout
 
 | Path | Container |
