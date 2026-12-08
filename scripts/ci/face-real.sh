@@ -202,6 +202,15 @@ budget_request_to_success() {
 check "a_matching_face_is_answered_within_two_seconds_of_the_request" 'budget_request_to_success'
 sed 's/^/     /' /tmp/budget.figure 2>/dev/null
 
+# ADR-0023, amendment of 2026-12-07 (#525): the face check runs as an account of its own, not root.
+# Ask for a check with the face in view and record the account of every Howdy compare process seen
+# while it runs; there must be at least one, and every one must be linuxhello-face.
+compare_accounts_while() { local pid users=""; ask /run/linuxhello-face/face.sock "check lh ir" > /tmp/account.out & pid=$!
+  while kill -0 $pid 2>/dev/null; do users+=" $(pgrep -f compare.py | xargs -r -I{} ps -o user:32= -p {} 2>/dev/null | tr '\n' ' ')"; sleep 0.05; done
+  users=$(tr ' ' '\n' <<<"$users" | sed '/^$/d' | sort -u | tr '\n' ' '); echo "answer $(cat /tmp/account.out), compare.py ran as: ${users:-nobody seen}"
+  [ -n "$users" ] && [ "$users" = "linuxhello-face " ]; }
+check "the_real_howdy_runs_as_the_face_checks_own_account" 'compare_accounts_while'
+
 # A plain grey frame: bright enough for Howdy to look (a black one is "too dark", 13, which at a sign-in
 # makes the face unavailable rather than failed), and without a face, so Howdy times out: 11, not-recognised.
 check "a_picture_without_a_face_is_a_failure_with_a_reason" 'feed GRAY8 videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xff808080 && o=$(sudo -u lh python3 /tmp/auth_flow.py $LHUID); echo "$o"; grep -Eq "^RESULT failure .[a-z]" <<<"$o"'
