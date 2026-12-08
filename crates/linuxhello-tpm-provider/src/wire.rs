@@ -44,6 +44,32 @@ pub struct Blobs {
     pub private: Vec<u8>,
 }
 
+/// The user's unlock index U and the keys around it (ADR-0029), kept by the Agent next to the root
+/// key R: what the provider needs to use U again. That is K's blobs, U's handle, the digests of
+/// U's two policy branches, and the digest of R's match branch. Nothing here is secret.
+/// A changed field gives nothing: K's name and the two branch digests are part of U's policy, so
+/// the TPM refuses a write made with another one, and the provider's `Tpm::window` refuses an index whose policy
+/// is not the one these digests make (`an_unlock_index_of_another_shape_is_refused`). The match
+/// branch's digest only lets a root key with exactly that policy load; making such a key needs
+/// the PIN, since R's password is the PIN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unlock {
+    /// The blobs of K, the PIN-proof key: a keyed-hash key under the storage primary whose
+    /// password is the stretched PIN.
+    pub key: Blobs,
+    /// The handle of U in the TPM's non-volatile storage, from `0x0180_0000` to `0x01BF_FFFF`.
+    pub index: u32,
+    /// The digest of U's pin branch: `PolicyCommandCode(NV_Write)` and `PolicySecret(K)`.
+    pub pin_branch: [u8; 32],
+    /// The digest of U's lock branch: `PolicyCommandCode(NV_Write)`, `PolicyNvWritten(yes)` and
+    /// `PolicySigned(A)`.
+    pub lock_branch: [u8; 32],
+    /// The digest of R's match branch, `PolicyNV(U == 1)` and `PolicySigned(A)`, when R was made
+    /// with it (`Tpm::enrol_with_unlock` in the provider); `None` for a root key without a policy, which stays
+    /// PIN-only (`a_root_key_without_the_match_branch_stays_pin_only`).
+    pub match_branch: Option<[u8; 32]>,
+}
+
 /// An authorisation value, wiped when dropped.
 pub type Auth = Zeroizing<[u8; AUTH_BYTES]>;
 
@@ -69,6 +95,9 @@ pub enum Request {
     Loads {
         /// The key.
         blobs: Blobs,
+        /// Its unlock index, for a root key that may have the match branch of `unlock` as its policy
+        /// (ADR-0029); `None` for a root key without a policy.
+        unlock: Option<Unlock>,
     },
     /// Make a root key whose authorisation is `auth`.
     Enrol {
@@ -110,6 +139,76 @@ pub enum Request {
         key: Option<Blobs>,
         /// The stretched values to hash: one to [`MAX_HISTORY_INPUTS`].
         inputs: Vec<Auth>,
+        /// The root key's unlock index, for a root key that may have the match branch of `unlock` as
+        /// its policy (ADR-0029); `None` for a root key without a policy.
+        unlock: Option<Unlock>,
+    },
+    /// Enrol with the match branch (ADR-0029, decision 1): make K and U, write 1 to U with `pin`,
+    /// then the root key whose password is `pin` and whose policy is the match branch with the
+    /// Agent's key `agent`. The answer is [`encode_enrolled`]'s, not a [`Response`].
+    EnrolWithUnlock {
+        /// The authorisation of the new root key and of K: the stretched PIN.
+        pin: Auth,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+    },
+    /// Open the unlock window with the PIN: write 1 to U. [`STATUS_WRONG`] for a wrong PIN, which
+    /// counts in the TPM's lockout.
+    OpenWindow {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The stretched PIN.
+        pin: Auth,
+    },
+    /// Close the unlock window: write 0 to U with A's signature over a fresh nonce. [`STATUS_OK`]
+    /// also when U was not written since the last reboot, which is closed already.
+    CloseWindow {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+    },
+    /// Open the root key through the match branch, as a fingerprint or face match does.
+    /// [`STATUS_OK`] when the TPM let it open, [`STATUS_WRONG`] when the window is not open.
+    OpenByMatch {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+    },
+    /// Change the PIN of a user enrolled with an unlock index: the password of the root key and of
+    /// K, from `old` to `new`. The answer is [`encode_enrolled`]'s, with the new root key and the
+    /// `Unlock` holding K's new blob.
+    ChangePin {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The current authorisation.
+        old: Auth,
+        /// The new authorisation.
+        new: Auth,
+    },
+    /// [`Request::Verify`] for a root key that may have the match branch of `unlock` as its policy.
+    VerifyBound {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The value to check.
+        auth: Auth,
     },
 }
 
@@ -142,6 +241,27 @@ const OP_LOADS: u8 = 5;
 const OP_HISTORY_MACS: u8 = 6;
 /// The operation byte of [`Request::MakeAgentKey`].
 const OP_MAKE_AGENT_KEY: u8 = 7;
+/// The operation byte of [`Request::EnrolWithUnlock`].
+const OP_ENROL_WITH_UNLOCK: u8 = 8;
+/// The operation byte of [`Request::OpenWindow`].
+const OP_OPEN_WINDOW: u8 = 9;
+/// The operation byte of [`Request::CloseWindow`].
+const OP_CLOSE_WINDOW: u8 = 10;
+/// The operation byte of [`Request::OpenByMatch`].
+const OP_OPEN_BY_MATCH: u8 = 11;
+/// The operation byte of [`Request::VerifyBound`].
+const OP_VERIFY_BOUND: u8 = 12;
+/// The operation byte of [`Request::ChangePin`].
+const OP_CHANGE_PIN: u8 = 13;
+/// The operation byte of [`Request::Loads`] with an unlock index: the request of [`OP_LOADS`], then
+/// the index. A request without one keeps [`OP_LOADS`] and its earlier form.
+const OP_LOADS_BOUND: u8 = 14;
+/// The operation byte of [`Request::HistoryMacs`] with an unlock index: the request of
+/// [`OP_HISTORY_MACS`], then the index.
+const OP_HISTORY_MACS_BOUND: u8 = 15;
+
+/// The bytes of a policy digest in an [`Unlock`]: SHA-256.
+const DIGEST_BYTES: usize = 32;
 
 /// A cursor over a body: takes length-prefixed fields and says when there are none left.
 struct Reader<'a>(&'a [u8]);
@@ -176,6 +296,32 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// The next field as a policy digest; it must be exactly [`DIGEST_BYTES`] long.
+    fn digest(&mut self) -> Option<[u8; DIGEST_BYTES]> {
+        self.field()?.try_into().ok()
+    }
+
+    /// The next fields as an [`Unlock`]: K's blobs, U's handle as a four-byte field (big endian),
+    /// the two branch digests, then a byte 0 (no match branch) or 1 followed by its digest.
+    fn unlock(&mut self) -> Option<Unlock> {
+        let key = self.blobs()?;
+        let index = u32::from_be_bytes(self.field()?.try_into().ok()?);
+        let pin_branch = self.digest()?;
+        let lock_branch = self.digest()?;
+        let match_branch = match self.byte()? {
+            0 => None,
+            1 => Some(self.digest()?),
+            _ => return None,
+        };
+        Some(Unlock {
+            key,
+            index,
+            pin_branch,
+            lock_branch,
+            match_branch,
+        })
+    }
+
     /// A count byte from 1 to `max`.
     fn count(&mut self, max: usize) -> Option<usize> {
         let count = usize::from(self.byte()?);
@@ -195,13 +341,45 @@ fn put(body: &mut Vec<u8>, field: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// Appends `unlock` as [`Reader::unlock`] reads it; `None` if a blob is over 65535 bytes.
+fn put_unlock(body: &mut Vec<u8>, unlock: &Unlock) -> Option<()> {
+    put(body, &unlock.key.public)?;
+    put(body, &unlock.key.private)?;
+    put(body, &unlock.index.to_be_bytes())?;
+    put(body, &unlock.pin_branch)?;
+    put(body, &unlock.lock_branch)?;
+    match &unlock.match_branch {
+        Some(branch) => {
+            body.push(1);
+            put(body, branch)
+        }
+        None => {
+            body.push(0);
+            Some(())
+        }
+    }
+}
+
+/// The number of bytes [`put_unlock`] writes for `unlock`.
+fn unlock_length(unlock: &Unlock) -> usize {
+    let field = |length: usize| 2 + length;
+    field(unlock.key.public.len())
+        + field(unlock.key.private.len())
+        + field(4)
+        + 2 * field(DIGEST_BYTES)
+        + 1
+        + unlock.match_branch.map_or(0, |_| field(DIGEST_BYTES))
+}
+
 /// The number of bytes [`encode_request`] writes for `request`: the operation byte, and each field
 /// with its two-byte length.
 fn request_length(request: &Request) -> usize {
     let field = |bytes: &[u8]| 2 + bytes.len();
     1 + match request {
         Request::Limits => 0,
-        Request::Loads { blobs } => field(&blobs.public) + field(&blobs.private),
+        Request::Loads { blobs, unlock } => {
+            field(&blobs.public) + field(&blobs.private) + unlock.as_ref().map_or(0, unlock_length)
+        }
         Request::Enrol { .. } | Request::MakeAgentKey { .. } => field(&[0; AUTH_BYTES]),
         Request::Verify { blobs, .. } => {
             field(&blobs.public) + field(&blobs.private) + field(&[0; AUTH_BYTES])
@@ -210,9 +388,14 @@ fn request_length(request: &Request) -> usize {
             field(&blobs.public) + field(&blobs.private) + 2 * field(&[0; AUTH_BYTES])
         }
         Request::HistoryMacs {
-            blobs, key, inputs, ..
+            blobs,
+            key,
+            inputs,
+            unlock,
+            ..
         } => {
-            field(&blobs.public)
+            unlock.as_ref().map_or(0, unlock_length)
+                + field(&blobs.public)
                 + field(&blobs.private)
                 + field(&[0; AUTH_BYTES])
                 + 1
@@ -221,6 +404,40 @@ fn request_length(request: &Request) -> usize {
                     .map_or(0, |key| field(&key.public) + field(&key.private))
                 + 1
                 + inputs.len() * field(&[0; AUTH_BYTES])
+        }
+        Request::EnrolWithUnlock { agent, .. } => {
+            2 * field(&[0; AUTH_BYTES]) + field(&agent.public) + field(&agent.private)
+        }
+        Request::OpenWindow { root, unlock, .. } | Request::VerifyBound { root, unlock, .. } => {
+            field(&root.public)
+                + field(&root.private)
+                + unlock_length(unlock)
+                + field(&[0; AUTH_BYTES])
+        }
+        Request::ChangePin { root, unlock, .. } => {
+            field(&root.public)
+                + field(&root.private)
+                + unlock_length(unlock)
+                + 2 * field(&[0; AUTH_BYTES])
+        }
+        Request::CloseWindow {
+            root,
+            unlock,
+            agent,
+            ..
+        }
+        | Request::OpenByMatch {
+            root,
+            unlock,
+            agent,
+            ..
+        } => {
+            field(&root.public)
+                + field(&root.private)
+                + unlock_length(unlock)
+                + field(&agent.public)
+                + field(&agent.private)
+                + field(&[0; AUTH_BYTES])
         }
     }
 }
@@ -234,10 +451,17 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
     let mut body = Zeroizing::new(Vec::with_capacity(request_length(request)));
     match request {
         Request::Limits => body.push(OP_LIMITS),
-        Request::Loads { blobs } => {
-            body.push(OP_LOADS);
+        Request::Loads { blobs, unlock } => {
+            body.push(if unlock.is_some() {
+                OP_LOADS_BOUND
+            } else {
+                OP_LOADS
+            });
             put(&mut body, &blobs.public)?;
             put(&mut body, &blobs.private)?;
+            if let Some(unlock) = unlock {
+                put_unlock(&mut body, unlock)?;
+            }
         }
         Request::Enrol { auth } => {
             body.push(OP_ENROL);
@@ -265,11 +489,16 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             auth,
             key,
             inputs,
+            unlock,
         } => {
             if inputs.is_empty() || inputs.len() > MAX_HISTORY_INPUTS {
                 return None;
             }
-            body.push(OP_HISTORY_MACS);
+            body.push(if unlock.is_some() {
+                OP_HISTORY_MACS_BOUND
+            } else {
+                OP_HISTORY_MACS
+            });
             put(&mut body, &blobs.public)?;
             put(&mut body, &blobs.private)?;
             put(&mut body, &**auth)?;
@@ -285,6 +514,71 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             for input in inputs {
                 put(&mut body, &**input)?;
             }
+            if let Some(unlock) = unlock {
+                put_unlock(&mut body, unlock)?;
+            }
+        }
+        Request::EnrolWithUnlock {
+            pin,
+            agent,
+            agent_auth,
+        } => {
+            body.push(OP_ENROL_WITH_UNLOCK);
+            put(&mut body, &**pin)?;
+            put(&mut body, &agent.public)?;
+            put(&mut body, &agent.private)?;
+            put(&mut body, &**agent_auth)?;
+        }
+        Request::OpenWindow { root, unlock, pin } => {
+            body.push(OP_OPEN_WINDOW);
+            put(&mut body, &root.public)?;
+            put(&mut body, &root.private)?;
+            put_unlock(&mut body, unlock)?;
+            put(&mut body, &**pin)?;
+        }
+        Request::ChangePin {
+            root,
+            unlock,
+            old,
+            new,
+        } => {
+            body.push(OP_CHANGE_PIN);
+            put(&mut body, &root.public)?;
+            put(&mut body, &root.private)?;
+            put_unlock(&mut body, unlock)?;
+            put(&mut body, &**old)?;
+            put(&mut body, &**new)?;
+        }
+        Request::VerifyBound { root, unlock, auth } => {
+            body.push(OP_VERIFY_BOUND);
+            put(&mut body, &root.public)?;
+            put(&mut body, &root.private)?;
+            put_unlock(&mut body, unlock)?;
+            put(&mut body, &**auth)?;
+        }
+        Request::CloseWindow {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+        }
+        | Request::OpenByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+        } => {
+            body.push(if matches!(request, Request::CloseWindow { .. }) {
+                OP_CLOSE_WINDOW
+            } else {
+                OP_OPEN_BY_MATCH
+            });
+            put(&mut body, &root.public)?;
+            put(&mut body, &root.private)?;
+            put_unlock(&mut body, unlock)?;
+            put(&mut body, &agent.public)?;
+            put(&mut body, &agent.private)?;
+            put(&mut body, &**agent_auth)?;
         }
     }
     Some(body)
@@ -296,8 +590,13 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
     let mut reader = Reader(body);
     let request = match reader.byte()? {
         OP_LIMITS => Request::Limits,
-        OP_LOADS => Request::Loads {
+        op @ (OP_LOADS | OP_LOADS_BOUND) => Request::Loads {
             blobs: reader.blobs()?,
+            unlock: if op == OP_LOADS_BOUND {
+                Some(reader.unlock()?)
+            } else {
+                None
+            },
         },
         OP_ENROL => Request::Enrol {
             auth: reader.auth()?,
@@ -314,7 +613,7 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             old: reader.auth()?,
             new: reader.auth()?,
         },
-        OP_HISTORY_MACS => {
+        op @ (OP_HISTORY_MACS | OP_HISTORY_MACS_BOUND) => {
             let blobs = reader.blobs()?;
             let auth = reader.auth()?;
             let key = match reader.byte()? {
@@ -326,13 +625,52 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             let inputs = (0..count)
                 .map(|_| reader.auth())
                 .collect::<Option<Vec<_>>>()?;
+            let unlock = if op == OP_HISTORY_MACS_BOUND {
+                Some(reader.unlock()?)
+            } else {
+                None
+            };
             Request::HistoryMacs {
                 blobs,
                 auth,
                 key,
                 inputs,
+                unlock,
             }
         }
+        OP_ENROL_WITH_UNLOCK => Request::EnrolWithUnlock {
+            pin: reader.auth()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+        },
+        OP_OPEN_WINDOW => Request::OpenWindow {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            pin: reader.auth()?,
+        },
+        OP_CHANGE_PIN => Request::ChangePin {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            old: reader.auth()?,
+            new: reader.auth()?,
+        },
+        OP_VERIFY_BOUND => Request::VerifyBound {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            auth: reader.auth()?,
+        },
+        OP_CLOSE_WINDOW => Request::CloseWindow {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+        },
+        OP_OPEN_BY_MATCH => Request::OpenByMatch {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+        },
         _ => return None,
     };
     reader.done().then_some(request)
@@ -383,6 +721,32 @@ pub fn decode_response(body: &[u8]) -> Option<Response> {
         blobs,
         macs,
     })
+}
+
+/// The body of an answer to [`Request::EnrolWithUnlock`] or [`Request::ChangePin`] that made or
+/// changed a key: [`STATUS_OK`], the root key's blobs and the [`Unlock`]. A refusal is the status byte alone. `None` if a blob is over
+/// 65535 bytes.
+pub fn encode_enrolled(root: &Blobs, unlock: &Unlock) -> Option<Vec<u8>> {
+    let mut body = vec![STATUS_OK];
+    put(&mut body, &root.public)?;
+    put(&mut body, &root.private)?;
+    put_unlock(&mut body, unlock)?;
+    Some(body)
+}
+
+/// The answer to [`Request::EnrolWithUnlock`] or [`Request::ChangePin`] in `body`: the root key and its [`Unlock`], or the
+/// status when it is a refusal. `None` for anything that is not exactly one such answer.
+pub fn decode_enrolled(body: &[u8]) -> Option<Result<(Blobs, Unlock), u8>> {
+    match body {
+        [status @ (STATUS_WRONG | STATUS_LOCKED | STATUS_FAILED)] => Some(Err(*status)),
+        [STATUS_OK, ..] => {
+            let mut reader = Reader(&body[1..]);
+            let root = reader.blobs()?;
+            let unlock = reader.unlock()?;
+            reader.done().then_some(Ok((root, unlock)))
+        }
+        _ => None,
+    }
 }
 
 /// The body of an answer to [`Request::Limits`]: [`STATUS_OK`] and the three numbers, four bytes each.

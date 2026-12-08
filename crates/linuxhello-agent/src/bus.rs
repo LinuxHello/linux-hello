@@ -60,10 +60,11 @@ use polkit::{Answer, Polkit, RESET_ACTION};
 /// How long an authentication may take before it fails with `timeout`.
 const AUTH_DEADLINE: Duration = Duration::from_secs(60);
 
-/// Makes the methods an authentication runs, for the user being authenticated. The Agent has
-/// none yet (the fingerprint, face and PIN methods are later slices of #195), so the default makes
-/// no method and every authentication fails at once with no methods offered.
-pub type MethodFactory = Arc<dyn Fn(u32, &PinTarget) -> Vec<Box<dyn Method>> + Send + Sync>;
+/// Makes the methods an authentication runs: for the user being authenticated, the prompt the PIN
+/// is announced for, and the prompt's context (`login`, `unlock`, `sudo` or `session`), which says
+/// whether a right PIN opens the user's unlock window (ADR-0029). The default makes no method, and
+/// every authentication then fails at once with no methods offered.
+pub type MethodFactory = Arc<dyn Fn(u32, &PinTarget, &str) -> Vec<Box<dyn Method>> + Send + Sync>;
 
 /// A report of the orchestrator for the prompt that `uid` opened, on its way to the state store.
 pub struct AgentUpdate {
@@ -175,7 +176,7 @@ impl AgentService {
             pin_change: None,
             lock: None,
             pin_verifier: None,
-            methods: Arc::new(|_, _| Vec::new()),
+            methods: Arc::new(|_, _, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
             fingerprints: None,
@@ -270,7 +271,7 @@ impl AgentService {
             pin_change: None,
             lock: None,
             pin_verifier: None,
-            methods: Arc::new(|_, _| Vec::new()),
+            methods: Arc::new(|_, _, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
             fingerprints: None,
@@ -1069,7 +1070,7 @@ impl AgentService {
             opener: start.opener_uid,
             prompt: start.prompt.clone(),
         };
-        let methods = (self.methods)(start.subject, &target);
+        let methods = (self.methods)(start.subject, &target, context);
         let deadline = self.auth_deadline;
         let (prompt, opener) = (start.prompt.clone(), start.opener_uid);
         // Asked on the job's thread, never here: logind may be slow.

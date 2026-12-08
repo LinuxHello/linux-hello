@@ -1,6 +1,7 @@
 //! The unlock index U (ADR-0029, decision 2): the TPM's own record that the PIN was entered since
 //! the last reboot. The PIN writes 1 to it, a wrong PIN writes nothing and counts in the TPM's
-//! lockout, a reboot leaves it unwritten and a suspend keeps it (P-07, P-15).
+//! lockout, a reboot leaves it unwritten and a suspend keeps it (P-07, P-15). The Agent's key A
+//! writes 0 to it when the session locks, and nothing but the PIN writes 1 again.
 
 use linuxhello_tpm_provider::keys::{Blobs, Tpm, Unlock, AUTH_BYTES};
 use linuxhello_tpm_provider::testing::SoftTpm;
@@ -8,9 +9,9 @@ use tss_esapi::attributes::NvIndexAttributesBuilder;
 use tss_esapi::constants::NvIndexType;
 use tss_esapi::handles::{NvIndexHandle, NvIndexTpmHandle, TpmHandle};
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
-use tss_esapi::interface_types::resource_handles::Provision;
+use tss_esapi::interface_types::resource_handles::{NvAuth, Provision};
 use tss_esapi::interface_types::session_handles::AuthSession;
-use tss_esapi::structures::NvPublicBuilder;
+use tss_esapi::structures::{MaxNvBuffer, NvPublicBuilder};
 use tss_esapi::{Context, TctiNameConf};
 
 const PIN: [u8; AUTH_BYTES] = [0x11; AUTH_BYTES];
@@ -20,11 +21,9 @@ const AGENT: [u8; AUTH_BYTES] = [0x33; AUTH_BYTES];
 /// The first handle of the range the unlock index is taken from.
 const FIRST: u32 = 0x0180_0000;
 
-/// A root key, the Agent's key and an unlock index made with them.
+/// A root key with the match branch and its unlock index, made with the Agent's key.
 fn made(tpm: &mut Tpm) -> (Blobs, Unlock) {
-    let root = tpm.enrol(&PIN).unwrap();
-    let agent = tpm.make_agent_key(&AGENT).unwrap();
-    let unlock = tpm.make_unlock(&root, &PIN, &agent, &AGENT).unwrap();
+    let (root, _, unlock) = made_with_agent(tpm);
     (root, unlock)
 }
 
@@ -133,4 +132,282 @@ fn an_unlock_index_of_another_shape_is_refused() {
     define_open_index(&mut context, unlock.index);
     drop(context);
     assert!(tpm.window(&unlock).is_err());
+}
+
+/// A root key with the match branch, the Agent's key and the unlock index.
+fn made_with_agent(tpm: &mut Tpm) -> (Blobs, Blobs, Unlock) {
+    let agent = tpm.make_agent_key(&AGENT).unwrap();
+    let (root, unlock) = tpm.enrol_with_unlock(&PIN, &agent, &AGENT).unwrap();
+    (root, agent, unlock)
+}
+
+/// Undefines the index at `index` as the owner, and defines one there that anyone may write.
+fn replace_with_open_index(soft: &SoftTpm, index: u32) {
+    let mut context = owner(soft);
+    let handle = context
+        .tr_from_tpm_public(TpmHandle::NvIndex(NvIndexTpmHandle::new(index).unwrap()))
+        .unwrap();
+    context
+        .execute_with_session(Some(AuthSession::Password), |c| {
+            c.nv_undefine_space(Provision::Owner, NvIndexHandle::from(handle))
+        })
+        .unwrap();
+    define_open_index(&mut context, index);
+    let handle = context
+        .tr_from_tpm_public(TpmHandle::NvIndex(NvIndexTpmHandle::new(index).unwrap()))
+        .unwrap();
+    context
+        .execute_with_session(Some(AuthSession::Password), |c| {
+            c.nv_write(
+                NvAuth::NvIndex(NvIndexHandle::from(handle)),
+                NvIndexHandle::from(handle),
+                MaxNvBuffer::try_from(vec![1_u8]).unwrap(),
+                0,
+            )
+        })
+        .unwrap();
+}
+
+#[test]
+fn the_match_branch_opens_the_root_key_while_the_window_is_open() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert!(unlock.match_branch.is_some());
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(true));
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(true));
+}
+
+#[test]
+fn the_match_branch_does_not_open_the_root_key_after_the_lock() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(true));
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(false));
+    assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(true));
+}
+
+#[test]
+fn the_match_branch_does_not_open_the_root_key_after_a_reboot() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    drop(tpm);
+    soft.reboot();
+    let mut tpm = soft.open();
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(false));
+    assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
+    assert_eq!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(true));
+}
+
+#[test]
+fn another_keys_signature_does_not_open_the_root_key() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    let other = tpm.make_agent_key(&AGENT).unwrap();
+    assert_ne!(tpm.open_by_match(&root, &unlock, &other, &AGENT), Ok(true));
+}
+
+#[test]
+fn the_pin_still_opens_a_root_key_with_the_match_branch() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    let (before, _) = tpm.counters().unwrap();
+    assert_eq!(tpm.verify_bound(&root, &PIN, Some(&unlock)), Ok(true));
+    assert_eq!(tpm.verify_bound(&root, &WRONG, Some(&unlock)), Ok(false));
+    let (after, _) = tpm.counters().unwrap();
+    assert_eq!(
+        after,
+        before + 1,
+        "a wrong PIN for R counts in the TPM's lockout"
+    );
+    // Without the record's match branch the key is not one this provider loads.
+    assert!(tpm.verify(&root, &PIN).is_err());
+}
+
+#[test]
+fn a_pin_change_keeps_the_match_branch() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    let changed = tpm
+        .change_auth_bound(&root, &PIN, &WRONG, Some(&unlock))
+        .unwrap();
+    assert_eq!(tpm.verify_bound(&changed, &WRONG, Some(&unlock)), Ok(true));
+    assert_eq!(
+        tpm.open_by_match(&changed, &unlock, &agent, &AGENT),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_root_key_without_the_match_branch_stays_pin_only() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let root = tpm.enrol(&PIN).unwrap();
+    let agent = tpm.make_agent_key(&AGENT).unwrap();
+    let unlock = tpm.make_unlock(&PIN, &agent, &AGENT).unwrap();
+    assert_eq!(unlock.match_branch, None);
+    assert_eq!(tpm.verify_bound(&root, &PIN, Some(&unlock)), Ok(true));
+    assert!(tpm.open_by_match(&root, &unlock, &agent, &AGENT).is_err());
+}
+
+#[test]
+fn a_redefined_unlock_index_does_not_open_the_root_key() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    drop(tpm);
+    replace_with_open_index(&soft, unlock.index);
+    let mut tpm = soft.open();
+    assert_ne!(tpm.open_by_match(&root, &unlock, &agent, &AGENT), Ok(true));
+}
+
+#[test]
+fn closing_the_window_writes_zero_to_the_unlock_index() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(true));
+    assert_eq!(tpm.window(&unlock), Ok(Some(0)));
+    // Closing a closed window writes 0 again; it stays closed.
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(true));
+    assert_eq!(tpm.window(&unlock), Ok(Some(0)));
+}
+
+#[test]
+fn another_keys_signature_does_not_close_the_window() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    let other = tpm.make_agent_key(&AGENT).unwrap();
+    assert!(tpm.close_window(&root, &unlock, &other, &AGENT).is_err());
+    assert_eq!(tpm.window(&unlock), Ok(Some(1)));
+}
+
+#[test]
+fn a_wrong_agent_password_does_not_close_the_window() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert!(tpm.close_window(&root, &unlock, &agent, &WRONG).is_err());
+    assert_eq!(tpm.window(&unlock), Ok(Some(1)));
+}
+
+#[test]
+fn a_root_key_as_the_agents_key_is_refused() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    assert!(tpm.close_window(&root, &unlock, &root, &PIN).is_err());
+    assert_eq!(tpm.window(&unlock), Ok(Some(1)));
+}
+
+#[test]
+fn closing_an_unwritten_window_writes_nothing() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    drop(tpm);
+    soft.reboot();
+    let mut tpm = soft.open();
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(false));
+    assert_eq!(tpm.window(&unlock), Ok(None));
+}
+
+#[test]
+fn the_pin_opens_the_window_again_after_it_was_closed() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(true));
+    assert_eq!(tpm.open_window(&root, &unlock, &WRONG), Ok(false));
+    assert_eq!(tpm.window(&unlock), Ok(Some(0)));
+    assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
+    assert_eq!(tpm.window(&unlock), Ok(Some(1)));
+}
+
+#[test]
+fn a_suspend_after_closing_keeps_the_window_closed() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    assert_eq!(tpm.close_window(&root, &unlock, &agent, &AGENT), Ok(true));
+    drop(tpm);
+    soft.suspend();
+    let mut tpm = soft.open();
+    assert_eq!(tpm.window(&unlock), Ok(Some(0)));
+}
+
+#[test]
+fn a_pin_change_moves_the_window_to_the_new_pin() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, agent, unlock) = made_with_agent(&mut tpm);
+    let (new_root, new_unlock) = tpm.change_pin(&root, &unlock, &PIN, &WRONG).unwrap();
+    assert_eq!(new_unlock.index, unlock.index);
+    assert_eq!(new_unlock.key.public, unlock.key.public, "K keeps its name");
+    drop(tpm);
+    soft.reboot();
+    let mut tpm = soft.open();
+    let (before, _) = tpm.counters().unwrap();
+    assert_eq!(tpm.open_window(&new_root, &new_unlock, &PIN), Ok(false));
+    let (after, _) = tpm.counters().unwrap();
+    assert_eq!(after, before + 1, "the old PIN counts as a wrong one");
+    assert_eq!(tpm.open_window(&new_root, &new_unlock, &WRONG), Ok(true));
+    assert_eq!(
+        tpm.verify_bound(&new_root, &WRONG, Some(&new_unlock)),
+        Ok(true)
+    );
+    assert_eq!(
+        tpm.open_by_match(&new_root, &new_unlock, &agent, &AGENT),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_wrong_current_pin_changes_nothing() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, _, unlock) = made_with_agent(&mut tpm);
+    assert!(tpm.change_pin(&root, &unlock, &WRONG, &AGENT).is_err());
+    assert_eq!(tpm.verify_bound(&root, &PIN, Some(&unlock)), Ok(true));
+    assert_eq!(tpm.open_window(&root, &unlock, &PIN), Ok(true));
+}
+
+#[test]
+fn a_bound_root_key_is_seen_to_load() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, unlock) = made(&mut tpm);
+    assert_eq!(tpm.root_key_loads_bound(&root, Some(&unlock)), Ok(true));
+    // Without its binding the policy is one the provider does not know, and is refused.
+    assert!(tpm.root_key_loads(&root).is_err());
+}
+
+#[test]
+fn a_bound_root_key_keeps_its_pin_history() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (root, unlock) = made(&mut tpm);
+    let inputs = [zeroize::Zeroizing::new([5; AUTH_BYTES])];
+    let (key, macs) = tpm
+        .history_macs_bound(&root, Some(&unlock), &PIN, None, &inputs)
+        .unwrap()
+        .expect("the PIN gets the hashes");
+    assert_eq!(macs.len(), 1);
+    assert_eq!(
+        tpm.history_macs_bound(&root, Some(&unlock), &WRONG, Some(&key), &inputs),
+        Ok(None),
+        "a wrong PIN gets no hashes"
+    );
+    let again = tpm
+        .history_macs_bound(&root, Some(&unlock), &PIN, Some(&key), &inputs)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.1, macs, "the kept history key gives the same hash");
 }

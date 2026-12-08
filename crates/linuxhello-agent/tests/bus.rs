@@ -1008,7 +1008,7 @@ async fn serve_fakes(
 ) -> zbus::Connection {
     use linuxhello_agent::bus::{serve_with_extras, Extras};
     let factory: linuxhello_agent::bus::MethodFactory =
-        std::sync::Arc::new(move |_subject, _target| {
+        std::sync::Arc::new(move |_subject, _target, _context| {
             vec![Box::new(Fake {
                 kind: linuxhello_dbus::AuthMethod::Fingerprint,
                 succeed_after,

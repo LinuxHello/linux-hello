@@ -24,6 +24,7 @@ fn record() -> PinRecord {
         changed_at: 1_800_000_000,
         history: Vec::new(),
         keyed: None,
+        unlock: None,
     }
 }
 
@@ -477,4 +478,85 @@ fn a_record_with_part_of_the_keyed_history_is_untrusted() {
     assert_ne!(text, good);
     fs::write(store.path(1000), &text).unwrap();
     assert_eq!(store.load(1000), Err(RecordError::Untrusted));
+}
+
+fn unlocked(match_branch: Option<[u8; 32]>) -> UnlockRecord {
+    UnlockRecord {
+        unlock: Unlock {
+            key: Blobs {
+                public: vec![4, 4],
+                private: vec![6; 90],
+            },
+            index: 0x0180_0003,
+            pin_branch: [0xa1; 32],
+            lock_branch: [0xb2; 32],
+            match_branch,
+        },
+        agent_public: vec![0xc3; 88],
+    }
+}
+
+#[test]
+fn an_unlock_table_survives_a_save_and_a_load() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    for branch in [Some([0xd4; 32]), None] {
+        let mut with = record();
+        with.unlock = Some(unlocked(branch));
+        store.save(1000, &with).unwrap();
+        assert_eq!(store.load(1000), Ok(Some(with)));
+    }
+}
+
+#[test]
+fn a_record_without_an_unlock_table_is_read_as_pin_only() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    store.save(1000, &record()).unwrap();
+    assert!(!fs::read_to_string(store.path(1000))
+        .unwrap()
+        .contains("[unlock]"));
+    assert_eq!(store.load(1000).unwrap().unwrap().unlock, None);
+}
+
+#[test]
+fn an_unlock_table_of_the_wrong_shape_is_refused() {
+    let dir = crate::private_tempdir();
+    let store = store(&dir);
+    let mut with = record();
+    with.unlock = Some(unlocked(Some([0xd4; 32])));
+    store.save(1000, &with).unwrap();
+    let good = fs::read_to_string(store.path(1000)).unwrap();
+    let (head, table) = good.split_once("[unlock]").unwrap();
+    let without = |field: &str| {
+        let kept: Vec<&str> = table
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{field} ")))
+            .collect();
+        format!("{head}[unlock]{}", kept.join("\n"))
+    };
+    let mut broken: Vec<String> = [
+        "index",
+        "public",
+        "private",
+        "pin_branch",
+        "lock_branch",
+        "agent_public",
+    ]
+    .iter()
+    .map(|field| without(field))
+    .collect();
+    let branch = hex(&[0xa1; 32]);
+    // A digest one byte short, a digest that is not hexadecimal, a handle outside the range, an
+    // empty blob, and a match branch of the wrong length.
+    broken.push(good.replace(&branch, &branch[2..]));
+    broken.push(good.replace(&branch, &"zz".repeat(32)));
+    broken.push(good.replace("index = 25165827", "index = 1"));
+    broken.push(good.replace(&hex(&[0xc3; 88]), ""));
+    broken.push(good.replace(&hex(&[0xd4; 32]), &hex(&[0xd4; 31])));
+    for text in broken {
+        assert_ne!(text, good);
+        fs::write(store.path(1000), &text).unwrap();
+        assert_eq!(store.load(1000), Err(RecordError::Untrusted), "{text}");
+    }
 }

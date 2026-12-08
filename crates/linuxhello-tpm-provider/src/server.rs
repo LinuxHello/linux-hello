@@ -22,8 +22,8 @@ pub mod watchdog;
 
 use crate::keys::{Tpm, TpmError};
 use crate::wire::{
-    decode_request, encode_limits, encode_response, read_frame, write_frame, Blobs, Request,
-    Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_request, encode_enrolled, encode_limits, encode_response, read_frame, write_frame,
+    Blobs, Request, Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a client may take to send its whole request: a slow or silent one is dropped. It is a
@@ -218,6 +218,48 @@ impl Server {
         if client_gone(&stream) {
             return;
         }
+        let keys_and_unlock = match &request {
+            Request::EnrolWithUnlock {
+                pin,
+                agent,
+                agent_auth,
+            } => Some(self.tpm.enrol_with_unlock(pin, agent, agent_auth)),
+            // A PIN change counts a wrong current PIN, so it is held back like a check when one
+            // more wrong try would lock the TPM for everyone.
+            Request::ChangePin { .. } if matches!(self.tpm.has_headroom(), Ok(false)) => {
+                eprintln!(
+                    "linuxhello-tpm-provider: not asking the TPM: one more wrong try would lock it for everyone"
+                );
+                let _ = write_frame(&mut stream, &[STATUS_FAILED]);
+                return;
+            }
+            Request::ChangePin {
+                root,
+                unlock,
+                old,
+                new,
+            } => Some(self.tpm.change_pin(root, unlock, old, new)),
+            _ => None,
+        };
+        if let Some(outcome) = keys_and_unlock {
+            let body = match outcome {
+                Ok((root, unlock)) => {
+                    self.health.note(false);
+                    encode_enrolled(&root, &unlock).unwrap_or_else(|| vec![STATUS_FAILED])
+                }
+                Err(TpmError::Locked) => {
+                    self.health.note(false);
+                    vec![STATUS_LOCKED]
+                }
+                Err(TpmError::Failed(text)) => {
+                    eprintln!("linuxhello-tpm-provider: the TPM refused a request: {text}");
+                    self.health.note(true);
+                    vec![STATUS_FAILED]
+                }
+            };
+            let _ = write_frame(&mut stream, &body);
+            return;
+        }
         if matches!(request, Request::Limits) {
             let body = match self.tpm.limits() {
                 Ok(limits) => encode_limits(&limits),
@@ -248,7 +290,11 @@ impl Server {
         // TPM, and the Agent reads it as "cannot check now", never as a wrong PIN.
         if matches!(
             request,
-            Request::Verify { .. } | Request::ChangeAuth { .. } | Request::HistoryMacs { .. }
+            Request::Verify { .. }
+                | Request::ChangeAuth { .. }
+                | Request::HistoryMacs { .. }
+                | Request::VerifyBound { .. }
+                | Request::OpenWindow { .. }
         ) && matches!(self.tpm.has_headroom(), Ok(false))
         {
             eprintln!(
@@ -263,10 +309,13 @@ impl Server {
         }
         let outcome = match request {
             Request::Limits => Err(TpmError::Failed("limits are answered elsewhere".into())),
-            Request::Loads { blobs } => self.tpm.root_key_loads(&blobs).map(|loads| {
-                let status = if loads { STATUS_OK } else { STATUS_WRONG };
-                (status, None::<Blobs>, Vec::new())
-            }),
+            Request::Loads { blobs, unlock } => self
+                .tpm
+                .root_key_loads_bound(&blobs, unlock.as_ref())
+                .map(|loads| {
+                    let status = if loads { STATUS_OK } else { STATUS_WRONG };
+                    (status, None::<Blobs>, Vec::new())
+                }),
             Request::Enrol { auth } => self
                 .tpm
                 .enrol(&auth)
@@ -288,13 +337,43 @@ impl Server {
                 auth,
                 key,
                 inputs,
+                unlock,
             } => self
                 .tpm
-                .history_macs(&blobs, &auth, key.as_ref(), &inputs)
+                .history_macs_bound(&blobs, unlock.as_ref(), &auth, key.as_ref(), &inputs)
                 .map(|done| match done {
                     Some((key, macs)) => (STATUS_OK, Some(key), macs),
                     None => (STATUS_WRONG, None, Vec::new()),
                 }),
+            Request::EnrolWithUnlock { .. } | Request::ChangePin { .. } => Err(TpmError::Failed(
+                "an enrolment and a PIN change are answered elsewhere".into(),
+            )),
+            Request::VerifyBound { root, unlock, auth } => self
+                .tpm
+                .verify_bound(&root, &auth, Some(&unlock))
+                .map(|right| (status_of(right), None::<Blobs>, Vec::new())),
+            Request::OpenWindow { root, unlock, pin } => self
+                .tpm
+                .open_window(&root, &unlock, &pin)
+                .map(|right| (status_of(right), None::<Blobs>, Vec::new())),
+            Request::CloseWindow {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+            } => self
+                .tpm
+                .close_window(&root, &unlock, &agent, &agent_auth)
+                .map(|_| (STATUS_OK, None::<Blobs>, Vec::new())),
+            Request::OpenByMatch {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+            } => self
+                .tpm
+                .open_by_match(&root, &unlock, &agent, &agent_auth)
+                .map(|opened| (status_of(opened), None::<Blobs>, Vec::new())),
         };
         match outcome {
             Ok((status, blobs, macs)) => {
@@ -365,6 +444,15 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
             .uid
             .as_raw(),
     )
+}
+
+/// [`STATUS_OK`] for `true`, [`STATUS_WRONG`] for `false`.
+fn status_of(yes: bool) -> u8 {
+    if yes {
+        STATUS_OK
+    } else {
+        STATUS_WRONG
+    }
 }
 
 #[cfg(test)]

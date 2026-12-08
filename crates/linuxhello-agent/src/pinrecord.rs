@@ -14,6 +14,12 @@
 //! cannot be tested without this TPM. Entries of the earlier form, the stretched PIN alone under a
 //! salt of its own, are still read; the next change checks them once more and drops them.
 //!
+//! A record made while the Agent's TPM key was there also keeps the user's unlock index
+//! (ADR-0029): the TPM's own one-byte record that the PIN was entered since the last start, which
+//! lets a fingerprint or face match open the root key until the session locks. With it the record
+//! keeps the public half of the Agent key the index was made with, because only that key can close
+//! the index again. A record without an index works with the PIN only.
+//!
 //! The record also keeps when the PIN was set, so that a policy can ask for it to be changed after a
 //! number of days (ADR-0021, amendment of 2026-11-21).
 //!
@@ -31,7 +37,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use linuxhello_tpm_provider::wire::Blobs;
+use linuxhello_tpm_provider::wire::{Blobs, Unlock};
 use serde::{Deserialize, Serialize};
 
 use crate::pinkdf::{Params, SALT_BYTES};
@@ -98,6 +104,18 @@ pub struct KeyedHistory {
     pub entries: Vec<[u8; 32]>,
 }
 
+/// A user's unlock index (ADR-0029) and the Agent key it was made with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlockRecord {
+    /// The index, its PIN-proof key K and the digests of its policy branches and of the root key's
+    /// match branch.
+    pub unlock: Unlock,
+    /// The public blob of the Agent key A the index was made with. Only that A can close the index,
+    /// so the window is opened only while the Agent's current A has this public blob
+    /// (`an_index_made_with_an_earlier_agent_key_is_never_opened`).
+    pub agent_public: Vec<u8>,
+}
+
 /// What a user's PIN root key needs to be used again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinRecord {
@@ -114,6 +132,8 @@ pub struct PinRecord {
     pub history: Vec<HistoryEntry>,
     /// The history as keyed hashes; `None` until a change remembers a PIN.
     pub keyed: Option<KeyedHistory>,
+    /// The unlock index; `None` for a record that works with the PIN only.
+    pub unlock: Option<UnlockRecord>,
 }
 
 /// Why a record could not be read.
@@ -150,6 +170,30 @@ struct FileText {
     /// The keyed history; absent until a change remembers a PIN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keyed_history: Option<KeyedText>,
+    /// The unlock index; absent for a record that works with the PIN only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlock: Option<UnlockText>,
+}
+
+/// The unlock index as TOML: every field is required except the match branch, so a part of it is
+/// not a record.
+#[derive(Serialize, Deserialize)]
+struct UnlockText {
+    /// The handle of the index.
+    index: u32,
+    /// K's public blob, in hexadecimal.
+    public: String,
+    /// K's private blob, in hexadecimal.
+    private: String,
+    /// The digest of the index's pin branch, in hexadecimal.
+    pin_branch: String,
+    /// The digest of the index's lock branch, in hexadecimal.
+    lock_branch: String,
+    /// The digest of the root key's match branch, in hexadecimal; absent when the root key has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    match_branch: Option<String>,
+    /// The Agent key's public blob, in hexadecimal.
+    agent_public: String,
 }
 
 /// The keyed history as TOML: every field is required, so a part of it is not a record.
@@ -216,6 +260,22 @@ impl PinRecordStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// The users that have a directory in the store, whose name is a user id, in ascending order.
+    /// A directory whose name is not a number is passed over; an unreadable root gives none. Whether
+    /// a user's record can be trusted is for [`PinRecordStore::load`] to say.
+    pub fn uids(&self) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut uids: Vec<u32> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect();
+        uids.sort_unstable();
+        uids
     }
 
     /// The path of the record of `uid`.
@@ -286,6 +346,7 @@ impl PinRecordStore {
             .as_ref()
             .map(|text| keyed_from(text, &salt))
             .transpose()?;
+        let unlock = parsed.unlock.as_ref().map(unlock_from).transpose()?;
         if parsed.version != VERSION
             || !params.acceptable()
             || public.is_empty()
@@ -310,6 +371,7 @@ impl PinRecordStore {
             changed_at,
             history,
             keyed,
+            unlock,
         }))
     }
 
@@ -361,6 +423,19 @@ impl PinRecordStore {
                     .map(|entry| hex(entry))
                     .collect(),
             }),
+            unlock: record.unlock.as_ref().map(|record| UnlockText {
+                index: record.unlock.index,
+                public: hex(&record.unlock.key.public),
+                private: hex(&record.unlock.key.private),
+                pin_branch: hex(&record.unlock.pin_branch),
+                lock_branch: hex(&record.unlock.lock_branch),
+                match_branch: record
+                    .unlock
+                    .match_branch
+                    .as_ref()
+                    .map(|digest| hex(digest)),
+                agent_public: hex(&record.agent_public),
+            }),
         })
         .map_err(io::Error::other)?;
         let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
@@ -411,6 +486,43 @@ fn keyed_from(text: &KeyedText, salt: &[u8; SALT_BYTES]) -> Result<KeyedHistory,
         salt: history_salt,
         key,
         entries,
+    })
+}
+
+/// The first and last handle an unlock index may have: the range the provider takes it from.
+const UNLOCK_INDEXES: std::ops::RangeInclusive<u32> = 0x0180_0000..=0x01BF_FFFF;
+
+/// The unlock index in `text`, or [`RecordError::Untrusted`] for anything malformed: a handle
+/// outside the provider's range, a blob that is not hexadecimal or is empty, or a digest that is not
+/// 32 bytes (`an_unlock_table_of_the_wrong_shape_is_refused`). Such a record is refused whole,
+/// never read as a PIN-only record.
+fn unlock_from(text: &UnlockText) -> Result<UnlockRecord, RecordError> {
+    let digest = |text: &str| -> Option<[u8; 32]> { unhex(text)?.try_into().ok() };
+    let key = Blobs {
+        public: unhex(&text.public).ok_or(RecordError::Untrusted)?,
+        private: unhex(&text.private).ok_or(RecordError::Untrusted)?,
+    };
+    let agent_public = unhex(&text.agent_public).ok_or(RecordError::Untrusted)?;
+    let match_branch = match &text.match_branch {
+        Some(text) => Some(digest(text).ok_or(RecordError::Untrusted)?),
+        None => None,
+    };
+    if !UNLOCK_INDEXES.contains(&text.index)
+        || key.public.is_empty()
+        || key.private.is_empty()
+        || agent_public.is_empty()
+    {
+        return Err(RecordError::Untrusted);
+    }
+    Ok(UnlockRecord {
+        unlock: Unlock {
+            key,
+            index: text.index,
+            pin_branch: digest(&text.pin_branch).ok_or(RecordError::Untrusted)?,
+            lock_branch: digest(&text.lock_branch).ok_or(RecordError::Untrusted)?,
+            match_branch,
+        },
+        agent_public,
     })
 }
 

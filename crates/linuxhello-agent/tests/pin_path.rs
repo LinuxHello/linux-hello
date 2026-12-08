@@ -84,7 +84,7 @@ async fn world() -> World {
     let verifier: Arc<dyn PinVerifier> = Arc::new(Right1234);
     let methods: MethodFactory = {
         let (inbox, lock) = (Arc::clone(&inbox), Arc::clone(&lock));
-        Arc::new(move |subject, target| {
+        Arc::new(move |subject, target, _context| {
             PinMethod::for_prompt(
                 subject,
                 target.clone(),

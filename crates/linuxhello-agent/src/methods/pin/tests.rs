@@ -13,6 +13,8 @@ use crate::pinsocket::PinTarget;
 struct Scripted {
     asked: AtomicU32,
     broken: bool,
+    /// How often a right PIN was asked to open the unlock window.
+    opened: AtomicU32,
 }
 
 impl PinVerifier for Scripted {
@@ -27,6 +29,19 @@ impl PinVerifier for Scripted {
         } else {
             Ok(pin == b"1234")
         }
+    }
+
+    fn verify_and_open(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        opens_window: bool,
+    ) -> Result<bool, VerifyError> {
+        let right = self.verify(uid, pin)?;
+        if right && opens_window {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(right)
     }
 }
 
@@ -63,6 +78,7 @@ fn setup(broken: bool) -> Setup {
     let inbox = Arc::new(PinInbox::default());
     let verifier = Arc::new(Scripted {
         asked: AtomicU32::new(0),
+        opened: AtomicU32::new(0),
         broken,
     });
     let method = PinMethod::for_prompt(
@@ -139,6 +155,7 @@ fn an_untrusted_lock_makes_the_method_unavailable_and_the_verifier_is_not_asked(
     let lock = Arc::new(PinLockService::start(PinLockFile::new(&path, uid), LIMITS));
     let verifier = Arc::new(Scripted {
         asked: AtomicU32::new(0),
+        opened: AtomicU32::new(0),
         broken: false,
     });
     let inbox = Arc::new(PinInbox::default());
@@ -304,6 +321,7 @@ fn a_method_for_a_prompt_gets_only_the_pin_announced_for_it() {
     ));
     let verifier = Arc::new(Scripted {
         asked: AtomicU32::new(0),
+        opened: AtomicU32::new(0),
         broken: false,
     });
     let inbox = Arc::new(PinInbox::default());
@@ -520,6 +538,7 @@ fn key_aware(answer: Option<bool>) -> KeyAwareVerifier {
     KeyAwareVerifier::new(
         Arc::new(Scripted {
             asked: AtomicU32::new(0),
+            opened: AtomicU32::new(0),
             broken: false,
         }),
         Arc::new(ProbeSays(answer)),
@@ -552,4 +571,31 @@ fn the_key_aware_verifier_checks_pins_with_the_verifier_it_wraps() {
     let verifier = key_aware(Some(true));
     assert_eq!(verifier.verify(1000, b"1234"), Ok(true));
     assert_eq!(verifier.verify(1000, b"0000"), Ok(false));
+}
+
+#[test]
+fn only_the_login_and_lock_screens_open_the_window() {
+    assert!(opens_window("login"));
+    assert!(opens_window("unlock"));
+    for context in ["sudo", "session", "", "Unlock", "unlock "] {
+        assert!(!opens_window(context), "{context:?}");
+    }
+}
+
+#[test]
+fn a_pin_method_opens_the_window_only_when_its_prompt_does() {
+    // By default a right PIN only checks.
+    let mut s = setup(false);
+    assert_eq!(attempt(&mut s, b"1234"), MethodEnd::Success);
+    assert_eq!(s.verifier.opened.load(Ordering::SeqCst), 0);
+    // For the login or the lock screen it also opens the window; a wrong PIN opens nothing.
+    let mut s = setup(false);
+    s.method = s.method.opening_the_window(true);
+    assert_eq!(
+        attempt(&mut s, b"0000"),
+        MethodEnd::Failure(PromptReason::NotRecognised)
+    );
+    assert_eq!(s.verifier.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(attempt(&mut s, b"1234"), MethodEnd::Success);
+    assert_eq!(s.verifier.opened.load(Ordering::SeqCst), 1);
 }

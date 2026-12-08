@@ -324,10 +324,47 @@ fn statements(prefix: &str) -> Vec<String> {
 }
 
 #[test]
-fn agent_profile_receives_only_name_owner_changed_from_the_bus_and_the_scan_and_enrolment_steps_from_fprintd(
+fn agent_profile_receives_only_name_owner_changed_from_the_bus_the_scan_and_enrolment_steps_from_fprintd_and_loginds_lock_logout_and_sleep(
 ) {
     let received = statements("dbus receive");
-    assert_eq!(received.len(), 2, "two receive rules: {received:?}");
+    assert_eq!(received.len(), 6, "six receive rules: {received:?}");
+    // logind's four signals for the unlock state manager (#502), one member each, from logind's
+    // label, on logind's paths only.
+    let from_logind: Vec<&String> = received
+        .iter()
+        .filter(|r| r.contains("path=/org/freedesktop/login1"))
+        .collect();
+    assert_eq!(from_logind.len(), 4, "{from_logind:?}");
+    for (path, interface, member) in [
+        (
+            "path=/org/freedesktop/login1 ",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+        ),
+        (
+            "path=/org/freedesktop/login1 ",
+            "org.freedesktop.login1.Manager",
+            "SessionRemoved",
+        ),
+        (
+            "path=/org/freedesktop/login1/session/* ",
+            "org.freedesktop.login1.Session",
+            "Lock",
+        ),
+        (
+            "path=/org/freedesktop/login1/session/* ",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        ),
+    ] {
+        assert!(
+            from_logind.iter().any(|r| r.contains(path)
+                && r.contains(&format!("interface={interface} "))
+                && r.contains(&format!("member={member} "))
+                && r.contains("peer=(label=unconfined)")),
+            "{member}: {from_logind:?}"
+        );
+    }
     assert!(
         received
             .iter()
@@ -369,16 +406,33 @@ fn agent_profile_talks_to_fprintd_and_polkit_and_to_no_other_service() {
     assert!(profile_rules().contains(&"/etc/passwd r,".to_string()));
 }
 
-/// The Agent asks logind where a `sudo` or `session` caller is, and may do nothing else with it
-/// (ADR-0023, amendment of 2026-11-23; R-04, #347): one method of the manager, and `GetAll` of a
-/// session.
+/// The Agent asks logind where a `sudo` or `session` caller is (ADR-0023, amendment of 2026-11-23;
+/// R-04, #347): one method of the manager, and `GetAll` of a session. For the unlock state manager
+/// (#502) it reads a session's user (`Get`), lists who is logged in and takes a delay inhibitor of
+/// sleep. Nothing else: it never locks, ends or kills a session.
 #[test]
-fn the_agent_profile_asks_logind_for_a_session_and_its_facts_and_nothing_else() {
+fn the_agent_profile_asks_logind_for_a_session_its_facts_who_is_logged_in_and_a_sleep_delay_and_nothing_else(
+) {
     let to_logind: Vec<String> = statements("dbus send")
         .into_iter()
         .filter(|r| r.contains("org.freedesktop.login1"))
         .collect();
-    assert_eq!(to_logind.len(), 2, "{to_logind:?}");
+    assert_eq!(to_logind.len(), 5, "{to_logind:?}");
+    for member in ["ListSessions", "Inhibit"] {
+        assert!(
+            to_logind
+                .iter()
+                .any(|r| r.contains("path=/org/freedesktop/login1 ")
+                    && r.contains("interface=org.freedesktop.login1.Manager")
+                    && r.contains(&format!("member={member} "))),
+            "{member}: {to_logind:?}"
+        );
+    }
+    assert!(to_logind
+        .iter()
+        .any(|r| r.contains("path=/org/freedesktop/login1/session/*")
+            && r.contains("interface=org.freedesktop.DBus.Properties")
+            && r.contains("member=Get ")));
     let manager = to_logind
         .iter()
         .find(|r| r.contains("member=GetSessionByPID"))
@@ -552,12 +606,16 @@ fn agent_profile_allows_the_notify_socket_and_no_other_datagram_path() {
         .collect();
     assert!(rules.contains(&"/run/systemd/notify w,"));
     assert!(rules.contains(&"network unix dgram,"));
-    // Nothing else under /run is writable, and no other socket family is granted.
+    // Nothing else under /run is writable but logind's sleep inhibitor, a FIFO the Agent receives
+    // and closes (#502), and no other socket family is granted.
     let writes_to_run: Vec<&&str> = rules
         .iter()
         .filter(|l| l.starts_with("/run/") && l.ends_with(" w,"))
         .collect();
-    assert_eq!(writes_to_run, [&"/run/systemd/notify w,"]);
+    assert_eq!(
+        writes_to_run,
+        [&"/run/systemd/notify w,", &"/run/systemd/inhibit/*.ref w,"]
+    );
     assert!(!rules.iter().any(|l| l.starts_with("network inet")));
 }
 
