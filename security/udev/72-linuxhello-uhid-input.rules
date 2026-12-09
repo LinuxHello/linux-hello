@@ -1,0 +1,32 @@
+# Linux Hello: an input device made through /dev/uhid is not a keyboard, mouse or switch of any
+# session (ADR-0030, spike 0121, property P-58).
+#
+# Install as /usr/lib/udev/rules.d/72-linuxhello-uhid-input.rules.
+#
+# The uhid helper creates FIDO security keys, which are hidraw devices and not input devices. A
+# helper that was made to create a keyboard instead could type into the desktop session in front.
+# For every input device that /dev/uhid created, this rule removes the ID_INPUT properties, which
+# tell libinput and the desktop what kind of input device it is, sets LIBINPUT_IGNORE_DEVICE=1, and
+# removes the seat, uaccess and power-switch tags, so logind gives it to no seat and no user, and
+# no session treats it as a power button. A real USB keyboard is not under the uhid path and keeps
+# the stock treatment.
+#
+# The number 72 puts it after the stock 70-uaccess.rules, 70-power-switch.rules and 71-seat.rules,
+# which add the tags, and before 73-seat-late.rules, which acts on them.
+#
+# udev cannot remove properties by wildcard, so each ID_INPUT property that systemd's input_id
+# builtin sets is named.
+
+ACTION=="remove", GOTO="linuxhello_uhid_input_end"
+SUBSYSTEM!="input", GOTO="linuxhello_uhid_input_end"
+DEVPATH!="/devices/virtual/misc/uhid/*", GOTO="linuxhello_uhid_input_end"
+
+ENV{ID_INPUT}="", ENV{ID_INPUT_KEY}="", ENV{ID_INPUT_KEYBOARD}="", ENV{ID_INPUT_MOUSE}=""
+ENV{ID_INPUT_POINTINGSTICK}="", ENV{ID_INPUT_TOUCHPAD}="", ENV{ID_INPUT_TOUCHSCREEN}=""
+ENV{ID_INPUT_TABLET}="", ENV{ID_INPUT_TABLET_PAD}="", ENV{ID_INPUT_JOYSTICK}=""
+ENV{ID_INPUT_ACCELEROMETER}="", ENV{ID_INPUT_SWITCH}="", ENV{ID_INPUT_TRACKBALL}=""
+ENV{ID_INPUT_HEIGHT_MM}="", ENV{ID_INPUT_WIDTH_MM}=""
+ENV{LIBINPUT_IGNORE_DEVICE}="1"
+TAG-="seat", TAG-="uaccess", TAG-="power-switch"
+
+LABEL="linuxhello_uhid_input_end"

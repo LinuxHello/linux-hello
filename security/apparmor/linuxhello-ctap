@@ -1,9 +1,9 @@
 # AppArmor profile of the Linux Hello uhid helper, which creates each user's virtual security key
 # through /dev/uhid (ADR-0030, spike 0121). Install as /etc/apparmor.d/linuxhello-ctap and load in
 # enforce mode; the systemd unit refuses to start otherwise (AGENTS.md invariant 3). It grants
-# /dev/uhid and what every Rust program here needs to start. It grants no network, no capability, no
-# ptrace, no TPM and no access to home directories or to the Agent's state. The system bus, for the
-# interface io.github.LinuxHello.Ctap1, comes with that interface (#543).
+# /dev/uhid, the system bus for its interface io.github.LinuxHello.Ctap1 (#555), /etc/passwd and what
+# every Rust program here needs to start. It grants no network but the system bus's unix socket, no
+# capability, no ptrace, no TPM and no access to home directories or to the Agent's state.
 abi <abi/4.0>,
 
 include <tunables/global>
@@ -16,6 +16,27 @@ profile linuxhello-ctap /usr/libexec/linuxhello/linuxhello-ctap flags=(attach_di
 
   # The only device: the kernel's interface for creating HID devices.
   /dev/uhid rw,
+
+  # The system bus, over a unix socket only, and the name of ADR-0030. Who may call the helper is
+  # the bus policy's job (security/dbus/io.github.LinuxHello.Ctap1.conf, #552).
+  network unix stream,
+  # Unix sockets in the abstract namespace have no file and so no file rule, and any process can
+  # listen on any such name. The helper never connects to one and never listens on one.
+  deny unix (connect, send) peer=(addr=@**),
+  deny unix (listen) addr=@**,
+  /run/dbus/system_bus_socket rw,
+  dbus bind bus=system name=io.github.LinuxHello.Ctap1,
+  dbus (send, receive) bus=system path=/io/github/LinuxHello/Ctap1
+       interface=io.github.LinuxHello.Ctap1,
+  dbus (send, receive) bus=system path=/io/github/LinuxHello/Ctap1
+       interface=org.freedesktop.DBus.{Introspectable,Peer},
+  dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus
+       member={Hello,RequestName,ReleaseName,AddMatch,RemoveMatch,GetNameOwner}
+       peer=(name=org.freedesktop.DBus),
+
+  # The helper names a uid's user from /etc/passwd before it creates a key, and refuses a uid that
+  # names no user (#543).
+  /etc/passwd r,
 
   # Rust's standard library asks the cgroup how many CPUs it may use.
   /sys/fs/cgroup/ r,

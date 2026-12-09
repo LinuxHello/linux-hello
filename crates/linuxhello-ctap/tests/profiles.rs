@@ -141,12 +141,67 @@ fn the_profile_has_no_network_no_capability_no_tracing_no_tpm_and_no_homes() {
     ] {
         assert!(rules.iter().any(|r| r == expected), "missing {expected}");
     }
-    // No bus yet (#543 adds it), and no network of any kind.
-    assert!(
-        !rules
-            .iter()
-            .any(|r| r.starts_with("network") || r.starts_with("dbus")),
-        "{rules:?}"
+    // The only network is the system bus's unix stream socket (#555).
+    let network: Vec<&String> = rules.iter().filter(|r| r.starts_with("network")).collect();
+    assert_eq!(network, ["network unix stream,"]);
+    for expected in [
+        "deny unix (connect, send) peer=(addr=@**),",
+        "deny unix (listen) addr=@**,",
+    ] {
+        assert!(rules.iter().any(|r| r == expected), "missing {expected}");
+    }
+}
+
+/// The helper serves `io.github.LinuxHello.Ctap1` on the system bus (ADR-0030; #555): systemd
+/// counts it as started once it owns the name.
+#[test]
+fn the_unit_is_started_when_the_helper_owns_its_bus_name() {
+    let unit = service();
+    assert_eq!(only(&unit, "Type"), "dbus");
+    assert_eq!(only(&unit, "BusName"), "io.github.LinuxHello.Ctap1");
+}
+
+/// The profile's statements, each joined into one line. A statement ends with a comma, or is a
+/// block's opening or closing brace.
+fn statements() -> Vec<String> {
+    let mut joined = Vec::new();
+    let mut current = String::new();
+    for rule in rules() {
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(&rule);
+        if rule.ends_with(',') || rule.ends_with(" {") || rule == "}" {
+            joined.push(std::mem::take(&mut current));
+        }
+    }
+    joined
+}
+
+/// The bus socket, the helper's own name and interface, the few calls to the bus daemon that a
+/// connection needs, and `/etc/passwd` to name a uid's user: nothing more (#555).
+#[test]
+fn the_profile_grants_the_system_bus_for_its_own_name_only() {
+    let rules = rules();
+    for expected in ["/run/dbus/system_bus_socket rw,", "/etc/passwd r,"] {
+        assert!(rules.iter().any(|r| r == expected), "missing {expected}");
+    }
+    let dbus: Vec<String> = statements()
+        .into_iter()
+        .filter(|s| s.starts_with("dbus"))
+        .collect();
+    assert_eq!(
+        dbus,
+        [
+            "dbus bind bus=system name=io.github.LinuxHello.Ctap1,",
+            "dbus (send, receive) bus=system path=/io/github/LinuxHello/Ctap1 \
+             interface=io.github.LinuxHello.Ctap1,",
+            "dbus (send, receive) bus=system path=/io/github/LinuxHello/Ctap1 \
+             interface=org.freedesktop.DBus.{Introspectable,Peer},",
+            "dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus \
+             member={Hello,RequestName,ReleaseName,AddMatch,RemoveMatch,GetNameOwner} \
+             peer=(name=org.freedesktop.DBus),",
+        ]
     );
 }
 
