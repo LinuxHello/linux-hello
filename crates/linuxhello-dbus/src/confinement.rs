@@ -55,6 +55,11 @@ mod tests {
             profile
         ));
         assert!(enforced("linuxhello-ctap (enforce)\0", profile));
+        assert!(enforced("linuxhello-ctap (enforce)", profile));
+        assert!(enforced(
+            "unconfined//&linuxhello-ctap (enforce)\n",
+            profile
+        ));
         for label in [
             "",
             "unconfined",
