@@ -31,9 +31,9 @@ Roles are fixed by [ADR-0004](https://github.com/LinuxHello/linux-hello-architec
 | Role | Agent | Does | Does not |
 | :-- | :-- | :-- | :-- |
 | **Implementer** | Local model via Claude Code | Implements one issue from its brief: tests first, then code; runs `make fix` and `make gates`; opens a pull request | Pick issues without a brief; change scope; touch files the brief does not list; edit ADRs or CI |
-| **Lead** | Claude | Writes briefs; keeps labels, milestones, `docs/` and `LinuxHello/linux-hello-architecture` current; reviews and fixes pull requests, pushing to their branches; opens pull requests; runs spikes | Merge; push to `main`; tag or release; change repository settings; sign off a commit |
+| **Lead** | Claude | Writes briefs; keeps labels, milestones, `docs/` and `LinuxHello/linux-hello-architecture` current; reviews and fixes pull requests, pushing to their branches; opens pull requests; runs spikes; squash-merges green pull requests (`make lead-merge`, [ADR-0032](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0032-lead-merges-maintainer-certifies-after-review.md)) | Push to `main` directly; tag or release; certify (`make certify`); change repository settings; sign off a commit |
 | **Assistant** | GitHub Copilot | Pull request summaries; commit messages for hand-made commits; review comments with suggested changes | Push commits unless the maintainer asks it to |
-| **Maintainer** | @atterdag | Decides and merges | — |
+| **Maintainer** | @atterdag | Decides; merges; reviews what the lead merged and certifies it (`make certify`); releases | — |
 
 ### Issue status
 
@@ -45,7 +45,7 @@ flowchart LR
   B -->|implementer starts| C[status:in-progress]
   C -->|pull request opened| D[status:in-review]
   D -->|changes needed| C
-  D -->|maintainer merges| E[closed]
+  D -->|maintainer or lead merges| E[closed]
 ```
 
 Spikes skip the implementer: the lead takes them from `status:needs-brief` to `status:in-review` directly.
@@ -80,12 +80,13 @@ Small faults the lead fixes by pushing to the pull request branch; larger ones g
 
 ### Certification under the DCO
 
-Every commit is certified under the [DCO](https://developercertificate.org/), in one of two ways ([ADR-0031](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0031-lead-works-under-standing-rules.md)):
+Every commit is certified under the [DCO](https://developercertificate.org/), in one of three ways ([ADR-0031](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0031-lead-works-under-standing-rules.md), [ADR-0032](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0032-lead-merges-maintainer-certifies-after-review.md)):
 
 - **A person's commit** carries that person's own `Signed-off-by:` (`git commit -s`). This includes "Commit suggestion" on a review comment: it creates a commit by the maintainer through the web interface, and the organisation requires sign-off on web commits.
 - **An agent's or a bot's commit** (the lead, the implementer loop, the Copilot coding agent, Dependabot) carries no sign-off on the branch. It is marked by an `Assisted-by:` trailer or a bot author. The maintainer certifies the whole pull request once, when he squash-merges it, with his `Signed-off-by:` at the end of the squash commit message (`make merge PR=<n>` in the workstation repository writes it). This holds only on a branch of this repository; a pull request from a fork needs its author's own sign-off on every commit.
+- **A pull request the lead merges** (`make lead-merge PR=<n>`) lands on `main` as a squash commit with the `Assisted-by:` trailers and no `Signed-off-by:`. It awaits certification. After his review the maintainer certifies everything on `main` since his last certification at once, with a signed annotated tag `dco-certified-<date>` that carries his `Signed-off-by:` (`make certify`). The lead never creates that tag.
 
-The `dco` check enforces both: on a pull request it refuses a commit without a sign-off that neither rule exempts; on `main` it refuses any new commit without a `Signed-off-by:`, and `quality-gate` then makes no attestation. An agent never writes a `Signed-off-by:` line for anyone.
+The `dco` check enforces this. On a pull request it refuses a commit without a sign-off that no rule exempts. On `main` it refuses a new commit that carries neither a `Signed-off-by:` nor an `Assisted-by:` trailer, and `quality-gate` then makes no attestation. A release requires every commit up to the released one to be signed off or covered by a certification tag (`dco-check.sh certified`, in `release.yml`), so nothing the maintainer has not certified is released. An agent never writes a `Signed-off-by:` line for anyone.
 
 When a pull request falls behind `main`, the lead merges `main` into the branch; that merge commit needs no new certification. `dco-signoff.sh <pr>` remains for pull requests opened before ADR-0031.
 
