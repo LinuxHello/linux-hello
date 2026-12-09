@@ -13,5 +13,10 @@ futures-lite = "2"
 linuxhello-dbus = { path = "../linuxhello-dbus" }
 zbus = "6.2"
 
+[dev-dependencies]
+# The bus-policy test (#552) runs a private dbus-daemon with a timeout.
+async-io = "2"
+tempfile = "3.27.0"
+
 [lints]
 workspace = true
