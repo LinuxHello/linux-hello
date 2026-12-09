@@ -1,0 +1,12 @@
+[package]
+name = "linuxhello-ctap"
+description = "Creates and removes the virtual FIDO security key of each user through /dev/uhid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
