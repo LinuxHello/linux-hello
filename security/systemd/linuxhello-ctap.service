@@ -6,8 +6,9 @@ Documentation=https://github.com/LinuxHello/linux-hello
 StartLimitIntervalSec=0
 
 [Service]
-# Becomes Type=dbus with BusName=io.github.LinuxHello.Ctap1 when the helper serves that name (#543).
-Type=simple
+# Started once the helper owns its name on the system bus (ADR-0030, #555).
+Type=dbus
+BusName=io.github.LinuxHello.Ctap1
 ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-ctap (enforce)" /sys/kernel/security/apparmor/profiles'
 ExecStart=/usr/libexec/linuxhello/linuxhello-ctap
 AppArmorProfile=linuxhello-ctap

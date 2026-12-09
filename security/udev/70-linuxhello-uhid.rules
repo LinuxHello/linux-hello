@@ -1,0 +1,18 @@
+# Linux Hello: only the uhid helper's group may open /dev/uhid (ADR-0030, spike 0121, property P-58).
+#
+# Install as /usr/lib/udev/rules.d/70-linuxhello-uhid.rules.
+#
+# /dev/uhid lets a program create any HID device, a keyboard included, so the stock mode is 0600 and
+# only root may open it. This rule gives the device to the group linuxhello-ctap, mode 0660, so that
+# the helper (user and group linuxhello-ctap) creates each user's virtual security key without root,
+# and no other account can. 72-linuxhello-uhid-input.rules takes every input device made this way
+# off the seat, in case the helper is ever made to create one.
+#
+# static_node: /dev/uhid can exist before the uhid module is loaded, as a static node from the
+# kernel's list of module devices; the option gives that node the same group and mode. Static-node
+# handling reads the KERNEL match only, so the rule matches on nothing else.
+#
+# Fail closed: where the group linuxhello-ctap does not exist, udev leaves the group root, and the
+# mode 0660 then admits root alone.
+
+KERNEL=="uhid", GROUP="linuxhello-ctap", MODE="0660", OPTIONS+="static_node=uhid"

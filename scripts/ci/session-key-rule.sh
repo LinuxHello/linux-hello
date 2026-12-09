@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# The checks of property P-57 for the udev rule of ADR-0025: a virtual security key's device file
-# belongs to the one user named in its uniq field, not to whoever is in front on the seat. A small
-# Python stand-in plays the uhid helper: it creates a FIDO device through /dev/uhid with the uniq
-# field set and holds /dev/uhid open until it is killed. Prints PASS or FAIL per check and exits
-# non-zero if any failed. Spike 0138 of the architecture repository tested the same design.
+# The checks of the udev rules in security/udev/:
+#   P-57 (ADR-0025): a virtual security key's device file belongs to the one user named in its uniq
+#        field, not to whoever is in front on the seat (71-linuxhello-session-key.rules).
+#   P-58 (ADR-0030): only the helper's group linuxhello-ctap may open /dev/uhid
+#        (70-linuxhello-uhid.rules), and an input device made through /dev/uhid is off the seat and
+#        ignored by libinput (72-linuxhello-uhid-input.rules).
+# A small Python stand-in plays the uhid helper: it creates a FIDO device (or, for P-58, a boot
+# keyboard) through /dev/uhid with the uniq field set and holds /dev/uhid open until it is killed.
+# Prints PASS or FAIL per check and exits non-zero if any failed. Spikes 0121 and 0138 of the
+# architecture repository tested the same design.
 #
 #   scripts/ci/session-key-rule.sh        in a throwaway VM with LH_CONFINEMENT_INSTALL=yes
 #
@@ -12,9 +17,9 @@
 # check fails; set LH_SESSION_KEY_NO_SEAT=yes to leave it out on purpose, and say so where the
 # result is reported.
 #
-# It changes the machine it runs on: it creates the users lh, lhb and lhtest-uhid, loads the uhid
-# module, installs the rule as a package would and a runtime rule that lets lhtest-uhid use
-# /dev/uhid. It removes both rules and stops the sessions on exit. It therefore refuses to run
+# It changes the machine it runs on: it creates the users lh, lhb and lhtest-uhid and the group
+# linuxhello-ctap, puts lhtest-uhid in that group, loads the uhid module and installs the three rules
+# as a package would. It removes the rules and stops the sessions on exit. It therefore refuses to run
 # anywhere but a CI runner (GITHUB_ACTIONS=true) or a throwaway VM (LH_CONFINEMENT_INSTALL=yes).
 #
 # Needs: sudo, systemd, udev, python3, and the uhid kernel module (on Ubuntu cloud images it is in
@@ -32,15 +37,21 @@ if [[ "${GITHUB_ACTIONS:-}" != true && "${LH_CONFINEMENT_INSTALL:-}" != yes ]]; 
 fi
 
 rule_src=$PWD/security/udev/71-linuxhello-session-key.rules
-[[ -f "$rule_src" ]] || { echo "$rule_src not found" >&2; exit 2; }
+uhid_src=$PWD/security/udev/70-linuxhello-uhid.rules
+input_src=$PWD/security/udev/72-linuxhello-uhid-input.rules
+for f in "$rule_src" "$uhid_src" "$input_src"; do [[ -f "$f" ]] || { echo "$f not found" >&2; exit 2; }; done
 RULE=/usr/lib/udev/rules.d/71-linuxhello-session-key.rules
-GRANT=/run/udev/rules.d/70-lhtest-uhid.rules
+UHID_RULE=/usr/lib/udev/rules.d/70-linuxhello-uhid.rules
+INPUT_RULE=/usr/lib/udev/rules.d/72-linuxhello-uhid-input.rules
 work=$(mktemp -d)
 
+# udev does not undo a rule's group and mode when the rule goes, so put back the kernel's default.
+uhid_default() { [[ -e /dev/uhid ]] && sudo chown root:root /dev/uhid && sudo chmod 0600 /dev/uhid; }
 cleanup() {
   sudo pkill -9 -u lhtest-uhid -f lhtest-uhid-standin 2>/dev/null
   sudo systemctl stop lhtest-seat-7 lhtest-seat-8 2>/dev/null
-  sudo rm -f "$RULE" "$GRANT"
+  sudo rm -f "$RULE" "$UHID_RULE" "$INPUT_RULE"
+  uhid_default
   sudo udevadm control --reload 2>/dev/null
   sudo chvt 1 2>/dev/null
   rm -rf "$work"
@@ -50,24 +61,35 @@ trap cleanup EXIT
 sudo modprobe uhid || { echo "the uhid kernel module is missing" >&2; exit 2; }
 for u in lh lhb; do id "$u" >/dev/null 2>&1 || sudo useradd --create-home --shell /usr/sbin/nologin "$u"; done
 id lhtest-uhid >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin lhtest-uhid
+getent group linuxhello-ctap >/dev/null || sudo groupadd --system linuxhello-ctap
+sudo usermod -a -G linuxhello-ctap lhtest-uhid
 UA=$(id -u lh); UB=$(id -u lhb)
 
-# The stand-in for the uhid helper: `standin.py <uniq>` creates the device and waits to be killed.
-# The kernel removes the device when the process ends and /dev/uhid is closed.
+# The stand-in for the uhid helper: `standin.py <uniq> [keyboard]` creates the device (a FIDO key,
+# or a boot keyboard) and waits to be killed. The kernel removes the device when the process ends
+# and /dev/uhid is closed.
 cat > "$work/lhtest-uhid-standin.py" <<'PY'
 import os, struct, sys, time
 FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xFF, 0x00,
               0x75, 0x08, 0x95, 0x40, 0x81, 0x02, 0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75,
               0x08, 0x95, 0x40, 0x91, 0x02, 0xC0])
+KEYBOARD = bytes([0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00,
+                  0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+                  0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01,
+                  0x75, 0x03, 0x91, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
+                  0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0])
+keyboard = len(sys.argv) > 2 and sys.argv[2] == "keyboard"
+rd, product = (KEYBOARD, 0xF1D1) if keyboard else (FIDO, 0xF1D0)
 UHID_CREATE2 = 11
 ev = bytearray(4380)  # sizeof(struct uhid_event)
 struct.pack_into("<I", ev, 0, UHID_CREATE2)
-name, uniq = b"Linux Hello test key", sys.argv[1].encode()
+name = b"Linux Hello test keyboard" if keyboard else b"Linux Hello test key"
+uniq = sys.argv[1].encode()
 ev[4:4 + len(name)] = name
 ev[4 + 128 + 64:4 + 128 + 64 + len(uniq)] = uniq          # name[128], phys[64], uniq[64]
 o = 4 + 256
-struct.pack_into("<HHIIII", ev, o, len(FIDO), 3, 0x1209, 0xF1D0, 1, 0)  # rd_size, BUS_USB, ids
-ev[o + 20:o + 20 + len(FIDO)] = FIDO
+struct.pack_into("<HHIIII", ev, o, len(rd), 3, 0x1209, product, 1, 0)  # rd_size, BUS_USB, ids
+ev[o + 20:o + 20 + len(rd)] = rd
 fd = os.open("/dev/uhid", os.O_RDWR)
 os.write(fd, bytes(ev))
 while True:
@@ -95,15 +117,53 @@ make_key() { # uniq: starts the stand-in for that uniq and prints the device fil
   sudo -u lhtest-uhid python3 -I "$work/lhtest-uhid-standin.py" "$1" >/dev/null 2>&1 &
   wait_node "$1"
 }
+# The event file of the input device whose uniq is exactly the given string, or nothing.
+input_of() {
+  local d
+  for d in /sys/class/input/event*; do
+    [[ -e $d ]] || continue
+    [[ "$(cat "$d/device/uniq" 2>/dev/null)" == "$1" ]] && { echo "/dev/input/$(basename "$d")"; return; }
+  done
+}
+make_keyboard() { # uniq: starts the stand-in for a keyboard with that uniq and prints its event file
+  local n
+  sudo -u lhtest-uhid python3 -I "$work/lhtest-uhid-standin.py" "$1" keyboard >/dev/null 2>&1 &
+  for _ in $(seq 50); do n=$(input_of "$1"); [[ -n $n ]] && { sudo udevadm settle; echo "$n"; return; }; sleep 0.1; done
+}
 drop_keys() { sudo pkill -9 -u lhtest-uhid -f lhtest-uhid-standin; sleep 0.5; sudo udevadm settle; }
 can_open() { sudo -u "$1" python3 -I -c 'import os,sys; os.close(os.open(sys.argv[1], os.O_RDWR))' "$2"; }
 props() { udevadm info -q property -n "$1"; }
+parent_props() { local p; p=$(udevadm info -q path -n "$1"); udevadm info -q property -p "${p%/*}"; }
 current_tags() { props "$1" | grep '^CURRENT_TAGS='; }
 owner_mode() { stat -c '%u %a' "$1"; }
 
-# The stand-in's own access to /dev/uhid, as spike 0121 grants it to the helper.
-echo 'KERNEL=="uhid", GROUP="lhtest-uhid", MODE="0660"' | sudo tee "$GRANT" >/dev/null
-settle; sudo udevadm trigger --subsystem-match=misc --action=add; sudo udevadm settle
+uhid_trigger() { settle; sudo udevadm trigger --subsystem-match=misc --sysname-match=uhid --action=add; sudo udevadm settle; }
+
+# P-58: /dev/uhid. Without the rule it is root's alone: the precondition the rule is there to change.
+sudo rm -f "$UHID_RULE"; uhid_default; uhid_trigger
+check "without_the_uhid_rule_the_helpers_group_cannot_open_uhid" '! can_open lhtest-uhid /dev/uhid'
+sudo install -D -m644 "$uhid_src" "$UHID_RULE"; uhid_trigger
+check "the_rules_pass_udevadm_verify" 'udevadm verify "$uhid_src" "$input_src" "$rule_src"'
+check "uhid_belongs_to_root_and_the_helpers_group_with_mode_0660" '[[ "$(stat -c "%U %G %a" /dev/uhid)" == "root linuxhello-ctap 660" ]]'
+check "a_member_of_the_helpers_group_can_open_uhid" 'can_open lhtest-uhid /dev/uhid'
+check "a_user_outside_the_group_cannot_open_uhid" '! can_open lh /dev/uhid && ! can_open lhb /dev/uhid'
+
+# P-58: an input device made through /dev/uhid. Without the rule, the stock rules give a keyboard to
+# the seat: the precondition.
+sudo rm -f "$INPUT_RULE"; settle
+K=$(make_keyboard "lhtest-keyboard")
+check "the_stand_in_creates_a_keyboard" '[[ -n "$K" ]] && props $K | grep -q "^DEVPATH=/devices/virtual/misc/uhid/"'
+# 71-seat.rules tags the parent input device (inputN) for the seat, not its event file.
+check "without_the_input_rule_the_keyboard_is_a_seat_keyboard" 'props $K | grep -q "^ID_INPUT_KEYBOARD=1" && parent_props $K | grep "^CURRENT_TAGS=" | grep -q ":seat:"'
+drop_keys
+sudo install -D -m644 "$input_src" "$INPUT_RULE"; settle
+K=$(make_keyboard "lhtest-keyboard")
+check "a_uhid_keyboard_has_no_id_input_properties" '[[ -n "$K" ]] && ! props $K | grep -q "^ID_INPUT"'
+check "a_uhid_keyboard_is_ignored_by_libinput" 'props $K | grep -q "^LIBINPUT_IGNORE_DEVICE=1"'
+check "a_uhid_keyboard_is_not_tagged_for_the_seat" '! current_tags $K | grep -Eq ":(seat|uaccess|power-switch):"'
+check "a_uhid_keyboards_parent_input_device_is_off_the_seat_too" '! parent_props $K | grep -q "^ID_INPUT" && ! parent_props $K | grep "^CURRENT_TAGS=" | grep -Eq ":(seat|uaccess|power-switch):"'
+check "no_user_can_open_a_uhid_keyboard" '! can_open lh $K && ! can_open lhb $K'
+drop_keys
 
 # Without the rule, what the distribution gives a key: the precondition the rule is there to change.
 sudo rm -f "$RULE"; settle
@@ -164,6 +224,9 @@ else
   check "the_second_user_is_in_front_on_the_seat" '[[ -n "$SA" && -n "$SB" && "$(loginctl show-session "$SB" -p Active --value)" == yes ]]'
   N=$(make_key "linuxhello-uid-$UA")
   check "with_the_rule_the_user_in_front_on_the_seat_cannot_open_another_users_key" '[[ -n "$N" ]] && ! can_open lhb $N && can_open lh $N'
+  drop_keys
+  K=$(make_keyboard "lhtest-keyboard")
+  check "the_user_in_front_on_the_seat_cannot_open_a_uhid_keyboard" '[[ -n "$K" ]] && ! can_open lhb $K && ! can_open lh $K'
   drop_keys
 fi
 

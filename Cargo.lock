@@ -383,8 +383,10 @@ dependencies = [
 name = "linuxhello-ctap"
 version = "0.0.0"
 dependencies = [
+ "async-io",
  "futures-lite",
  "linuxhello-dbus",
+ "tempfile",
  "zbus",
 ]
 
