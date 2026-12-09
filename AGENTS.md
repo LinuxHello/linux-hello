@@ -78,13 +78,16 @@ The lead reviews every pull request against its brief before the maintainer sees
 
 Small faults the lead fixes by pushing to the pull request branch; larger ones go back to the implementer with a review comment. Copilot's review and the code scanners are a second opinion, not a substitute.
 
-### Copilot suggestions and the DCO
+### Certification under the DCO
 
-Every commit needs the maintainer's sign-off, including commits that apply a Copilot suggestion.
+Every commit is certified under the [DCO](https://developercertificate.org/), in one of two ways ([ADR-0031](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0031-lead-works-under-standing-rules.md)):
 
-- **"Commit suggestion"** on a review comment creates a commit authored by the maintainer through the web interface; the organisation requires sign-off on web commits, so it passes the `dco` check.
-- **Commits pushed by the lead** through the Claude GitHub App carry no sign-off either; the maintainer certifies them before merge with `dco-signoff.sh <pr>`, as for the Copilot coding agent below.
-- **Changes made by the Copilot coding agent** (for example "Fix with Copilot" or `@copilot`) are authored by a bot and carry no sign-off. The maintainer reviews them and certifies them before merging with `dco-signoff.sh <pr>`, which adds his sign-off and re-signs the branch with his commit-signing key. The script lives in the maintainer's private workstation repository (`scripts/dco-signoff.sh`), not in this one, and runs on his machine.
+- **A person's commit** carries that person's own `Signed-off-by:` (`git commit -s`). This includes "Commit suggestion" on a review comment: it creates a commit by the maintainer through the web interface, and the organisation requires sign-off on web commits.
+- **An agent's or a bot's commit** (the lead, the implementer loop, the Copilot coding agent, Dependabot) carries no sign-off on the branch. It is marked by an `Assisted-by:` trailer or a bot author. The maintainer certifies the whole pull request once, when he squash-merges it, with his `Signed-off-by:` at the end of the squash commit message (`make merge PR=<n>` in the workstation repository writes it). This holds only on a branch of this repository; a pull request from a fork needs its author's own sign-off on every commit.
+
+The `dco` check enforces both: on a pull request it refuses a commit without a sign-off that neither rule exempts; on `main` it refuses any new commit without a `Signed-off-by:`, and `quality-gate` then makes no attestation. An agent never writes a `Signed-off-by:` line for anyone.
+
+When a pull request falls behind `main`, the lead merges `main` into the branch; that merge commit needs no new certification. `dco-signoff.sh <pr>` remains for pull requests opened before ADR-0031.
 
 ## Source of truth
 
@@ -185,7 +188,7 @@ The code level is published from `main` at <https://linuxhello.github.io/linux-h
   1. **Intent**: the goal and the behaviour achieved, not a list of functions or parameters changed.
   2. **Process mapping**: the containers, ADRs, architecture notes, security properties and brief the change implements or relies on, linked.
   3. **Acceptance criteria met**: every criterion from the brief as a checklist item with its proof (the test that states it, or the command and its result), then the tests, how to verify and the gates.
-- Every commit carries `Signed-off-by:` (`git commit -s`) from the human who submits it, certifying the [DCO](https://developercertificate.org/). An agent runs `git commit -s` only in a session that human started and with that human's git identity; it never adds a sign-off for anyone else.
+- Every commit is certified under the [DCO](https://developercertificate.org/) as [Certification under the DCO](#certification-under-the-dco) describes: a person signs off their own commits; an agent's commits carry an `Assisted-by:` trailer and no sign-off, and the maintainer certifies the pull request at merge. An agent never adds a sign-off for anyone.
 - Commits on `main` are signed.
 - Name the tool that produced a substantial part of a change with a trailer, one per tool:
 
