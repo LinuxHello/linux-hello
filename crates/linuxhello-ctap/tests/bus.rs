@@ -223,12 +223,12 @@ fn a_uid_that_names_no_user_is_refused() {
     };
     let uhid = FakeUhid::default();
     let (_server, client) = helper(&daemon, uhid.clone());
-    for uid in [4242, 0] {
+    for (uid, case) in [(4242, "a uid with no user"), (0, "root")] {
         let result = call(&client, "CreateKey", uid);
         assert_eq!(
             error_name(&result).as_deref(),
             Some("io.github.LinuxHello.Error.InvalidArgument"),
-            "uid {uid}"
+            "{case}"
         );
     }
     assert_eq!(uhid.opened(), 0);
