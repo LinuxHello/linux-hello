@@ -1,0 +1,60 @@
+[Unit]
+Description=Linux Hello security key helper
+Documentation=https://github.com/LinuxHello/linux-hello
+# Creates each user's virtual security key through /dev/uhid when the Agent asks (ADR-0025,
+# ADR-0030). It creates no key until asked, and every key goes when the helper stops.
+StartLimitIntervalSec=0
+
+[Service]
+# Becomes Type=dbus with BusName=io.github.LinuxHello.Ctap1 when the helper serves that name (#543).
+Type=simple
+ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-ctap (enforce)" /sys/kernel/security/apparmor/profiles'
+ExecStart=/usr/libexec/linuxhello/linuxhello-ctap
+AppArmorProfile=linuxhello-ctap
+User=linuxhello-ctap
+Group=linuxhello-ctap
+Restart=on-failure
+# The same back-off as the Agent's: a permanent fault restarts the helper ever more slowly
+# (systemd 254 or newer; review finding R-29, #371).
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=60
+# One open file of /dev/uhid per key, one key per user: it needs little.
+MemoryMax=64M
+TasksMax=16
+LimitNOFILE=256
+UMask=0077
+
+# The sandbox of spike 0121, evidence 4, and the rest of the TPM provider's hardening.
+NoNewPrivileges=yes
+LimitCORE=0
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/uhid rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

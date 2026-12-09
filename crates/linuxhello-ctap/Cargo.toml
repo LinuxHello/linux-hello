@@ -8,5 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+futures-lite = "2"
+linuxhello-dbus = { path = "../linuxhello-dbus" }
+zbus = "6.2"
+
 [lints]
 workspace = true
