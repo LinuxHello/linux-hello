@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Tests of dco-check.sh in a throwaway repository: what the DCO check of ADR-0031 accepts and refuses.
+# Tests of dco-check.sh in a throwaway repository: what the DCO check of ADR-0031 and ADR-0032 accepts
+# and refuses.
 set -uo pipefail
 check=$(cd "$(dirname "$0")" && pwd)/dco-check.sh
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 cd "$work" && git init -q -b main . || exit 2
 git config user.name "Some Person"; git config user.email "person@example.org"; git config commit.gpgsign false
+git config tag.gpgsign false
 
 commit() { # message; prints the new commit
   git commit -q --allow-empty -m "$1"; git rev-parse HEAD
@@ -37,11 +39,30 @@ expect assisted_by_inside_a_line_does_not_exempt 1 bash "$check" pr "$bot" "$tra
 
 squash=$(commit $'squash merge (#1)\n\nAssisted-by: Claude Code (model)\nSigned-off-by: Some Person <person@example.org>')
 expect certified_squash_on_main_passes 0 bash "$check" main "$trailer_in_text" "$squash"
-uncertified=$(commit $'squash merge without certification (#2)\n\nAssisted-by: Claude Code (model)')
-expect uncertified_commit_on_main_is_refused 1 bash "$check" main "$squash" "$uncertified"
-expect first_push_checks_the_pushed_commit 1 bash "$check" main 0000000000000000000000000000000000000000 "$uncertified"
+lead=$(commit $'squash merge by the Lead (#2)\n\nAssisted-by: Claude Code (model)')
+expect lead_merge_on_main_awaits_certification 0 bash "$check" main "$squash" "$lead"
+nobody=$(commit 'squash merge with neither trailer (#3)')
+expect commit_on_main_with_neither_trailer_is_refused 1 bash "$check" main "$lead" "$nobody"
+expect first_push_checks_the_pushed_commit 1 bash "$check" main 0000000000000000000000000000000000000000 "$nobody"
 expect first_push_of_a_certified_commit_passes 0 bash "$check" main 0000000000000000000000000000000000000000 "$squash"
 expect unknown_mode_is_a_usage_error 2 bash "$check" push "$base" "$squash"
+
+# certified: what a release requires. The history so far holds unsigned commits ($plain, $lead,
+# $nobody), so it is not certified until a certification tag covers them.
+expect history_with_unsigned_commits_is_not_certified 1 bash "$check" certified "$nobody"
+git tag -a dco-certified-1 -m 'certified' "$lead"
+expect a_tag_does_not_cover_commits_after_it 1 bash "$check" certified "$nobody"
+git tag -a dco-certified-2 -m 'certified' "$nobody"
+expect a_tag_covers_every_commit_it_reaches 0 bash "$check" certified "$nobody"
+after=$(commit $'squash merge by the Lead after the tag (#4)\n\nAssisted-by: Claude Code (model)')
+expect a_lead_merge_after_the_last_tag_is_not_certified 1 bash "$check" certified "$after"
+own=$after; git reset -q --hard "$nobody"   # $after stays, off the branch
+signed_after=$(commit $'signed off after the tag (#5)\n\nSigned-off-by: Some Person <person@example.org>')
+expect a_signed_off_commit_after_the_last_tag_is_certified 0 bash "$check" certified "$signed_after"
+git tag dco-certified-light "$own"
+expect a_lightweight_tag_certifies_nothing 1 bash "$check" certified "$own"
+git tag -a other-tag -m 'not a certification' "$own"
+expect a_tag_with_another_name_certifies_nothing 1 bash "$check" certified "$own"
 
 echo "$pass passed, $fail failed"
 ((fail == 0))

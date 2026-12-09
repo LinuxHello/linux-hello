@@ -386,8 +386,10 @@ jobs:
       - name: Every crate and component module names its element in workspace.dsl
         run: bash scripts/ci/c4-docs.sh
 
-  # ADR-0031: an agent's or a bot's commit on a branch of this repository is certified by the
-  # maintainer's Signed-off-by on the squash commit; on main every new commit must carry one.
+  # ADR-0031, ADR-0032: an agent's or a bot's commit on a branch of this repository is certified by
+  # the maintainer's Signed-off-by on the squash commit, or, when the Lead merges it, by his
+  # certification tag after review. On main every new commit carries a Signed-off-by or an
+  # Assisted-by trailer; a release requires the certification (release.yml).
   dco:
     name: dco
     runs-on: ubuntu-24.04
