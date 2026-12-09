@@ -386,30 +386,34 @@ jobs:
       - name: Every crate and component module names its element in workspace.dsl
         run: bash scripts/ci/c4-docs.sh
 
+  # ADR-0031: an agent's or a bot's commit on a branch of this repository is certified by the
+  # maintainer's Signed-off-by on the squash commit; on main every new commit must carry one.
   dco:
     name: dco
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Every commit is signed off
+      - name: The DCO check refuses what it should, and only that
+        run: bash scripts/ci/test-dco-check.sh
+      - name: Every commit is certified
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
         run: |
-          missing=0
-          for c in $(git rev-list "$BASE..$HEAD"); do
-            if ! git log -1 --format=%B "$c" | grep -q '^Signed-off-by: '; then
-              echo "::error::Commit $c ($(git log -1 --format=%an "$c")) is not signed off. Own commits: git commit -s. Copilot or other bot commits: the maintainer certifies them with dco-signoff.sh <pr> (AGENTS.md, Copilot suggestions and the DCO)."
-              missing=1
-            fi
-          done
-          exit "$missing"
+          if [ "$EVENT" = pull_request ]; then
+            bash scripts/ci/dco-check.sh pr "$BASE" "$HEAD" "$FORK"
+          else
+            bash scripts/ci/dco-check.sh main "$BEFORE" "$AFTER"
+          fi
 
   # The aggregate required check. It succeeds only if every gate in
-  # scripts/ci/quality-gates.txt succeeded (and dco, on pull requests), and then
+  # scripts/ci/quality-gates.txt succeeded (and dco), and then
   # signs an attestation for the commit with Sigstore (ADR-0006).
   quality-gate:
     name: quality-gate
@@ -459,10 +463,9 @@ jobs:
             fi
           done
           echo "SKIPPED=$skipped" >> "$GITHUB_ENV"
-          if [ "$EVENT" = pull_request ]; then
-            result="$(jq -r '.dco.result' <<<"$NEEDS")"
-            [ "$result" = success ] || { echo "::error::dco: $result"; failed=1; }
-          fi
+          # On main too: a merge without the maintainer's Signed-off-by gets no attestation (ADR-0031).
+          result="$(jq -r '.dco.result' <<<"$NEEDS")"
+          [ "$result" = success ] || { echo "::error::dco: $result"; failed=1; }
           if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
             echo "::error::Pull requests from forks cannot be attested (no OIDC token). The maintainer pushes the branch to this repository to attest it (ADR-0006)."
             failed=1

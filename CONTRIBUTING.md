@@ -2,7 +2,7 @@
 
 ## Developer Certificate of Origin
 
-Every commit must be signed off (`git commit -s`), certifying the [DCO](https://developercertificate.org/). CI rejects pull requests with commits that lack `Signed-off-by:`.
+Every commit you make must be signed off (`git commit -s`), certifying the [DCO](https://developercertificate.org/). CI rejects pull requests with commits that lack `Signed-off-by:`. The one exception is a commit made by a coding agent or a bot on a branch of this repository: it carries an `Assisted-by:` trailer instead, and the maintainer certifies the pull request when he merges it ([AGENTS.md](AGENTS.md#certification-under-the-dco)). Pull requests from forks get no such exception.
 
 ## Workflow
 
@@ -25,7 +25,7 @@ Every commit must be signed off (`git commit -s`), certifying the [DCO](https://
 Code here is largely written with coding agents (Claude Code, GitHub Copilot, local models). The same rules apply whoever or whatever wrote a line:
 
 - Agents follow [AGENTS.md](AGENTS.md), the single source of agent rules; their roles are fixed in [ADR-0004](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0004-agent-roles.md).
-- The human who submits a commit signs it off and is accountable for it under the DCO. An agent never signs off.
+- The human who submits a commit signs it off and is accountable for it under the DCO. An agent never signs off; the maintainer certifies an agent's pull request when he merges it.
 - The same required checks apply; generated code gets no exemption.
 - Name the tool behind a substantial part of a change with an `Assisted-by:` trailer (see [AGENTS.md](AGENTS.md#commits-and-pull-requests)). Name a local model by family and size at most, never by host or endpoint.
 
