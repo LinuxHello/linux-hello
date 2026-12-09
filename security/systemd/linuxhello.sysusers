@@ -12,3 +12,8 @@ m linuxhello-tpm tss
 # face models (ADR-0023, amendment of 2026-12-07; #525). The camera comes from the unit
 # (SupplementaryGroups=video), not from here.
 u linuxhello-face - "Linux Hello face check" - /usr/sbin/nologin
+# The user of the uhid helper (linuxhello-ctap.service), which creates each user's virtual security
+# key through /dev/uhid: no login, no shell, no home, and a group of its own, which the udev rule
+# 70-linuxhello-uhid.rules lets open /dev/uhid (ADR-0030; #542, #550). It is in no other group: it
+# needs neither the TPM nor the Agent's socket (spike 0121).
+u linuxhello-ctap - "Linux Hello security key helper" - /usr/sbin/nologin
