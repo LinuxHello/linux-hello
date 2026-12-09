@@ -234,7 +234,10 @@ fn the_agents_account_may_call_create_key_and_remove_key() {
             "the call reached the helper, which knows no uid 1000 here"
         );
         let removed = call_uid(&agent, "RemoveKey", 1000).await;
-        assert!(reached(&removed), "{removed:?}");
+        assert!(
+            reached(&removed),
+            "RemoveKey must reach the helper, not be refused by the bus"
+        );
     });
 }
 
