@@ -20,10 +20,13 @@
 //! device file to that one user, so no other account can use or watch that user's key (ADR-0025,
 //! decision 1).
 //!
-//! This crate only creates and removes keys. The program, its confinement, its bus interface and the
-//! CTAP2 messages that pass through a key come in #542, #543 and #544.
+//! This crate creates and removes keys, and serves the bus interface through which the Agent asks
+//! for them ([`bus`]). Its confinement is in `security/` (#542); the CTAP2 messages that pass
+//! through a key come in #544.
 
 #![forbid(unsafe_code)]
+
+pub mod bus;
 
 use std::collections::BTreeMap;
 use std::fmt;
