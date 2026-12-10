@@ -1,0 +1,35 @@
+# Fuzz targets for the two parsers of browser input in `linuxhello-ctap` (ADR-0033, decision 4):
+# the CTAPHID framing and the CTAP2 decoder. A separate workspace on a pinned nightly toolchain
+# (rust-toolchain.toml here), because cargo-fuzz needs nightly sanitizer flags.
+# Run with `make fuzz` from the repository root.
+[package]
+name = "linuxhello-ctap-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.linuxhello-ctap]
+path = ".."
+
+[[bin]]
+name = "ctaphid_reports"
+path = "fuzz_targets/ctaphid_reports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ctap2_decode"
+path = "fuzz_targets/ctap2_decode.rs"
+test = false
+doc = false
+bench = false
