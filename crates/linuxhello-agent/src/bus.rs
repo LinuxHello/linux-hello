@@ -233,12 +233,41 @@ impl AgentService {
         check_params(command, &params).map_err(to_bus)?;
         let backend = Arc::clone(&self.ctap_backend);
         let pending = self.ctap_pending.clone();
-        let connection = connection.clone();
+        let api = Arc::clone(&self.api);
+        // The prompt of this request once it waits for the user, and whether it could not be
+        // opened (#568).
+        let opened: Arc<Mutex<(Option<PromptId>, bool)>> = Arc::new(Mutex::new((None, false)));
+        let slot = Arc::clone(&opened);
+        let bus = connection.clone();
         let peer = sender.map(|name| name.to_string());
-        off_thread_counted(&CTAP_REQUESTS, move || {
+        let answer = off_thread_counted(&CTAP_REQUESTS, move || {
             pending.run(uid, request, move |cancel| {
                 let waiting = || {
-                    let _ = futures_lite::future::block_on(connection.emit_signal(
+                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.0.is_none() && !slot.1 {
+                        // The prompt shows in the key owner's session and nowhere else
+                        // (ADR-0025, decision 6); `uid` is the owner `admit` accepted.
+                        let opening = api
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .open_agent_prompt(uid, request);
+                        match opening {
+                            Ok((prompt, notes)) => {
+                                slot.0 = Some(prompt);
+                                for note in &notes {
+                                    futures_lite::future::block_on(send(&bus, note));
+                                }
+                            }
+                            Err(_) => {
+                                // Fail closed: no request waits for the user without a prompt.
+                                slot.1 = true;
+                                cancel.fire();
+                                return;
+                            }
+                        }
+                    }
+                    drop(slot);
+                    let _ = futures_lite::future::block_on(bus.emit_signal(
                         peer.as_deref(),
                         AGENT_OBJECT_PATH,
                         AGENT_INTERFACE,
@@ -249,9 +278,19 @@ impl AgentService {
                 backend.answer(command, uid, &params, cancel, &waiting)
             })
         })
-        .await
-        .ok_or_else(|| to_bus(ApiError::Unavailable))?
-        .map_err(to_bus)
+        .await;
+        let (prompt, failed) =
+            std::mem::take(&mut *opened.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(prompt) = prompt {
+            self.api().close_agent_prompt(uid, &prompt);
+            self.flush(connection).await;
+        }
+        if failed {
+            return Err(to_bus(ApiError::Unavailable));
+        }
+        answer
+            .ok_or_else(|| to_bus(ApiError::Unavailable))?
+            .map_err(to_bus)
     }
 
     /// The fingerprint management and the account name of `caller`, for the finger calls.

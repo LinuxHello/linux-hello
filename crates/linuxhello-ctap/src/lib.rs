@@ -24,13 +24,15 @@
 //! for them ([`bus`]). Its confinement is in `security/` (#542). [`ctaphid`] joins the 64-byte
 //! reports a browser writes to a key into whole messages and cuts the answers back into reports;
 //! [`ctap2`] turns the CBOR of a CTAP2 request into a typed request for the Agent and its answer
-//! back into CBOR.
+//! back into CBOR. [`requests`] joins the two for one key: one call on the Agent per request,
+//! keep-alives while it waits, and the answer written back.
 
 #![forbid(unsafe_code)]
 
 pub mod bus;
 pub mod ctap2;
 pub mod ctaphid;
+pub mod requests;
 
 use std::collections::BTreeMap;
 use std::fmt;
