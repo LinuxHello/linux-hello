@@ -32,6 +32,7 @@ use linuxhello_agent::methods::pin::{
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
+use linuxhello_agent::passkey::{NoPrompt, PasskeyBackend, TpmKeys};
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::PinRecordStore;
@@ -333,7 +334,12 @@ async fn run() -> zbus::Result<()> {
         TPM_SOCKET,
     )
     .with_audit(Arc::new(Audit::journal()));
+    let mut passkey_keys = TpmKeys::new(
+        PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
+        TPM_SOCKET,
+    );
     if let Some(agent) = agent_key() {
+        passkey_keys = passkey_keys.with_agent_key(Arc::clone(&agent));
         tpm = tpm.with_agent_key(agent);
     }
     let tpm = Arc::new(tpm);
@@ -351,6 +357,7 @@ async fn run() -> zbus::Result<()> {
     let store = UserPolicyStore::new(USER_POLICY_ROOT).with_admin_layer(ADMIN_POLICY_DIR, 0);
     let policies = store.clone();
     let policies_for_faces = store.clone();
+    let policies_for_passkeys = store.clone();
     let extras = Extras {
         audit: Some(Audit::journal()),
         pin_socket,
@@ -389,11 +396,22 @@ async fn run() -> zbus::Result<()> {
         // 2026-12-06).
         pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
         // The CTAP2 members (ADR-0033, #558, #570): only the helper's account, only for a key the
-        // virtual key manager holds; a removed key's request ends first. No provider is wired
-        // yet, so an admitted request finds no passkey and cannot create one.
+        // virtual key manager holds; a removed key's request ends first. The back end serves
+        // non-resident TPM passkeys routed by the user's policy (#587), behind `NoPrompt` until
+        // the confined prompt exists (#175, decision #590): every ceremony is refused for now.
         ctap_account: ctap_account(),
         key_holders: Some(Arc::new(key_holders)),
-        ctap_backend: None,
+        ctap_backend: Some(Arc::new(PasskeyBackend::new(
+            Arc::new(passkey_keys),
+            Arc::new(NoPrompt),
+            Arc::new(move |uid, rp_id| {
+                policies_for_passkeys
+                    .policy_of(uid)
+                    .decision_for(rp_id)
+                    .provider
+            }),
+            Arc::new(Audit::journal()),
+        ))),
         ctap_pending: Some(ctap_pending),
     };
     let connection = serve_with_extras(
