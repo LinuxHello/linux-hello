@@ -24,6 +24,7 @@ use linuxhello_agent::bus::logind::{
 };
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
+use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
@@ -397,21 +398,28 @@ async fn run() -> zbus::Result<()> {
         pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
         // The CTAP2 members (ADR-0033, #558, #570): only the helper's account, only for a key the
         // virtual key manager holds; a removed key's request ends first. The back end serves
-        // non-resident TPM passkeys routed by the user's policy (#587), behind `NoPrompt` until
-        // the confined prompt exists (#175, decision #590): every ceremony is refused for now.
+        // TPM passkeys routed by the user's policy (#587), resident ones kept in each user's
+        // Credential Index next to the PIN record (#588), behind `NoPrompt` until the confined
+        // prompt exists (#175, decision #590): every ceremony is refused for now.
         ctap_account: ctap_account(),
         key_holders: Some(Arc::new(key_holders)),
-        ctap_backend: Some(Arc::new(PasskeyBackend::new(
-            Arc::new(passkey_keys),
-            Arc::new(NoPrompt),
-            Arc::new(move |uid, rp_id| {
-                policies_for_passkeys
-                    .policy_of(uid)
-                    .decision_for(rp_id)
-                    .provider
-            }),
-            Arc::new(Audit::journal()),
-        ))),
+        ctap_backend: Some(Arc::new(
+            PasskeyBackend::new(
+                Arc::new(passkey_keys),
+                Arc::new(NoPrompt),
+                Arc::new(move |uid, rp_id| {
+                    policies_for_passkeys
+                        .policy_of(uid)
+                        .decision_for(rp_id)
+                        .provider
+                }),
+                Arc::new(Audit::journal()),
+            )
+            .with_index(Arc::new(CredentialIndex::new(
+                USER_POLICY_ROOT,
+                rustix::process::getuid().as_raw(),
+            ))),
+        )),
         ctap_pending: Some(ctap_pending),
     };
     let connection = serve_with_extras(

@@ -1,5 +1,5 @@
-//! The Agent's passkey back end: non-resident passkeys from the TPM provider, behind a presence
-//! check (#587, part 4 of #580; ADR-0033, decision 5; decision #590, option A).
+//! The Agent's passkey back end: passkeys from the TPM provider, behind a presence check (#587 and
+//! #588, parts 4 and 5 of #580; ADR-0033, decision 5; decision #590, option A).
 //!
 //! In plain words: a browser asks the virtual security key to create a passkey or to sign in with
 //! one. The Agent has already checked who asks and which fields the request carries
@@ -9,25 +9,35 @@
 //!    relying party routed to KeePassXC is refused for now, without a prompt and without a key
 //!    call (`a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call`).
 //! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent can
-//!    decode go further; with none left the answer is "no credentials", without a prompt
-//!    (`an_allow_list_with_no_decodable_id_is_0x2e_without_a_prompt`).
+//!    decode, and resident IDs the Credential Index holds for this relying party, go further;
+//!    with none left the answer is "no credentials", without a prompt
+//!    (`an_allow_list_with_no_decodable_id_is_0x2e_without_a_prompt`,
+//!    `a_handle_of_another_rp_is_dropped_before_the_prompt`). A sign-in with no allow list asks
+//!    for a resident passkey: the candidates are the index's records for the relying party,
+//!    newest first (`an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature`).
 //! 3. **One gesture.** The back end says that the request waits for the user, then asks the
 //!    [`Presence`] check for one gesture (`waiting_is_called_before_the_presence_check`). No
 //!    gesture, no key call (`signature_without_a_sensor_gesture_is_refused_when_policy_requires_it`).
 //!    Until the confined prompt (#175) exists, the production check is [`NoPrompt`]: it refuses
 //!    every request and `getInfo` offers no user verification
 //!    (`no_prompt_advertises_no_uv_and_refuses_every_ceremony`).
-//! 4. **The key.** The TPM provider makes the passkey key, or signs with it ([`TpmKeys`]). The
-//!    credential ID is the provider's self-contained blob, so the Agent keeps no state. A sign-in
-//!    tries at most [`MAX_ALLOW_TRIES`] IDs and stops at the first that signs
-//!    (`assertion_tries_at_most_eight_ids_and_stops_at_the_first_signature`).
+//! 4. **The key.** The TPM provider makes the passkey key, or signs with it ([`TpmKeys`]). For a
+//!    non-resident passkey the credential ID is the provider's self-contained blob, and the Agent
+//!    keeps no state. For a resident one (`rk`) the Agent writes a record to the
+//!    [`CredentialIndex`] and the credential ID is the record's random handle, which carries no
+//!    key material (`a_resident_creation_writes_one_record_and_returns_its_handle`). A sign-in
+//!    tries at most [`MAX_ALLOW_TRIES`] candidates and stops at the first that signs: one gesture,
+//!    one signature (`assertion_tries_at_most_eight_ids_and_stops_at_the_first_signature`). A
+//!    resident answer carries the user id, and the user's names only when this request verified
+//!    the user (`user_names_are_returned_only_with_uv`).
 //! 5. **Flags.** `UV` is set only when the request asked for it and this request's gesture
 //!    verified the user (`uv_flag_is_set_only_after_verification_for_this_request`).
 //! 6. **Audit.** One record per ceremony, with the first 8 bytes of the relying party's hash and
 //!    never its name (`the_audit_record_carries_the_rp_hash_prefix_and_no_rp_text`).
 //!
 //! Every failure is a refusal (invariant 3): a missing PIN record, a closed window, a provider
-//! error or a TPM in lockout never falls back to anything.
+//! error, an index that cannot be trusted or a TPM in lockout never falls back to anything
+//! (`an_untrusted_index_fails_closed_with_0x2e`).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl)): it answers the `Ctap*` members. The model has no Agent component for the CTAP back end yet (ADR-0033, point 8; drift noted in #592).
 
@@ -44,7 +54,8 @@ use crate::agentkey::AgentKey;
 use crate::api::ApiError;
 use crate::audit::{Audit, Event};
 use crate::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields};
-use crate::pinrecord::{PinRecord, PinRecordStore};
+use crate::credindex::{self, CredentialIndex, IndexError, Record};
+use crate::pinrecord::{now_unix, PinRecord, PinRecordStore};
 use crate::policy::schema::RpProvider;
 use crate::webauthn::{
     assertion_auth_data, creation_auth_data, decode_credential_id, der_signature,
@@ -58,6 +69,13 @@ mod tests;
 pub const OPERATION_DENIED: u8 = 0x27;
 /// CTAP2 status: the request is not allowed.
 pub const NOT_ALLOWED: u8 = 0x30;
+/// CTAP2 status: the authenticator does not support a requested option (here `rk` without an
+/// index).
+pub const UNSUPPORTED_OPTION: u8 = 0x2B;
+/// CTAP2 status: the authenticator has no room for another resident credential.
+pub const KEY_STORE_FULL: u8 = 0x28;
+/// CTAP2 status: another error.
+pub const ERR_OTHER: u8 = 0x7F;
 /// CTAP2 status: none of the offered algorithms is supported.
 pub const UNSUPPORTED_ALGORITHM: u8 = 0x26;
 
@@ -264,7 +282,7 @@ impl PasskeyKeys for TpmKeys {
 /// Which provider the merged policy routes `rp_id` to for `uid` (ADR-0018).
 pub type Routing = Arc<dyn Fn(u32, &str) -> RpProvider + Send + Sync>;
 
-/// The back end that serves non-resident TPM passkeys.
+/// The back end that serves TPM passkeys.
 pub struct PasskeyBackend {
     /// The provider calls.
     keys: Arc<dyn PasskeyKeys>,
@@ -274,6 +292,8 @@ pub struct PasskeyBackend {
     routing: Routing,
     /// Where each ceremony is recorded.
     audit: Arc<Audit>,
+    /// The resident passkeys; without it the back end serves non-resident passkeys only.
+    index: Option<Arc<CredentialIndex>>,
 }
 
 /// The fields of one request, read once.
@@ -288,6 +308,14 @@ struct Request {
     allow_list: Vec<Vec<u8>>,
     /// The algorithms a creation offers.
     algorithms: Vec<i64>,
+    /// Whether a creation asks for a resident passkey.
+    rk: bool,
+    /// The user handle of a creation.
+    user_id: Vec<u8>,
+    /// The account name of a creation.
+    user_name: Option<String>,
+    /// The display name of a creation.
+    user_display_name: Option<String>,
 }
 
 /// The value of field `name`, or `None` when it is missing or of another type.
@@ -307,6 +335,10 @@ impl Request {
             uv: field(params, "uv").unwrap_or(false),
             allow_list: field(params, "allow_list").unwrap_or_default(),
             algorithms: field(params, "algorithms").unwrap_or_default(),
+            rk: field(params, "rk").unwrap_or(false),
+            user_id: field(params, "user_id").unwrap_or_default(),
+            user_name: field(params, "user_name"),
+            user_display_name: field(params, "user_display_name"),
         })
     }
 }
@@ -340,7 +372,59 @@ impl PasskeyBackend {
             presence,
             routing,
             audit,
+            index: None,
         }
+    }
+
+    /// The same back end, keeping resident passkeys in `index`.
+    #[must_use]
+    pub fn with_index(mut self, index: Arc<CredentialIndex>) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    /// The sign-in candidates of `request`, at most [`MAX_ALLOW_TRIES`], before any prompt.
+    ///
+    /// With an allow list: each ID that decodes as a self-contained ID, or that the index holds
+    /// for this relying party. Without one: the index's records for the relying party, newest
+    /// first. An index that cannot be trusted gives `Err`.
+    fn candidates(
+        &self,
+        uid: u32,
+        request: &Request,
+        rp_hash: &[u8; 32],
+    ) -> Result<Vec<Candidate>, IndexError> {
+        if request.allow_list.is_empty() {
+            let Some(index) = &self.index else {
+                return Ok(Vec::new());
+            };
+            let records = index.for_rp(uid, rp_hash)?;
+            return Ok(records
+                .into_iter()
+                .take(MAX_ALLOW_TRIES)
+                .map(Candidate::Resident)
+                .collect());
+        }
+        let mut found = Vec::new();
+        for id in &request.allow_list {
+            if found.len() == MAX_ALLOW_TRIES {
+                break;
+            }
+            if let Some((site_key, key)) = decode_credential_id(id) {
+                found.push(Candidate::Blob {
+                    id: id.clone(),
+                    site_key,
+                    key,
+                });
+            } else if let Some(index) = &self.index {
+                if let Some(record) = index.by_id(uid, id)? {
+                    if &record.rp_id_hash == rp_hash {
+                        found.push(Candidate::Resident(record));
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Answers one ceremony; the caller records it.
@@ -353,22 +437,30 @@ impl PasskeyBackend {
         cancel: &Cancel,
         waiting: &dyn Fn(),
     ) -> Answer {
-        // 2. The allow list: only IDs this Agent can decode, before any prompt.
-        let ids: Vec<(&Vec<u8>, (Blobs, Blobs))> = request
-            .allow_list
-            .iter()
-            .filter_map(|id| decode_credential_id(id).map(|blobs| (id, blobs)))
-            .take(MAX_ALLOW_TRIES)
-            .collect();
-        match command {
-            Command::GetAssertion if ids.is_empty() => {
-                return status(ctap_status::NO_CREDENTIALS);
+        // 2. The candidates, before any prompt.
+        let candidates = match command {
+            Command::GetAssertion => match self.candidates(uid, request, &rp_hash) {
+                Ok(found) if !found.is_empty() => found,
+                // None, or an index that cannot be trusted: never a fallback.
+                Ok(_) | Err(_) => return status(ctap_status::NO_CREDENTIALS),
+            },
+            Command::MakeCredential => {
+                if !request.algorithms.contains(&ES256) {
+                    return status(UNSUPPORTED_ALGORITHM);
+                }
+                if request.rk {
+                    // Refused before the prompt, so no key is made that cannot be kept.
+                    match &self.index {
+                        None => return status(UNSUPPORTED_OPTION),
+                        Some(index) if index.for_rp(uid, &rp_hash).is_err() => {
+                            return status(ERR_OTHER);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Vec::new()
             }
-            Command::MakeCredential if !request.algorithms.contains(&ES256) => {
-                return status(UNSUPPORTED_ALGORITHM);
-            }
-            _ => {}
-        }
+        };
         // 3. One gesture, after the request is announced as waiting.
         waiting();
         let gesture = match self.presence.ask(uid, &request.rp_id, cancel) {
@@ -386,8 +478,16 @@ impl PasskeyBackend {
         match command {
             Command::MakeCredential => match self.keys.make(uid, &gesture, rp_hash) {
                 Ok(Some(made)) => {
-                    let Some(id) = encode_credential_id(&made.site_key, &made.key) else {
-                        return status(OPERATION_DENIED);
+                    let id = if request.rk {
+                        match self.keep(uid, request, rp_hash, &made) {
+                            Ok(id) => id,
+                            Err(code) => return status(code),
+                        }
+                    } else {
+                        let Some(id) = encode_credential_id(&made.site_key, &made.key) else {
+                            return status(OPERATION_DENIED);
+                        };
+                        id
                     };
                     let Some(auth_data) = creation_auth_data(&rp_hash, flags, &id, &made.public)
                     else {
@@ -403,16 +503,20 @@ impl PasskeyBackend {
             Command::GetAssertion => {
                 let auth_data = assertion_auth_data(&rp_hash, flags);
                 let digest = signed_digest(&auth_data, &request.client_data_hash);
-                for (id, (site_key, key)) in ids {
+                for candidate in candidates {
+                    let (site_key, key) = candidate.blobs();
                     match self
                         .keys
                         .sign(uid, &gesture, site_key, key, rp_hash, digest)
                     {
                         Ok(Some(rs)) => {
                             let mut fields = Fields::new();
-                            fields.insert("credential_id".into(), variant(id.clone()));
+                            fields.insert("credential_id".into(), variant(candidate.id()));
                             fields.insert("auth_data".into(), variant(auth_data.to_vec()));
                             fields.insert("signature".into(), variant(der_signature(&rs)));
+                            if let Candidate::Resident(record) = candidate {
+                                user_fields(&mut fields, record, flags & FLAG_UV != 0);
+                            }
                             return (ctap_status::OK, fields);
                         }
                         // A wrong PIN or a closed window ends the request: one gesture each.
@@ -427,15 +531,95 @@ impl PasskeyBackend {
     }
 }
 
+impl PasskeyBackend {
+    /// Keeps a resident passkey just made: a record with a new handle. Returns its credential ID,
+    /// or the CTAP2 status of the refusal.
+    fn keep(
+        &self,
+        uid: u32,
+        request: &Request,
+        rp_hash: [u8; 32],
+        made: &MadeCredential,
+    ) -> Result<Vec<u8>, u8> {
+        let index = self.index.as_ref().ok_or(UNSUPPORTED_OPTION)?;
+        let handle = credindex::new_handle().map_err(|_| ERR_OTHER)?;
+        let record = Record {
+            handle,
+            rp_id: request.rp_id.clone(),
+            rp_id_hash: rp_hash,
+            user_id: request.user_id.clone(),
+            user_name: request.user_name.clone(),
+            user_display_name: request.user_display_name.clone(),
+            provider: "tpm".into(),
+            created_at: now_unix(),
+            site_key: made.site_key.clone(),
+            key: made.key.clone(),
+        };
+        match index.put(uid, record) {
+            Ok(()) => Ok(credindex::resident_id(&handle)),
+            Err(IndexError::Full) => Err(KEY_STORE_FULL),
+            Err(_) => Err(ERR_OTHER),
+        }
+    }
+}
+
+/// A credential a sign-in may use.
+enum Candidate {
+    /// A self-contained credential ID and the blobs it carries.
+    Blob {
+        /// The credential ID as the site sent it.
+        id: Vec<u8>,
+        /// The site key.
+        site_key: Blobs,
+        /// The passkey key.
+        key: Blobs,
+    },
+    /// A resident passkey from the index.
+    Resident(Record),
+}
+
+impl Candidate {
+    /// The credential ID the answer names.
+    fn id(&self) -> Vec<u8> {
+        match self {
+            Self::Blob { id, .. } => id.clone(),
+            Self::Resident(record) => credindex::resident_id(&record.handle),
+        }
+    }
+
+    /// The site key and the passkey key.
+    fn blobs(&self) -> (Blobs, Blobs) {
+        match self {
+            Self::Blob { site_key, key, .. } => (site_key.clone(), key.clone()),
+            Self::Resident(record) => (record.site_key.clone(), record.key.clone()),
+        }
+    }
+}
+
+/// Adds the user of a resident passkey to an answer: the user id always (CTAP 2.2, section
+/// 6.2.2), the names only when this request verified the user.
+fn user_fields(fields: &mut Fields, record: Record, verified: bool) {
+    fields.insert("user_id".into(), variant(record.user_id));
+    if verified {
+        if let Some(name) = record.user_name {
+            fields.insert("user_name".into(), variant(name));
+        }
+        if let Some(name) = record.user_display_name {
+            fields.insert("user_display_name".into(), variant(name));
+        }
+    }
+}
+
 impl CtapBackend for PasskeyBackend {
     fn get_info(&self, uid: u32) -> Fields {
         let uv = self.presence.can_verify(uid);
         let mut info = Fields::new();
         info.insert("uv".into(), OwnedVariant::from(uv));
-        info.insert("rk".into(), OwnedVariant::from(false));
+        let rk = self.index.is_some();
+        info.insert("rk".into(), OwnedVariant::from(rk));
         // The helper encodes `options`; `uv` and `rk` above are the same values.
         let options: HashMap<String, bool> =
-            HashMap::from([("uv".to_string(), uv), ("rk".to_string(), false)]);
+            HashMap::from([("uv".to_string(), uv), ("rk".to_string(), rk)]);
         info.insert("options".into(), variant(options));
         info.insert("versions".into(), variant(vec!["FIDO_2_0".to_string()]));
         info.insert("aaguid".into(), variant(vec![0_u8; 16]));
