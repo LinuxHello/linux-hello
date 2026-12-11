@@ -11,27 +11,49 @@
 //! H is made once per user, with the same template as the history key but as a separate key: one
 //! purpose for each key. The Agent keeps its blobs beside the root key and passes them back.
 //!
-//! Here R is opened with the PIN. Opening it through a fingerprint or face match (ADR-0029) is
-//! #582.
+//! R is opened with the PIN, or through a fingerprint or face match (ADR-0029, #582): R's match
+//! branch holds only while the unlock index U holds 1, from the PIN until the next lock, logout or
+//! reboot, and each use of R needs a fresh signature by the Agent's key A over the TPM nonce of its
+//! own policy session (P-06). Both ways share every step after R is opened.
 //!
 //! C4 component: `tpmKeys` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use tss_esapi::constants::tss::{TPM2_RH_NULL, TPM2_ST_HASHCHECK};
-use tss_esapi::handles::KeyHandle;
+use tss_esapi::constants::SessionType;
+use tss_esapi::handles::{KeyHandle, NvIndexHandle};
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::interface_types::session_handles::PolicySession;
 use tss_esapi::structures::HashScheme;
 use tss_esapi::structures::{
     Auth, Digest, HashcheckTicket, MaxBuffer, Private, Public, Signature, SignatureScheme,
 };
 use tss_esapi::traits::UnMarshall;
 use tss_esapi::tss2_esys::TPMT_TK_HASHCHECK;
+use tss_esapi::Context;
 
 use zeroize::Zeroizing;
 
 use super::{
-    agent_key_template, auth_of, blobs_of, check_proof_key_template, failed, is_wrong_auth,
-    proof_template, Blobs, Step, Tpm, TpmError, Unlock, AUTH_BYTES,
+    agent_key_template, auth_of, blobs_of, check_agent_key_template, check_proof_key_template,
+    classify, failed, is_wrong_auth, proof_template, Blobs, Step, Tpm, TpmError, Unlock,
+    AUTH_BYTES,
 };
+
+/// How each command that uses the root key R is authorised.
+enum RootAuth<'a> {
+    /// With R's password, the PIN, already set on R's handle.
+    Pin,
+    /// Through R's match branch (ADR-0029, decision 1): U open at `index`, and A's two halves and
+    /// password, to sign each session's nonce.
+    Match {
+        /// The unlock index U.
+        index: NvIndexHandle,
+        /// The Agent's key A, not loaded.
+        agent: (Public, Private),
+        /// A's password.
+        agent_auth: &'a [u8; AUTH_BYTES],
+    },
+}
 
 /// A passkey key that was made, and the site key it was made with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,9 +92,43 @@ impl Tpm {
     ) -> Result<Option<Credential>, TpmError> {
         let kept = site_key.map(site_key_parts).transpose()?;
         let r = self.load_root(root, unlock)?;
-        let outcome = self.make_credential_under(r, pin, kept, rp_id_hash);
+        let outcome = self
+            .set_pin(r, pin)
+            .and_then(|()| self.make_credential_under(r, &RootAuth::Pin, kept, rp_id_hash));
         let _ = self.context.flush_context(r.into());
         settle(outcome)
+    }
+
+    /// [`Tpm::make_credential`] with R opened through its match branch instead of the PIN
+    /// (ADR-0029; #582): `unlock` is R's unlock index, `agent` the Agent's key A and `agent_auth`
+    /// its password.
+    ///
+    /// `Ok(None)` when the window is closed, that is when U does not hold 1, and then nothing is
+    /// sent to open R (P-06, `biometric_match_outside_a_tpm_bounded_window_does_not_load_a_key`).
+    /// Each command that uses R gets its own policy session, `PolicyNV(U == 1)` and
+    /// `PolicySigned` by A over that session's TPM nonce, so one approval opens R for one command
+    /// and cannot be replayed (ADR-0029, decision 4). Nothing here counts in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::Failed`] when `unlock` records no match branch
+    /// (`a_root_key_without_the_match_branch_signs_nothing_by_match`), when `agent` is not a key of
+    /// the Agent's template or not the key R's branch names
+    /// (`another_keys_signature_does_not_sign_with_a_passkey_key`), for a site key or root key
+    /// this provider did not make, or for any other refusal.
+    pub fn make_credential_by_match(
+        &mut self,
+        root: &Blobs,
+        unlock: &Unlock,
+        agent: &Blobs,
+        agent_auth: &[u8; AUTH_BYTES],
+        site_key: Option<&Blobs>,
+        rp_id_hash: &[u8; 32],
+    ) -> Result<Option<Credential>, TpmError> {
+        let kept = site_key.map(site_key_parts).transpose()?;
+        self.by_match(root, unlock, agent, agent_auth, |tpm, r, how| {
+            tpm.make_credential_under(r, how, kept, rp_id_hash)
+        })
     }
 
     /// Signs `digest` with the passkey key `key` for the relying party whose id hash is
@@ -102,9 +158,41 @@ impl Tpm {
         let site = site_key_parts(site_key)?;
         let credential = credential_parts(key)?;
         let r = self.load_root(root, unlock)?;
-        let outcome = self.sign_under(r, pin, site, credential, rp_id_hash, digest);
+        let outcome = self.set_pin(r, pin).and_then(|()| {
+            self.sign_under(r, &RootAuth::Pin, site, credential, rp_id_hash, digest)
+        });
         let _ = self.context.flush_context(r.into());
         settle(outcome)
+    }
+
+    /// [`Tpm::sign_with_credential`] with R opened through its match branch instead of the PIN,
+    /// as [`Tpm::make_credential_by_match`] does (ADR-0029; #582).
+    ///
+    /// `Ok(None)` when the window is closed, and then nothing is sent to open R (P-06). A key made
+    /// for another relying party is refused by the TPM, which is an `Err` and counts nothing
+    /// (`a_match_signs_nothing_for_another_relying_party`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Tpm::make_credential_by_match`], and [`TpmError::Failed`] for a key of another relying
+    /// party or a key this provider did not make.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_credential_by_match(
+        &mut self,
+        root: &Blobs,
+        unlock: &Unlock,
+        agent: &Blobs,
+        agent_auth: &[u8; AUTH_BYTES],
+        site_key: &Blobs,
+        key: &Blobs,
+        rp_id_hash: &[u8; 32],
+        digest: &[u8; 32],
+    ) -> Result<Option<[u8; 64]>, TpmError> {
+        let site = site_key_parts(site_key)?;
+        let credential = credential_parts(key)?;
+        self.by_match(root, unlock, agent, agent_auth, |tpm, r, how| {
+            tpm.sign_under(r, how, site, credential, rp_id_hash, digest)
+        })
     }
 
     /// Whether `signature` (`r || s`) is a signature over `digest` by the passkey key whose public
@@ -178,19 +266,15 @@ impl Tpm {
     fn make_credential_under(
         &mut self,
         r: KeyHandle,
-        pin: &[u8; AUTH_BYTES],
+        how: &RootAuth<'_>,
         kept: Option<(Public, Private)>,
         rp_id_hash: &[u8; 32],
     ) -> Result<Credential, Step> {
-        self.context.tr_set_auth(r.into(), auth_of(pin)?)?;
-        let (site_key, value) = self.site_value(r, kept, rp_id_hash)?;
+        let (site_key, value) = self.site_value(r, how, kept, rp_id_hash)?;
         let password = Auth::try_from(value.to_vec())?;
-        let session = self.encrypted_session(r)?;
-        let created = self.context.execute_with_session(Some(session), |c| {
+        let created = self.with_root(r, how, |c| {
             c.create(r, credential_template()?, Some(password), None, None, None)
-        });
-        self.end(session);
-        let created = created?;
+        })?;
         Ok(Credential {
             site_key,
             key: blobs_of(&created.out_public, &created.out_private)?,
@@ -202,20 +286,14 @@ impl Tpm {
     fn sign_under(
         &mut self,
         r: KeyHandle,
-        pin: &[u8; AUTH_BYTES],
+        how: &RootAuth<'_>,
         site: (Public, Private),
         (public, private): (Public, Private),
         rp_id_hash: &[u8; 32],
         digest: &[u8; 32],
     ) -> Result<[u8; 64], Step> {
-        self.context.tr_set_auth(r.into(), auth_of(pin)?)?;
-        let (_, value) = self.site_value(r, Some(site), rp_id_hash)?;
-        let session = self.encrypted_session(r)?;
-        let loaded = self
-            .context
-            .execute_with_session(Some(session), |c| c.load(r, private, public));
-        self.end(session);
-        let key = loaded?;
+        let (_, value) = self.site_value(r, how, Some(site), rp_id_hash)?;
+        let key = self.with_root(r, how, |c| c.load(r, private, public))?;
         let signed = self.sign_with(r, key, &value, digest);
         let _ = self.context.flush_context(key.into());
         signed
@@ -272,35 +350,28 @@ impl Tpm {
     }
 
     /// The password of a passkey key for `rp_id_hash`: the keyed hash of it made with the site
-    /// key, `kept` or made now under the root key at `r`, whose authorisation is already set.
-    /// Returns the site key's blobs with it. Loading or making the site key needs the root key's
+    /// key, `kept` or made now under the root key at `r`, authorised as `how` says. Returns the
+    /// site key's blobs with it. Loading or making the site key needs the root key's
     /// authorisation, so a wrong PIN stops here as [`Step::WrongAuth`]. The value comes back
     /// encrypted in a session salted to the root key, and is wiped when dropped.
     fn site_value(
         &mut self,
         r: KeyHandle,
+        how: &RootAuth<'_>,
         kept: Option<(Public, Private)>,
         rp_id_hash: &[u8; 32],
     ) -> Result<(Blobs, Zeroizing<[u8; 32]>), Step> {
         let (public, private) = match kept {
             Some(pair) => pair,
             None => {
-                let session = self.encrypted_session(r)?;
-                let created = self.context.execute_with_session(Some(session), |c| {
+                let created = self.with_root(r, how, |c| {
                     c.create(r, proof_template()?, None, None, None, None)
-                });
-                self.end(session);
-                let created = created?;
+                })?;
                 (created.out_public, created.out_private)
             }
         };
         let blobs = blobs_of(&public, &private)?;
-        let session = self.encrypted_session(r)?;
-        let loaded = self
-            .context
-            .execute_with_session(Some(session), |c| c.load(r, private, public));
-        self.end(session);
-        let site = loaded?;
+        let site = self.with_root(r, how, |c| c.load(r, private, public))?;
         let mac = self.hmac_with(r, site, rp_id_hash);
         let _ = self.context.flush_context(site.into());
         let mac = mac?;
@@ -310,6 +381,136 @@ impl Tpm {
         }
         value.copy_from_slice(mac.value());
         Ok((blobs, value))
+    }
+
+    /// Sets `pin` as the password of the root key at `r`, for [`RootAuth::Pin`].
+    fn set_pin(&mut self, r: KeyHandle, pin: &[u8; AUTH_BYTES]) -> Result<(), Step> {
+        self.context.tr_set_auth(r.into(), auth_of(pin)?)?;
+        Ok(())
+    }
+
+    /// Runs `command`, which uses the root key at `r`, authorised as `how` says. Its parameters
+    /// are encrypted in a session salted to R either way. With the PIN, that session authorises R
+    /// too, and a refused PIN is [`Step::WrongAuth`]. Through the match branch, a policy session of
+    /// its own authorises R ([`Tpm::match_session`]), and any refusal is a failure: no password is
+    /// tried.
+    fn with_root<T>(
+        &mut self,
+        r: KeyHandle,
+        how: &RootAuth<'_>,
+        command: impl FnOnce(&mut Context) -> tss_esapi::Result<T>,
+    ) -> Result<T, Step> {
+        match how {
+            RootAuth::Pin => {
+                let session = self.encrypted_session(r)?;
+                let done = self.context.execute_with_session(Some(session), command);
+                self.end(session);
+                Ok(done?)
+            }
+            RootAuth::Match {
+                index,
+                agent,
+                agent_auth,
+            } => {
+                let policy = self.match_session(r, *index, agent.clone(), agent_auth)?;
+                let encrypted = match self.encrypted_session(r) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.end(policy.into());
+                        return Err(Step::Tpm(error));
+                    }
+                };
+                let done = self
+                    .context
+                    .execute_with_sessions((Some(policy.into()), Some(encrypted), None), command);
+                self.end(encrypted);
+                self.end(policy.into());
+                done.map_err(|error| Step::Tpm(classify(error)))
+            }
+        }
+    }
+
+    /// A policy session that satisfies R's match branch for one command: `PolicyNV(U == 1)` on U
+    /// open at `index`, then `PolicySigned` by A over this session's own TPM nonce. A is loaded
+    /// from `agent` only to sign, and unloaded before the session is used: the command may need a
+    /// free object slot, and a TPM may have as few as three (swtpm has), as in `use_by_match`.
+    fn match_session(
+        &mut self,
+        r: KeyHandle,
+        index: NvIndexHandle,
+        (public, private): (Public, Private),
+        agent_auth: &[u8; AUTH_BYTES],
+    ) -> Result<PolicySession, TpmError> {
+        let a = self.load_under_primary(public, private)?;
+        let policy = match self.policy_session(SessionType::Policy) {
+            Ok(policy) => policy,
+            Err(error) => {
+                let _ = self.context.flush_context(a.into());
+                return Err(error);
+            }
+        };
+        let steps = self
+            .context
+            .tr_sess_get_nonce_tpm(policy.into())
+            .map_err(classify)
+            .and_then(|nonce| {
+                let signature = self.sign_policy(r, a, agent_auth, &nonce)?;
+                self.match_steps(policy, index, r, a, nonce, signature)
+            });
+        let _ = self.context.flush_context(a.into());
+        match steps {
+            Ok(()) => Ok(policy),
+            Err(error) => {
+                self.end(policy.into());
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs `operation` under the root key of `root`, opened through the match branch of `unlock`
+    /// with A from `agent`: `Ok(None)`, with nothing sent to open R, when the window is closed.
+    /// A refusal is an error, never `None`: `None` says only that the window is closed.
+    fn by_match<T>(
+        &mut self,
+        root: &Blobs,
+        unlock: &Unlock,
+        agent: &Blobs,
+        agent_auth: &[u8; AUTH_BYTES],
+        operation: impl FnOnce(&mut Self, KeyHandle, &RootAuth<'_>) -> Result<T, Step>,
+    ) -> Result<Option<T>, TpmError> {
+        if unlock.match_branch.is_none() {
+            return Err(TpmError::Failed(
+                "this root key has no match branch".to_string(),
+            ));
+        }
+        let agent_public = Public::unmarshall(&agent.public).map_err(failed)?;
+        check_agent_key_template(&agent_public)?;
+        let agent_private = Private::try_from(agent.private.clone()).map_err(failed)?;
+        if self.window(unlock)? != Some(1) {
+            return Ok(None);
+        }
+        let r = self.load_root(root, Some(unlock))?;
+        let outcome = match self.open_index(unlock.index) {
+            Ok(index) => {
+                let how = RootAuth::Match {
+                    index,
+                    agent: (agent_public, agent_private),
+                    agent_auth,
+                };
+                let done = operation(self, r, &how);
+                self.close_index(index);
+                done
+            }
+            Err(error) => Err(Step::Tpm(error)),
+        };
+        let _ = self.context.flush_context(r.into());
+        match outcome {
+            Ok(done) => Ok(Some(done)),
+            Err(Step::WrongAuth) => Err(TpmError::Failed(
+                "the TPM refused the root key's match branch".to_string(),
+            )),
+            Err(Step::Tpm(error)) => Err(error),
+        }
     }
 
     /// The keyed hash of `rp_id_hash` with the site key loaded at `site`, in a session salted to
