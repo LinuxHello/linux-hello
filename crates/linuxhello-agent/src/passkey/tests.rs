@@ -123,7 +123,7 @@ fn assertion(allow: Vec<Vec<u8>>, uv: bool) -> Fields {
     params.insert("rp_id".into(), variant("github.com"));
     params.insert("client_data_hash".into(), variant(vec![3_u8; 32]));
     params.insert("allow_list".into(), variant(allow));
-    params.insert("user_verification".into(), variant(uv));
+    params.insert("uv".into(), variant(uv));
     params
 }
 
@@ -132,8 +132,8 @@ fn creation(uv: bool) -> Fields {
     params.insert("rp_id".into(), variant("github.com"));
     params.insert("client_data_hash".into(), variant(vec![3_u8; 32]));
     params.insert("user_id".into(), variant(vec![9_u8; 16]));
-    params.insert("algorithms".into(), variant(vec![-7_i32]));
-    params.insert("user_verification".into(), variant(uv));
+    params.insert("algorithms".into(), variant(vec![-7_i64]));
+    params.insert("uv".into(), variant(uv));
     params
 }
 
@@ -404,7 +404,7 @@ fn a_creation_without_es256_is_refused_without_a_prompt() {
         RpProvider::Tpm,
     );
     let mut params = creation(true);
-    params.insert("algorithms".into(), variant(vec![-257_i32]));
+    params.insert("algorithms".into(), variant(vec![-257_i64]));
     let (status, _) = run(&s, Command::MakeCredential, &params);
     assert_eq!(status, UNSUPPORTED_ALGORITHM);
     assert_eq!(*s.presence.asked.lock().unwrap(), 0);

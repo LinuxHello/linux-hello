@@ -110,7 +110,7 @@ fn assertion(hash: usize) -> HashMap<&'static str, Variant<'static>> {
 fn creation() -> HashMap<&'static str, Variant<'static>> {
     let mut params = assertion(32);
     params.insert("user_id", Variant::from(vec![1_u8; 16]));
-    params.insert("algorithms", Variant::from(vec![-7_i32]));
+    params.insert("algorithms", Variant::from(vec![-7_i64]));
     params
 }
 

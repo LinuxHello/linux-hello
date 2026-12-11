@@ -66,7 +66,7 @@ pub const UNSUPPORTED_ALGORITHM: u8 = 0x26;
 pub const MAX_ALLOW_TRIES: usize = 8;
 
 /// COSE algorithm ES256, the only one the TPM passkey key has.
-const ES256: i32 = -7;
+const ES256: i64 = -7;
 
 /// What the user did for this one request.
 pub enum Gesture {
@@ -287,7 +287,7 @@ struct Request {
     /// The allow list of a sign-in.
     allow_list: Vec<Vec<u8>>,
     /// The algorithms a creation offers.
-    algorithms: Vec<i32>,
+    algorithms: Vec<i64>,
 }
 
 /// The value of field `name`, or `None` when it is missing or of another type.
@@ -304,7 +304,7 @@ impl Request {
         Ok(Self {
             rp_id,
             client_data_hash,
-            uv: field(params, "user_verification").unwrap_or(false),
+            uv: field(params, "uv").unwrap_or(false),
             allow_list: field(params, "allow_list").unwrap_or_default(),
             algorithms: field(params, "algorithms").unwrap_or_default(),
         })
