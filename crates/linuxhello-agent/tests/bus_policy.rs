@@ -2,11 +2,13 @@
 //! a real, private `dbus-daemon`. The bus runs with the default rules of the system bus (method
 //! calls and name ownership denied, signals allowed) and the policy file included after them, as
 //! `system.conf` does. The file names the user `linuxhello`; each test swaps that name for the
-//! current user (the Agent's user) or for `nobody` (anyone else), so one uid plays both roles.
+//! current user (the Agent's user) or for `nobody` (anyone else), so one uid plays both roles. The
+//! uhid helper's account `linuxhello-ctap` is swapped the same way.
 //! Needs the `dbus-daemon` binary (package `dbus-daemon`).
 
 mod common;
 
+use std::collections::HashMap;
 use std::process::Command;
 
 use common::{call, connect, is_error, my_uid, next_within, pid, run, signals, Daemon};
@@ -14,6 +16,7 @@ use linuxhello_agent::bus::serve;
 use linuxhello_agent::state::Config;
 use linuxhello_dbus::{AGENT_BUS_NAME, AGENT_INTERFACE, AGENT_OBJECT_PATH};
 use zbus::connection::Builder;
+use zbus::Variant;
 
 /// The policy file of the repository.
 const POLICY: &str = concat!(
@@ -35,10 +38,16 @@ fn my_name() -> String {
 /// current user may also own the Agent's name through a separate policy that grants nothing else,
 /// so that user is otherwise subject to the default rules.
 fn bus_with_policy(agent_user: &str, me_may_own: bool) -> Daemon {
+    bus_with_policies(agent_user, "nobody", me_may_own)
+}
+
+/// As [`bus_with_policy`], and `ctap_user` replaces `linuxhello-ctap`, the uhid helper's account.
+fn bus_with_policies(agent_user: &str, ctap_user: &str, me_may_own: bool) -> Daemon {
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let policy = std::fs::read_to_string(POLICY)
         .expect("the policy file")
-        .replace("user=\"linuxhello\"", &format!("user=\"{agent_user}\""));
+        .replace("user=\"linuxhello\"", &format!("user=\"{agent_user}\""))
+        .replace("user=\"linuxhello-ctap\"", &format!("user=\"{ctap_user}\""));
     let policy_path = scratch.path().join("agent.conf");
     std::fs::write(&policy_path, policy).expect("write the policy");
     let extra = if me_may_own {
@@ -183,6 +192,72 @@ fn any_user_can_call_the_agents_methods_but_not_its_other_interfaces() {
             &properties,
             "org.freedesktop.DBus.Error.AccessDenied"
         ));
+    });
+}
+
+/// The `Ctap*` members of `Agent1`, each with a well-formed body, called by `client`.
+async fn ctap_calls(client: &zbus::Connection) -> Vec<(&'static str, zbus::Result<zbus::Message>)> {
+    let params: HashMap<&str, Variant<'_>> = HashMap::new();
+    vec![
+        (
+            "CtapGetInfo",
+            call(client, "CtapGetInfo", &(1000_u32,)).await,
+        ),
+        (
+            "CtapMakeCredential",
+            call(client, "CtapMakeCredential", &(1000_u32, 1_u32, &params)).await,
+        ),
+        (
+            "CtapGetAssertion",
+            call(client, "CtapGetAssertion", &(1000_u32, 2_u32, &params)).await,
+        ),
+        (
+            "CtapCancel",
+            call(client, "CtapCancel", &(1000_u32, 2_u32)).await,
+        ),
+    ]
+}
+
+#[test]
+fn only_the_helpers_account_may_call_the_ctap_members() {
+    run(async {
+        // Someone else is the helper: the bus refuses every Ctap member, and only those.
+        let daemon = bus_with_policies("nobody", "nobody", true);
+        let _agent = serve(
+            Builder::address(daemon.address.as_str()),
+            Config::new(vec![]),
+        )
+        .await
+        .expect("serve the Agent");
+        let client = connect(&daemon).await;
+        for (member, reply) in ctap_calls(&client).await {
+            assert!(
+                is_error(&reply, "org.freedesktop.DBus.Error.AccessDenied"),
+                "{member}: {reply:?}"
+            );
+        }
+        let reached = call(&client, "GetState", &("not-a-prompt-id",)).await;
+        assert!(is_error(
+            &reached,
+            "io.github.LinuxHello.Error.InvalidArgument"
+        ));
+    });
+    run(async {
+        // The caller is the helper: the bus lets the call through, and the Agent, which knows no
+        // helper account here, refuses it itself.
+        let daemon = bus_with_policies("nobody", &my_name(), true);
+        let _agent = serve(
+            Builder::address(daemon.address.as_str()),
+            Config::new(vec![]),
+        )
+        .await
+        .expect("serve the Agent");
+        let client = connect(&daemon).await;
+        let reply = call(&client, "CtapGetInfo", &(1000_u32,)).await;
+        assert!(
+            is_error(&reply, "io.github.LinuxHello.Error.Denied"),
+            "{reply:?}"
+        );
     });
 }
 
