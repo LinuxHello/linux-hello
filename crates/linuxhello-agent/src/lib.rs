@@ -11,6 +11,7 @@ pub mod audit;
 pub mod bus;
 pub mod methods;
 pub mod orchestrator;
+pub mod passkey;
 pub mod pinkdf;
 pub mod pinlock;
 pub mod pinrecord;
