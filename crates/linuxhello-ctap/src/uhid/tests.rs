@@ -45,9 +45,9 @@ fn an_output_report_of_another_size_is_dropped() {
 }
 
 #[test]
-fn an_event_other_than_output_is_ignored() {
+fn an_event_other_than_output_or_stop_is_ignored() {
     let r = report(2);
-    for kind in [2u32, 3, 4, 5, 12] {
+    for kind in [2u32, 4, 5, 12] {
         let mut e = output(&r, 64);
         e[..4].copy_from_slice(&kind.to_le_bytes());
         assert_eq!(parse(&e), Event::Other, "type {kind}");

@@ -334,7 +334,7 @@ impl Tpm {
     /// `PolicyNV(U == 1)` on U open at `index`, then `PolicySigned` with A at `a`, `nonce` and A's
     /// `signature`, sent in a session salted to the key at `salt`. U is read for `PolicyNV` with
     /// its own empty password (`authRead`); nothing secret crosses.
-    fn match_steps(
+    pub(super) fn match_steps(
         &mut self,
         session: PolicySession,
         index: NvIndexHandle,
@@ -672,7 +672,7 @@ impl Tpm {
     /// empty `nonce` serves for the trial session that works out the lock branch's digest. The hash is made by the TPM
     /// in the null hierarchy, whose ticket is the one an unrestricted key signs with. A's password
     /// is proved in a session salted to the root key at `r`.
-    fn sign_policy(
+    pub(super) fn sign_policy(
         &mut self,
         r: KeyHandle,
         a: KeyHandle,
@@ -891,7 +891,7 @@ impl Tpm {
 
     /// An ESYS handle for the index at `index`, read from the TPM. [`Tpm::close_index`] gives it
     /// back.
-    fn open_index(&mut self, index: u32) -> Result<NvIndexHandle, TpmError> {
+    pub(super) fn open_index(&mut self, index: u32) -> Result<NvIndexHandle, TpmError> {
         let handle = NvIndexTpmHandle::new(index).map_err(failed)?;
         self.context
             .execute_without_session(|c| c.tr_from_tpm_public(TpmHandle::NvIndex(handle)))
@@ -900,7 +900,7 @@ impl Tpm {
     }
 
     /// Gives back an ESYS handle from [`Tpm::open_index`]; the index stays in the TPM.
-    fn close_index(&mut self, index: NvIndexHandle) {
+    pub(super) fn close_index(&mut self, index: NvIndexHandle) {
         let mut object = ObjectHandle::from(index);
         let _ = self.context.tr_close(&mut object);
     }
@@ -921,7 +921,7 @@ impl Tpm {
     }
 
     /// Loads a key of the storage primary from its two halves.
-    fn load_under_primary(
+    pub(super) fn load_under_primary(
         &mut self,
         public: Public,
         private: Private,
@@ -934,7 +934,7 @@ impl Tpm {
 
     /// A policy session of `kind` (`Trial` to compute a digest, `Policy` to use one), unsalted:
     /// a policy session carries no secret of its own here.
-    fn policy_session(&mut self, kind: SessionType) -> Result<PolicySession, TpmError> {
+    pub(super) fn policy_session(&mut self, kind: SessionType) -> Result<PolicySession, TpmError> {
         let session = self
             .context
             .start_auth_session(

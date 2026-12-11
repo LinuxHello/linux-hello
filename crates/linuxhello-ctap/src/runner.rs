@@ -88,13 +88,20 @@ pub enum Input {
     Stop,
 }
 
-/// Reads records from `device` and sends each to `to` as [`Input::Event`], until a read fails or
-/// finds the end of the file, or nobody receives any more.
+/// Reads records from `device` and sends each to `to` as [`Input::Event`], until it reads
+/// `UHID_STOP` ([`Event::Stop`], which it does not pass on), a read fails or finds the end of the
+/// file, or nobody receives any more.
+///
+/// A read of `/dev/uhid` blocks until a record comes, so the reader of a removed key needs a
+/// record to end on. Per `drivers/hid/uhid.c`, removing the device stops its HID driver, and the
+/// driver's stop queues `UHID_STOP` on the file (`uhid_hid_stop`), which stays readable until the
+/// file is closed (#578).
 pub fn read_events<R: Read>(mut device: R, to: Sender<Input>) {
     let mut buf = vec![0u8; READ_LEN];
     loop {
         match device.read(&mut buf) {
             Ok(0) | Err(_) => return,
+            Ok(n) if uhid::parse(&buf[..n]) == Event::Stop => return,
             Ok(n) => {
                 if to.send(Input::Event(buf[..n].to_vec())).is_err() {
                     return;
@@ -121,7 +128,7 @@ pub fn run_key<A: Agent, W: Write>(
             Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Input::Event(bytes)) => match uhid::parse(&bytes) {
                 Event::Output(report) => key.report(&report, Instant::now()),
-                Event::Other => Vec::new(),
+                Event::Stop | Event::Other => Vec::new(),
             },
             Ok(Input::Status { request, status }) => key.status(request, status),
             Ok(Input::Answer { request, outcome }) => {
@@ -178,4 +185,4 @@ fn act<A: Agent, W: Write>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
