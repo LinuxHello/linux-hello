@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
 use linuxhello_agent::audit::Audit;
-use linuxhello_agent::bus::logind::{watch, LogindProbe, LogindSessions};
+use linuxhello_agent::bus::logind::{
+    watch, watch_sessions, LogindFront, LogindProbe, LogindSessions,
+};
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
@@ -37,6 +39,7 @@ use linuxhello_agent::policy::load;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::{prompt_hosts_from, Config};
 use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
+use linuxhello_agent::vkey::{CtapHelper, VirtualKeys};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
@@ -186,6 +189,28 @@ fn close_unlock_windows(closer: Arc<dyn Closer>) {
     });
 }
 
+/// Starts the virtual key manager on a thread of its own (ADR-0025, decision 3; #533, #567): it
+/// keeps a user's virtual key only while that user's session is in front on its seat and unlocked.
+/// It creates no key before its first complete reading of logind (decision 4). When the system bus
+/// closes it removes every key it asked for, because it can no longer follow logind (fail closed),
+/// and listens again after [`LOGIND_RETRY`]; the same set of keys lives across the retries.
+fn follow_virtual_keys() {
+    std::thread::spawn(move || {
+        let mut keys = VirtualKeys::new(CtapHelper::system());
+        let front = LogindFront::system();
+        loop {
+            let watched = futures_lite::future::block_on(watch_sessions(None, || {
+                keys.refresh(front.sessions());
+            }));
+            if let Err(error) = watched {
+                eprintln!("linuxhello-agent: cannot listen to logind: {error}");
+            }
+            keys.refresh(None);
+            std::thread::sleep(LOGIND_RETRY);
+        }
+    });
+}
+
 /// The file that keeps the PIN lockout records across a restart, in the state directory.
 const PIN_LOCK_FILE: &str = "/var/lib/linuxhello/pinlock.toml";
 
@@ -294,6 +319,7 @@ async fn run() -> zbus::Result<()> {
     }
     let tpm = Arc::new(tpm);
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
+    follow_virtual_keys();
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
     let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));

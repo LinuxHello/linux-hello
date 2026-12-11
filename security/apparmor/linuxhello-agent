@@ -92,6 +92,24 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
   dbus receive bus=system path=/org/freedesktop/login1/session/*
        interface=org.freedesktop.DBus.Properties member=PropertiesChanged
        peer=(label=unconfined),
+  # The virtual key (ADR-0025, decision 3; #533): the Agent keeps a user's virtual key only while
+  # that user's session is in front and unlocked. Besides the signals above it hears logind's
+  # SessionNew and Unlock (a session that comes in front, a session that unlocks), again by logind's
+  # label; systemd-logind runs unconfined on Ubuntu (an assumption until the test VM's run checks
+  # it). It asks the CTAP helper to create and to remove a key, and calls nothing else of it; the bus
+  # policy io.github.LinuxHello.Ctap1.conf lets only the Agent's account make these calls (#552).
+  dbus receive bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=SessionNew
+       peer=(label=unconfined),
+  dbus receive bus=system path=/org/freedesktop/login1/session/*
+       interface=org.freedesktop.login1.Session member=Unlock
+       peer=(label=unconfined),
+  dbus send bus=system path=/io/github/LinuxHello/Ctap1
+       interface=io.github.LinuxHello.Ctap1 member=CreateKey
+       peer=(name=io.github.LinuxHello.Ctap1),
+  dbus send bus=system path=/io/github/LinuxHello/Ctap1
+       interface=io.github.LinuxHello.Ctap1 member=RemoveKey
+       peer=(name=io.github.LinuxHello.Ctap1),
   # The inhibitor is the write end of a FIFO that logind made; the Agent holds it and closes it.
   /run/systemd/inhibit/*.ref w,
 
