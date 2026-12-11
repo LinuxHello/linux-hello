@@ -1,6 +1,8 @@
 //! The uhid helper `linuxhello-ctap`: refuses to run unless its AppArmor profile enforces it, then
 //! owns `io.github.LinuxHello.Ctap1` on the system bus and creates and removes each user's virtual
-//! security key when the Agent asks (ADR-0030; #543). Every key goes when the process ends.
+//! security key when the Agent asks (ADR-0030; #543). Each key's runner passes the browser's
+//! requests to the Agent on the same connection (ADR-0033; #576). Every key goes when the process
+//! ends.
 //!
 //! C4 container: `ctapHelper`
 
@@ -8,8 +10,8 @@
 
 use std::process::ExitCode;
 
-use linuxhello_ctap::bus::serve;
-use linuxhello_ctap::{DevUhid, Keys};
+use linuxhello_ctap::bus::serve_keys;
+use linuxhello_ctap::DevUhid;
 use linuxhello_dbus::confinement::{enforced, own_label};
 use zbus::connection::Builder;
 
@@ -39,7 +41,7 @@ fn main() -> ExitCode {
     }
     let result = futures_lite::future::block_on(async {
         let builder = Builder::system();
-        let _connection = serve(builder, Keys::new(DevUhid), read_passwd).await?;
+        let _connection = serve_keys(builder, DevUhid, read_passwd).await?;
         // The keys live as long as the connection's object, that is, until the process ends.
         std::future::pending::<()>().await;
         Ok::<(), zbus::Error>(())

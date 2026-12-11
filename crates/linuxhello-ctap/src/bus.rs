@@ -13,12 +13,18 @@
 //! `/etc/passwd`, and root, are refused. Users that only another name service knows (LDAP, sssd)
 //! are refused too; that is a known limit.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
+use futures_lite::StreamExt;
+use linuxhello_dbus::{AGENT_BUS_NAME, AGENT_INTERFACE, AGENT_OBJECT_PATH, SIGNAL_CTAP_STATUS};
 use zbus::connection::Builder;
-use zbus::{interface, Connection};
+use zbus::message::Type;
+use zbus::{interface, Connection, Message, MessageStream};
 
-use crate::{Created, Error, Keys, Removed, Uhid};
+use crate::agent::BusAgent;
+use crate::requests::RequestNumbers;
+use crate::{Created, Error, Keys, Removed, Split, Uhid};
 
 /// The helper's bus name, object path and interface (ADR-0030, decision 1). They live in
 /// `linuxhello-dbus`, next to the Agent's own names, because the Agent calls them too (#566).
@@ -57,6 +63,8 @@ trait KeySet: Send {
     fn create(&mut self, uid: u32) -> Result<Created, Error>;
     /// See [`Keys::remove`].
     fn remove(&mut self, uid: u32) -> Removed;
+    /// See [`Keys::status`].
+    fn status(&self, request: u32, status: u8);
 }
 
 impl<U> KeySet for Keys<U>
@@ -70,23 +78,32 @@ where
     fn remove(&mut self, uid: u32) -> Removed {
         Keys::remove(self, uid)
     }
+    fn status(&self, request: u32, status: u8) {
+        Keys::status(self, request, status);
+    }
+}
+
+/// The key set, shared by the interface and the reader of the Agent's `CtapStatus` signals.
+type Shared = Arc<Mutex<Box<dyn KeySet>>>;
+
+/// The key set, even if an earlier holder panicked: the set itself stays consistent, because every
+/// change to it is one map insert or remove.
+fn lock(keys: &Shared) -> MutexGuard<'_, Box<dyn KeySet>> {
+    keys.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The object served at [`CTAP_OBJECT_PATH`].
 struct Ctap {
     /// The keys that exist now.
-    keys: Mutex<Box<dyn KeySet>>,
+    keys: Shared,
     /// Reads the text of `/etc/passwd` on each call; a stand-in in tests.
     passwd: Box<dyn Fn() -> String + Send + Sync>,
 }
 
 impl Ctap {
-    /// The key set, even if an earlier call panicked while holding it: the set itself stays
-    /// consistent, because every change to it is one map insert or remove.
-    fn keys(&self) -> std::sync::MutexGuard<'_, Box<dyn KeySet>> {
-        self.keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The key set.
+    fn keys(&self) -> MutexGuard<'_, Box<dyn KeySet>> {
+        lock(&self.keys)
     }
 }
 
@@ -125,7 +142,7 @@ where
     U::Device: Send + 'static,
 {
     let ctap = Ctap {
-        keys: Mutex::new(Box::new(keys)),
+        keys: Arc::new(Mutex::new(Box::new(keys))),
         passwd: Box::new(passwd),
     };
     builder
@@ -133,6 +150,96 @@ where
         .serve_at(CTAP_OBJECT_PATH, ctap)
         .build()
         .await
+}
+
+/// Like [`serve`], with a runner for each key that calls the Agent on this same connection
+/// (#576): the keys are made with [`Keys::with_runners`] and a [`BusAgent`], and the Agent's
+/// `CtapStatus` signals reach [`Keys::status`].
+///
+/// The connection is built first, then the interface is served, then [`CTAP_BUS_NAME`] is
+/// requested, so no call can arrive before the object exists. A thread reads the connection's
+/// messages for the rest of its life and passes on each `CtapStatus` it can attribute to the
+/// Agent: a signal on the Agent's path and interface, with a body of exactly `(u, y)`, from the
+/// current owner of `io.github.LinuxHello.Agent1`. Anything else is dropped.
+///
+/// # Errors
+///
+/// Any error of the bus: the connection, or the name already owned.
+pub async fn serve_keys<U>(
+    builder: Builder<'_>,
+    uhid: U,
+    passwd: impl Fn() -> String + Send + Sync + 'static,
+) -> zbus::Result<Connection>
+where
+    U: Uhid + Send + 'static,
+    U::Device: Split + Send + 'static,
+{
+    let connection = builder.build().await?;
+    let keys = Keys::with_runners(
+        uhid,
+        Arc::new(BusAgent::new(&connection)),
+        Arc::new(RequestNumbers::default()),
+    );
+    let keys: Shared = Arc::new(Mutex::new(Box::new(keys)));
+    // The stream exists before the name is owned, so no signal is missed after that.
+    let stream = MessageStream::from(&connection);
+    connection
+        .object_server()
+        .at(
+            CTAP_OBJECT_PATH,
+            Ctap {
+                keys: Arc::clone(&keys),
+                passwd: Box::new(passwd),
+            },
+        )
+        .await?;
+    connection.request_name(CTAP_BUS_NAME).await?;
+    let bus = connection.clone();
+    thread::Builder::new()
+        .name("ctap-status".to_string())
+        .spawn(move || futures_lite::future::block_on(pass_statuses(stream, &bus, &keys)))
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+    Ok(connection)
+}
+
+/// Reads `stream` until it ends and passes each accepted `CtapStatus` to `keys`.
+async fn pass_statuses(mut stream: MessageStream, bus: &Connection, keys: &Shared) {
+    while let Some(message) = stream.next().await {
+        let Ok(message) = message else { continue };
+        if let Some((request, status)) = from_the_agent(&message, bus).await {
+            lock(keys).status(request, status);
+        }
+    }
+}
+
+/// The `(request, status)` of `message` when it is a `CtapStatus` the helper may act on: a
+/// signal on the Agent's path and interface whose body is exactly `(u, y)`, sent by the current
+/// owner of [`AGENT_BUS_NAME`], which is asked again for every signal. Anything else is `None`
+/// and dropped (AGENTS.md invariant 3).
+async fn from_the_agent(message: &Message, bus: &Connection) -> Option<(u32, u8)> {
+    let header = message.header();
+    if message.message_type() != Type::Signal
+        || header.path().map(|p| p.as_str()) != Some(AGENT_OBJECT_PATH)
+        || header.interface().map(|i| i.as_str()) != Some(AGENT_INTERFACE)
+        || header.member().map(|m| m.as_str()) != Some(SIGNAL_CTAP_STATUS)
+    {
+        return None;
+    }
+    let body = message.body();
+    if body.signature() != <(u32, u8) as zbus::zvariant::Type>::SIGNATURE {
+        return None;
+    }
+    let sender = header.sender()?;
+    let owner = zbus::fdo::DBusProxy::new(bus)
+        .await
+        .ok()?
+        .get_name_owner(AGENT_BUS_NAME.try_into().ok()?)
+        .await
+        .ok()?;
+    if owner.as_str() != sender.as_str() {
+        return None;
+    }
+    body.deserialize::<(u32, u8)>().ok()
 }
 
 #[cfg(test)]
