@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 # Agent exits (#192). The crate forbids `unsafe`, and installing a signal handler needs it;
 # signal-hook keeps that `unsafe` in its registry crate, which tokio's signal support uses too.
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+# SHA-256 for the WebAuthn hashes (`webauthn`); already in the build through linuxhello-dbus.
+sha2 = { version = "0.11", default-features = false }
 toml = "1.1"
 unicode-normalization = "0.1.26"
 zbus = "6.2"

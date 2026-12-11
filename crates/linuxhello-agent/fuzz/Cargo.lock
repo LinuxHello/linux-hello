@@ -354,6 +354,7 @@ dependencies = [
  "linuxhello-tpm-provider",
  "rustix",
  "serde",
+ "sha2",
  "signal-hook",
  "toml",
  "unicode-normalization",
