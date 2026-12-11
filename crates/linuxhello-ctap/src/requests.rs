@@ -17,6 +17,8 @@
 //! the Agent did not give.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linuxhello_dbus::ctap_status;
@@ -99,6 +101,36 @@ enum Kind {
     GetAssertion,
 }
 
+/// The request numbers of the whole helper. The Agent's `CtapStatus(request, status)` names a
+/// request but not its key, so every key of the helper takes its numbers from one counter, and a
+/// number names one request across the helper (ADR-0033, decision 1; #577).
+#[derive(Debug)]
+pub struct RequestNumbers(AtomicU32);
+
+impl Default for RequestNumbers {
+    fn default() -> Self {
+        Self(AtomicU32::new(1))
+    }
+}
+
+impl RequestNumbers {
+    /// A counter whose next number is `first`, or 1 when `first` is 0.
+    #[cfg(test)]
+    pub(crate) fn starting_at(first: u32) -> Self {
+        Self(AtomicU32::new(first))
+    }
+
+    /// The next number: never 0; after `u32::MAX` it starts again at 1.
+    pub fn next(&self) -> u32 {
+        loop {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            if n != 0 {
+                return n;
+            }
+        }
+    }
+}
+
 /// The request state of one key: its framing, and at most one request in flight.
 #[derive(Debug)]
 pub struct KeyRequests {
@@ -106,8 +138,8 @@ pub struct KeyRequests {
     assembler: Assembler,
     /// The request waiting for the Agent, if any.
     in_flight: Option<InFlight>,
-    /// The number the next request gets; never 0.
-    next_request: u32,
+    /// Where the key's request numbers come from.
+    numbers: Arc<RequestNumbers>,
 }
 
 impl Default for KeyRequests {
@@ -117,13 +149,19 @@ impl Default for KeyRequests {
 }
 
 impl KeyRequests {
-    /// A key with no channel and no request.
+    /// A key with no channel and no request, with request numbers of its own.
     #[must_use]
     pub fn new() -> Self {
+        Self::sharing(Arc::new(RequestNumbers::default()))
+    }
+
+    /// A key with no channel and no request that takes its request numbers from `numbers`.
+    #[must_use]
+    pub fn sharing(numbers: Arc<RequestNumbers>) -> Self {
         Self {
             assembler: Assembler::new(),
             in_flight: None,
-            next_request: 1,
+            numbers,
         }
     }
 
@@ -236,8 +274,7 @@ impl KeyRequests {
 
     /// Puts `call` in flight on channel `cid` and asks the caller to make it.
     fn call(&mut self, cid: u32, call: Request, now: Instant) -> Vec<Action> {
-        let request = self.next_request;
-        self.next_request = self.next_request.checked_add(1).unwrap_or(1);
+        let request = self.numbers.next();
         let kind = match call {
             Request::GetInfo => Kind::GetInfo,
             Request::MakeCredential(_) => Kind::MakeCredential,

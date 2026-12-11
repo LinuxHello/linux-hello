@@ -25,7 +25,9 @@
 //! reports a browser writes to a key into whole messages and cuts the answers back into reports;
 //! [`ctap2`] turns the CBOR of a CTAP2 request into a typed request for the Agent and its answer
 //! back into CBOR. [`requests`] joins the two for one key: one call on the Agent per request,
-//! keep-alives while it waits, and the answer written back.
+//! keep-alives while it waits, and the answer written back. [`uhid`] reads the reports a browser
+//! wrote to a key from the key's `/dev/uhid` file and writes the answers back, and [`runner`] runs
+//! one key's [`requests`] against that file and the Agent, ticking it every 100 milliseconds.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +35,8 @@ pub mod bus;
 pub mod ctap2;
 pub mod ctaphid;
 pub mod requests;
+pub mod runner;
+pub mod uhid;
 
 use std::collections::BTreeMap;
 use std::fmt;
