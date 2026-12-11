@@ -22,8 +22,8 @@
 
 use futures_lite::StreamExt;
 use linuxhello_dbus::{
-    AuthMethod, PromptId, PromptReason, PromptResult, AGENT_BUS_NAME, AGENT_INTERFACE,
-    AGENT_OBJECT_PATH, CAPABILITIES, INTERFACE_VERSION,
+    ctap_status, AuthMethod, PromptId, PromptReason, PromptResult, AGENT_BUS_NAME, AGENT_INTERFACE,
+    AGENT_OBJECT_PATH, CAPABILITIES, INTERFACE_VERSION, SIGNAL_CTAP_STATUS,
 };
 use std::time::Instant;
 
@@ -48,8 +48,11 @@ use crate::pinsocket::{PinSocket, PinTarget};
 use crate::policy::schema::parse_layer;
 use crate::policy::user_store::{UserPolicyStore, MAX_POLICY_BYTES};
 use crate::state::{Config, Outcome, Update};
+use crate::vkey::KeyHolders;
+use ctap::{admit, check_params, Command, CtapBackend, Fields, NoProvider, Pending};
 
 pub mod credentials;
+pub mod ctap;
 pub mod logind;
 pub mod polkit;
 
@@ -138,6 +141,16 @@ pub struct AgentService {
     /// The callers' credentials, asked of the bus once per connection and dropped when it leaves
     /// (`credentials_are_looked_up_once_per_connection`, R-20, #362).
     callers: CallerCache,
+    /// The uid of the account `linuxhello-ctap`, the only caller of the `Ctap*` members
+    /// (ADR-0033, decision 2); without it every `Ctap*` call is `Denied`.
+    ctap_account: Option<u32>,
+    /// Which users' keys the Agent holds now (ADR-0033, decision 3); without it every `Ctap*`
+    /// request is `Denied`.
+    key_holders: Option<Arc<dyn KeyHolders>>,
+    /// What answers an admitted CTAP2 request.
+    ctap_backend: Arc<dyn CtapBackend>,
+    /// The CTAP2 requests in flight, one per key.
+    ctap_pending: Pending,
 }
 
 /// The management of enrolled fingers for the settings page (ADR-0027, point 2).
@@ -184,7 +197,61 @@ impl AgentService {
             polkit: None,
             session_probe: None,
             callers: CallerCache::new(),
+            ctap_account: None,
+            key_holders: None,
+            ctap_backend: Arc::new(NoProvider),
+            ctap_pending: Pending::default(),
         }
+    }
+
+    /// Refuses a `Ctap*` call unless the caller is the helper's account and the Agent holds the
+    /// key of `uid` (ADR-0033, decisions 2 and 3).
+    fn admit_ctap(&self, caller: &Caller, uid: u32) -> Result<(), AgentError> {
+        admit(
+            caller.uid,
+            self.ctap_account,
+            uid,
+            self.key_holders.as_deref(),
+        )
+        .map_err(to_bus)
+    }
+
+    /// Serves one CTAP2 request that waits for the user: admits it, checks its fields, and runs it
+    /// off the bus thread until it is answered, cancelled or out of time (ADR-0033, decisions 2 to
+    /// 6). `CtapStatus` goes to the caller alone when the back end says the request waits.
+    async fn ctap_request(
+        &self,
+        command: Command,
+        uid: u32,
+        request: u32,
+        params: Fields,
+        sender: Option<UniqueName<'static>>,
+        connection: &Connection,
+    ) -> Result<ctap::Answer, AgentError> {
+        let caller = caller_of(connection, sender.as_ref(), &self.callers).await;
+        self.admit_ctap(&caller, uid)?;
+        check_params(command, &params).map_err(to_bus)?;
+        let backend = Arc::clone(&self.ctap_backend);
+        let pending = self.ctap_pending.clone();
+        let connection = connection.clone();
+        let peer = sender.map(|name| name.to_string());
+        off_thread_counted(&CTAP_REQUESTS, move || {
+            pending.run(uid, request, move |cancel| {
+                let waiting = || {
+                    let _ = futures_lite::future::block_on(connection.emit_signal(
+                        peer.as_deref(),
+                        AGENT_OBJECT_PATH,
+                        AGENT_INTERFACE,
+                        SIGNAL_CTAP_STATUS,
+                        &(request, ctap_status::WAITS_FOR_USER),
+                    ));
+                };
+                backend.answer(command, uid, &params, cancel, &waiting)
+            })
+        })
+        .await
+        .ok_or_else(|| to_bus(ApiError::Unavailable))?
+        .map_err(to_bus)
     }
 
     /// The fingerprint management and the account name of `caller`, for the finger calls.
@@ -279,6 +346,10 @@ impl AgentService {
             polkit: None,
             session_probe: None,
             callers: CallerCache::new(),
+            ctap_account: None,
+            key_holders: None,
+            ctap_backend: Arc::new(NoProvider),
+            ctap_pending: Pending::default(),
         }
     }
 
@@ -479,6 +550,12 @@ pub struct Extras {
     pub key_probe: Option<Arc<dyn KeyProbe>>,
     /// Makes the methods an authentication runs; none by default.
     pub methods: Option<MethodFactory>,
+    /// The uid of the account `linuxhello-ctap`; without it every `Ctap*` call is `Denied`.
+    pub ctap_account: Option<u32>,
+    /// Which users' keys the Agent holds; without it every `Ctap*` request is `Denied`.
+    pub key_holders: Option<Arc<dyn KeyHolders>>,
+    /// What answers an admitted CTAP2 request; [`ctap::NoProvider`] by default.
+    pub ctap_backend: Option<Arc<dyn CtapBackend>>,
     /// What `ListFingerprints` and `DeleteFingerprint` use; without it they are `Unavailable`.
     pub fingerprints: Option<Fingerprints>,
     /// What the face calls use; without it they are `Unavailable`.
@@ -529,6 +606,11 @@ pub async fn serve_with_extras(
     service.polkit = extras.polkit;
     service.session_probe = extras.session_probe;
     service.pin_verifier = extras.pin_verifier;
+    service.ctap_account = extras.ctap_account;
+    service.key_holders = extras.key_holders;
+    if let Some(backend) = extras.ctap_backend {
+        service.ctap_backend = backend;
+    }
     service.api = rebuilt(service.api, |api| api.with_key_probe(extras.key_probe));
     if let Some(methods) = extras.methods {
         service.methods = methods;
@@ -657,6 +739,10 @@ async fn watch_departures(connection: &Connection, callers: CallerCache) -> zbus
 /// How many [`off_thread`] calls may run at once. A user who sends many status calls while the TPM
 /// provider is slow gets "nobody can tell" for the rest, not a thread each.
 const MAX_PROBES: usize = 4;
+
+/// How many CTAP2 requests run at once: one per key, counted apart from [`PROBES`] so that a
+/// request that waits for the user does not hold up a status call.
+static CTAP_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many [`off_thread`] calls are running.
 static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -935,6 +1021,81 @@ impl AgentService {
             reply.reason,
             reply.retry_after,
         ))
+    }
+
+    /// The options the key of `uid` offers now, for a browser's `authenticatorGetInfo`
+    /// (ADR-0033). Only the helper's account may ask, and only for a key the Agent holds.
+    async fn ctap_get_info(
+        &self,
+        uid: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Fields, AgentError> {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        self.admit_ctap(&caller, uid)?;
+        Ok(self.ctap_backend.get_info(uid))
+    }
+
+    /// Creates a passkey for a browser's `authenticatorMakeCredential` (ADR-0033): the CTAP2
+    /// status byte and the answer's fields.
+    async fn ctap_make_credential(
+        &self,
+        uid: u32,
+        request: u32,
+        params: Fields,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<ctap::Answer, AgentError> {
+        let sender = header.sender().map(|name| name.to_owned());
+        self.ctap_request(
+            Command::MakeCredential,
+            uid,
+            request,
+            params,
+            sender,
+            connection,
+        )
+        .await
+    }
+
+    /// Signs in with a passkey for a browser's `authenticatorGetAssertion` (ADR-0033): the CTAP2
+    /// status byte and the answer's fields.
+    async fn ctap_get_assertion(
+        &self,
+        uid: u32,
+        request: u32,
+        params: Fields,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<ctap::Answer, AgentError> {
+        let sender = header.sender().map(|name| name.to_owned());
+        self.ctap_request(
+            Command::GetAssertion,
+            uid,
+            request,
+            params,
+            sender,
+            connection,
+        )
+        .await
+    }
+
+    /// Ends the pending request `request` of the key of `uid`: the browser cancelled it, and the
+    /// pending call answers `0x2D` (ADR-0033, decision 6). Only the helper's account may cancel; a
+    /// request that is not pending changes nothing.
+    async fn ctap_cancel(
+        &self,
+        uid: u32,
+        request: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        if caller.uid.is_none() || caller.uid != self.ctap_account {
+            return Err(to_bus(ApiError::Denied));
+        }
+        self.ctap_pending.cancel(uid, request);
+        Ok(())
     }
 
     /// Returns the version of the interface and the names of the optional members this Agent
