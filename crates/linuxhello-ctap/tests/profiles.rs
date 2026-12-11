@@ -201,8 +201,31 @@ fn the_profile_grants_the_system_bus_for_its_own_name_only() {
             "dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus \
              member={Hello,RequestName,ReleaseName,AddMatch,RemoveMatch,GetNameOwner} \
              peer=(name=org.freedesktop.DBus),",
+            AGENT_SEND,
+            AGENT_RECEIVE,
         ]
     );
+}
+
+/// The helper's rule for calling the Agent (#576).
+const AGENT_SEND: &str = "dbus send bus=system path=/io/github/LinuxHello/Agent1 \
+     interface=io.github.LinuxHello.Agent1 \
+     member={CtapGetInfo,CtapMakeCredential,CtapGetAssertion,CtapCancel} \
+     peer=(name=io.github.LinuxHello.Agent1 label=linuxhello-agent),";
+/// The helper's rule for the Agent's `CtapStatus` signal (#576).
+const AGENT_RECEIVE: &str = "dbus receive bus=system path=/io/github/LinuxHello/Agent1 \
+     interface=io.github.LinuxHello.Agent1 member=CtapStatus \
+     peer=(label=linuxhello-agent),";
+
+/// The helper calls the Agent's four `Ctap` members and receives its `CtapStatus`, only from the
+/// Agent's profile; no other rule names the Agent (ADR-0033, #576).
+#[test]
+fn the_profile_lets_the_helper_call_the_agents_ctap_members_and_nothing_else() {
+    let naming: Vec<String> = statements()
+        .into_iter()
+        .filter(|s| s.contains("Agent1"))
+        .collect();
+    assert_eq!(naming, [AGENT_SEND, AGENT_RECEIVE]);
 }
 
 #[test]

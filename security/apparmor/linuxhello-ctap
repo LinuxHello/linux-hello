@@ -1,9 +1,10 @@
 # AppArmor profile of the Linux Hello uhid helper, which creates each user's virtual security key
 # through /dev/uhid (ADR-0030, spike 0121). Install as /etc/apparmor.d/linuxhello-ctap and load in
 # enforce mode; the systemd unit refuses to start otherwise (AGENTS.md invariant 3). It grants
-# /dev/uhid, the system bus for its interface io.github.LinuxHello.Ctap1 (#555), /etc/passwd and what
-# every Rust program here needs to start. It grants no network but the system bus's unix socket, no
-# capability, no ptrace, no TPM and no access to home directories or to the Agent's state.
+# /dev/uhid, the system bus for its interface io.github.LinuxHello.Ctap1 (#555) and for the Agent's
+# Ctap members (#576), /etc/passwd and what every Rust program here needs to start. It grants no
+# network but the system bus's unix socket, no capability, no ptrace, no TPM and no access to home
+# directories or to the Agent's state.
 abi <abi/4.0>,
 
 include <tunables/global>
@@ -33,6 +34,16 @@ profile linuxhello-ctap /usr/libexec/linuxhello/linuxhello-ctap flags=(attach_di
   dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus
        member={Hello,RequestName,ReleaseName,AddMatch,RemoveMatch,GetNameOwner}
        peer=(name=org.freedesktop.DBus),
+  # The Agent, for the browser's requests (ADR-0033, #576): the four Ctap calls, answered only by
+  # the Agent's profile, and the Agent's CtapStatus signal, received only from that profile. The
+  # helper also checks that a CtapStatus comes from the current owner of the Agent's name.
+  dbus send bus=system path=/io/github/LinuxHello/Agent1
+       interface=io.github.LinuxHello.Agent1
+       member={CtapGetInfo,CtapMakeCredential,CtapGetAssertion,CtapCancel}
+       peer=(name=io.github.LinuxHello.Agent1 label=linuxhello-agent),
+  dbus receive bus=system path=/io/github/LinuxHello/Agent1
+       interface=io.github.LinuxHello.Agent1 member=CtapStatus
+       peer=(label=linuxhello-agent),
 
   # The helper names a uid's user from /etc/passwd before it creates a key, and refuses a uid that
   # names no user (#543).

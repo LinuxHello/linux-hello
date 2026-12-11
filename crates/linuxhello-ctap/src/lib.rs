@@ -29,10 +29,12 @@
 //! wrote to a key from the key's `/dev/uhid` file and writes the answers back, and [`runner`] runs
 //! one key's [`requests`] against that file and the Agent, ticking it every 100 milliseconds.
 //! [`Keys::with_runners`] starts that runner for each key it creates and stops it when the key is
-//! removed (#578); [`Keys::new`] starts none.
+//! removed (#578); [`Keys::new`] starts none. [`agent`] makes the runners' calls on the Agent over
+//! the system bus (#576).
 
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod bus;
 pub mod ctap2;
 pub mod ctaphid;
