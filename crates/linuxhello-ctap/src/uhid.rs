@@ -7,11 +7,16 @@
 //! fixed-size records, `struct uhid_event` of `include/uapi/linux/uhid.h`. Each starts with a
 //! 4-byte type. When a browser writes a 64-byte report to the key, the helper reads a
 //! `UHID_OUTPUT` record carrying it; to answer, the helper writes a `UHID_INPUT2` record. This
-//! module reads the one and writes the other, as spike 0094 did. Anything else the kernel sends
-//! (start, stop, open, close) changes nothing here, and a record of the wrong shape is dropped.
+//! module reads the one and writes the other, as spike 0094 did. It also reads `UHID_STOP`, which
+//! the kernel queues when the device goes away after `UHID_DESTROY` (#578): the key's reader ends
+//! on it. Anything else the kernel sends (start, open, close) changes nothing here, and a record
+//! of the wrong shape is dropped. `UHID_CLOSE` in particular is no end: the kernel sends it each
+//! time the last program that had the key's hidraw node open closes it, while the key stays.
 
 use crate::ctaphid::REPORT_LEN;
 
+/// `UHID_STOP` in `enum uhid_event_type`.
+const UHID_STOP: u32 = 3;
 /// `UHID_OUTPUT` in `enum uhid_event_type`.
 const UHID_OUTPUT: u32 = 6;
 /// `UHID_INPUT2` in `enum uhid_event_type`.
@@ -33,17 +38,22 @@ pub const READ_LEN: usize = 4380;
 pub enum Event {
     /// A 64-byte report the browser wrote.
     Output([u8; REPORT_LEN]),
+    /// `UHID_STOP`: the device is going away; nothing more comes that matters.
+    Stop,
     /// Anything else, or a record of the wrong shape: nothing to do.
     Other,
 }
 
-/// Reads one record. A report of 65 bytes that starts with report id 0, as hidraw passes it,
+/// Reads one record. `UHID_STOP` is [`Event::Stop`], whatever follows its type. A report of 65 bytes that starts with report id 0, as hidraw passes it,
 /// loses that byte; one of 64 bytes is taken as is; anything else is [`Event::Other`].
 #[must_use]
 pub fn parse(event: &[u8]) -> Event {
     let Some(kind) = event.get(..4) else {
         return Event::Other;
     };
+    if kind == UHID_STOP.to_le_bytes() {
+        return Event::Stop;
+    }
     if kind != UHID_OUTPUT.to_le_bytes() {
         return Event::Other;
     }

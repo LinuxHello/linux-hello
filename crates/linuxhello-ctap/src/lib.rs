@@ -28,6 +28,8 @@
 //! keep-alives while it waits, and the answer written back. [`uhid`] reads the reports a browser
 //! wrote to a key from the key's `/dev/uhid` file and writes the answers back, and [`runner`] runs
 //! one key's [`requests`] against that file and the Agent, ticking it every 100 milliseconds.
+//! [`Keys::with_runners`] starts that runner for each key it creates and stops it when the key is
+//! removed (#578); [`Keys::new`] starts none.
 
 #![forbid(unsafe_code)]
 
@@ -41,7 +43,13 @@ pub mod uhid;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+
+use crate::requests::RequestNumbers;
+use crate::runner::{Agent, Input};
 
 /// `UHID_CREATE2` in `enum uhid_event_type` of `include/uapi/linux/uhid.h`.
 const UHID_CREATE2: u32 = 11;
@@ -148,6 +156,28 @@ pub trait Uhid {
     fn open(&self) -> io::Result<Self::Device>;
 }
 
+/// A key's file that can be read on one thread and written on another.
+pub trait Split {
+    /// The half a key's reader blocks on.
+    type Reader: Read + Send + 'static;
+    /// The half a key's runner writes its answers to.
+    type Writer: Write + Send + 'static;
+    /// Two more handles on the same open file.
+    ///
+    /// # Errors
+    ///
+    /// Any error from making them, such as running out of file descriptors.
+    fn split(&self) -> io::Result<(Self::Reader, Self::Writer)>;
+}
+
+impl Split for File {
+    type Reader = File;
+    type Writer = File;
+    fn split(&self) -> io::Result<(File, File)> {
+        Ok((self.try_clone()?, self.try_clone()?))
+    }
+}
+
 /// The real `/dev/uhid`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DevUhid;
@@ -182,7 +212,8 @@ pub enum Removed {
 pub enum Error {
     /// `/dev/uhid` could not be opened.
     Open(io::Error),
-    /// The `UHID_CREATE2` event could not be written; the file was closed again.
+    /// The `UHID_CREATE2` event could not be written, or the key's runner could not be started;
+    /// the key was removed and the file closed again.
     Write(io::Error),
 }
 
@@ -203,13 +234,26 @@ impl std::error::Error for Error {
     }
 }
 
+/// Starts the runner of a new key on its file and returns the sender of the runner's input.
+type Start<D> = Box<dyn Fn(u32, &D) -> io::Result<Sender<Input>> + Send>;
+
+/// One key: its open file and, with runners, the sender of its runner's input.
+struct Key<D> {
+    /// The file that created the key.
+    device: D,
+    /// The runner's input; `None` for a set made with [`Keys::new`].
+    runner: Option<Sender<Input>>,
+}
+
 /// The security keys that exist now: at most one per uid, each with its own open file.
-/// Dropping the set closes every file, which removes every key.
+/// Dropping the set removes every key, as [`Keys::remove`] does.
 pub struct Keys<U: Uhid> {
     /// Opens a new file for each key.
     uhid: U,
-    /// The open file of each uid that has a key.
-    open: BTreeMap<u32, U::Device>,
+    /// Each uid that has a key.
+    open: BTreeMap<u32, Key<U::Device>>,
+    /// Starts a key's runner; `None` for a set made with [`Keys::new`].
+    start: Option<Start<U::Device>>,
 }
 
 impl<U: Uhid> Keys<U> {
@@ -219,6 +263,7 @@ impl<U: Uhid> Keys<U> {
         Self {
             uhid,
             open: BTreeMap::new(),
+            start: None,
         }
     }
 
@@ -236,19 +281,48 @@ impl<U: Uhid> Keys<U> {
         device
             .write_all(&create2_event(uid))
             .map_err(Error::Write)?;
-        self.open.insert(uid, device);
+        let runner = match &self.start {
+            None => None,
+            Some(start) => match start(uid, &device) {
+                Ok(to) => Some(to),
+                Err(e) => {
+                    // Fail closed: no key stays without a runner to answer for it.
+                    destroy(device);
+                    return Err(Error::Write(e));
+                }
+            },
+        };
+        self.open.insert(uid, Key { device, runner });
         Ok(Created::New)
     }
 
-    /// Removes the key of `uid`, if it has one.
+    /// Removes the key of `uid`, if it has one. Its runner, if any, is told to stop first; its
+    /// reader ends on the `UHID_STOP` that the removal makes the kernel send.
     pub fn remove(&mut self, uid: u32) -> Removed {
-        let Some(mut device) = self.open.remove(&uid) else {
+        let Some(Key { device, runner }) = self.open.remove(&uid) else {
             return Removed::NotThere;
         };
-        // Best effort: closing the file below removes the key even if this write fails.
-        let _ = device.write_all(&destroy_event());
-        drop(device);
+        if let Some(to) = runner {
+            // The runner may have ended already, after a failed write.
+            let _ = to.send(Input::Stop);
+        }
+        destroy(device);
         Removed::Gone
+    }
+
+    /// Passes the Agent's `CtapStatus(request, status)` to every runner. Request numbers are
+    /// unique across keys (#577), and a runner ignores a number it has not in flight, so only the
+    /// key that owns the request acts on it.
+    pub fn status(&self, request: u32, status: u8) {
+        for to in self.open.values().filter_map(|key| key.runner.as_ref()) {
+            let _ = to.send(Input::Status { request, status });
+        }
+    }
+
+    /// The sender of the runner of `uid`, for tests.
+    #[cfg(test)]
+    fn runner(&self, uid: u32) -> Option<Sender<Input>> {
+        self.open.get(&uid).and_then(|key| key.runner.clone())
     }
 
     /// The uids that have a key, in ascending order.
@@ -256,6 +330,57 @@ impl<U: Uhid> Keys<U> {
     pub fn uids(&self) -> Vec<u32> {
         self.open.keys().copied().collect()
     }
+}
+
+impl<U: Uhid> Keys<U>
+where
+    U::Device: Split + 'static,
+{
+    /// An empty set that opens files through `uhid` and starts a runner for each key it creates
+    /// (#578): a reader thread ([`runner::read_events`]) and a runner thread
+    /// ([`runner::run_key`]) on the key's file, which call `agent` and take their request numbers
+    /// from `numbers`.
+    #[must_use]
+    pub fn with_runners<A: Agent>(uhid: U, agent: Arc<A>, numbers: Arc<RequestNumbers>) -> Self {
+        let start = move |uid: u32, device: &U::Device| -> io::Result<Sender<Input>> {
+            let (reader, writer) = device.split()?;
+            let (to, inputs) = mpsc::channel();
+            let from_file = to.clone();
+            // The reader first: if the runner cannot start, the caller removes the key, and the
+            // reader ends on the kernel's UHID_STOP.
+            thread::Builder::new()
+                .name(format!("ctap-read-{uid}"))
+                .spawn(move || runner::read_events(reader, from_file))?;
+            let me = to.clone();
+            let agent = Arc::clone(&agent);
+            let numbers = Arc::clone(&numbers);
+            thread::Builder::new()
+                .name(format!("ctap-key-{uid}"))
+                .spawn(move || runner::run_key(uid, writer, agent, numbers, inputs, me))?;
+            Ok(to)
+        };
+        Self {
+            uhid,
+            open: BTreeMap::new(),
+            start: Some(Box::new(start)),
+        }
+    }
+}
+
+impl<U: Uhid> Drop for Keys<U> {
+    fn drop(&mut self) {
+        for uid in self.uids() {
+            self.remove(uid);
+        }
+    }
+}
+
+/// Writes `UHID_DESTROY` to `device` and closes it. Best effort: closing the last handle on the
+/// file removes the key even if the write fails. With a runner, the reader and the runner hold
+/// handles of their own, so the write is what removes the key at once.
+fn destroy<D: Write>(mut device: D) {
+    let _ = device.write_all(&destroy_event());
+    drop(device);
 }
 
 #[cfg(test)]

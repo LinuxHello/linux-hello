@@ -25,7 +25,7 @@ const CID: u32 = 1;
 
 /// One call the fake Agent got.
 #[derive(Debug, Clone, PartialEq)]
-enum Call {
+pub(crate) enum Call {
     GetInfo(u32),
     MakeCredential(u32, u32),
     GetAssertion(u32, u32),
@@ -34,14 +34,14 @@ enum Call {
 
 /// A fake Agent: records its calls, answers get-info with an empty map or a refusal, and holds a
 /// get-assertion until `release` is sent.
-struct Fake {
+pub(crate) struct Fake {
     calls: Mutex<Vec<Call>>,
     refuse: bool,
     release: Mutex<Option<Receiver<()>>>,
 }
 
 impl Fake {
-    fn new(refuse: bool) -> (Arc<Self>, Sender<()>) {
+    pub(crate) fn new(refuse: bool) -> (Arc<Self>, Sender<()>) {
         let (release, wait) = mpsc::channel();
         let fake = Arc::new(Self {
             calls: Mutex::new(Vec::new()),
@@ -51,7 +51,7 @@ impl Fake {
         (fake, release)
     }
 
-    fn calls(&self) -> Vec<Call> {
+    pub(crate) fn calls(&self) -> Vec<Call> {
         self.calls.lock().expect("lock").clone()
     }
 }
@@ -146,7 +146,7 @@ impl Device {
 }
 
 /// A `UHID_OUTPUT` record carrying `report`, as hidraw passes it: report id 0 first.
-fn output(report: &[u8; REPORT_LEN]) -> Vec<u8> {
+pub(crate) fn output(report: &[u8; REPORT_LEN]) -> Vec<u8> {
     let mut e = vec![0u8; uhid::READ_LEN];
     e[..4].copy_from_slice(&6u32.to_le_bytes());
     e[5..5 + REPORT_LEN].copy_from_slice(report);
@@ -191,7 +191,7 @@ fn send(running: &Running, cid: u32, cmd: u8, data: &[u8]) {
 }
 
 /// Waits up to two seconds for `done`.
-fn wait_for(done: impl Fn() -> bool) {
+pub(crate) fn wait_for(done: impl Fn() -> bool) {
     let until = Instant::now() + Duration::from_secs(2);
     while !done() {
         assert!(Instant::now() < until, "timed out");
@@ -200,7 +200,7 @@ fn wait_for(done: impl Fn() -> bool) {
 }
 
 /// A CTAP2 getAssertion message.
-fn get_assertion() -> Vec<u8> {
+pub(crate) fn get_assertion() -> Vec<u8> {
     let body = C::Map(vec![
         (C::from(1), C::Text("example.com".into())),
         (C::from(2), C::Bytes(vec![1; 32])),
@@ -378,4 +378,61 @@ fn two_runners_sharing_numbers_call_the_agent_with_different_numbers() {
     release.send(()).expect("fake waits");
     stop(first);
     stop(second);
+}
+
+/// A `UHID_STOP` record (type 3), as the kernel queues it when the device goes away.
+pub(crate) fn stop_record() -> Vec<u8> {
+    let mut e = vec![0u8; uhid::READ_LEN];
+    e[..4].copy_from_slice(&3u32.to_le_bytes());
+    e
+}
+
+#[test]
+fn a_stop_event_parses_as_stop_and_a_close_does_not() {
+    assert_eq!(uhid::parse(&stop_record()), Event::Stop);
+    assert_eq!(uhid::parse(&3u32.to_le_bytes()), Event::Stop);
+    // UHID_CLOSE (5) comes each time the last reader of the hidraw node closes it, while the
+    // key stays: it must not end the reader.
+    let mut close = vec![0u8; uhid::READ_LEN];
+    close[..4].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(uhid::parse(&close), Event::Other);
+}
+
+#[test]
+fn the_reader_ends_on_a_stop_event() {
+    /// A device that returns one record per read and fails the test if read past the stop.
+    struct Records(Vec<Vec<u8>>);
+    impl Read for Records {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.0.is_empty(), "read after the stop event");
+            let record = self.0.remove(0);
+            buf[..record.len()].copy_from_slice(&record);
+            Ok(record.len())
+        }
+    }
+    let first = output(&[1; REPORT_LEN]);
+    let (to, from) = mpsc::channel();
+    read_events(Records(vec![first.clone(), stop_record()]), to.clone());
+    drop(to);
+    let got: Vec<Vec<u8>> = from
+        .iter()
+        .map(|input| match input {
+            Input::Event(bytes) => bytes,
+            other => panic!("not an event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, vec![first]);
+}
+
+#[test]
+fn the_runner_ignores_a_stop_event_and_keeps_answering() {
+    let (agent, _release) = Fake::new(false);
+    let running = start(Arc::clone(&agent));
+    running
+        .to
+        .send(Input::Event(stop_record()))
+        .expect("runner is up");
+    send(&running, CID, CBOR, &[GET_INFO]);
+    wait_for(|| agent.calls() == vec![Call::GetInfo(UID)]);
+    stop(running);
 }
