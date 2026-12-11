@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{call, connect, is_error, my_uid, next_within, run, signals, Daemon};
 use linuxhello_agent::api::ApiError;
-use linuxhello_agent::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields};
+use linuxhello_agent::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields, Pending};
 use linuxhello_agent::bus::{serve_with_extras, Extras};
 use linuxhello_agent::state::Config;
 use linuxhello_agent::vkey::KeyHolders;
@@ -70,6 +70,18 @@ async fn serve(
     held: Vec<u32>,
     backend: Option<Arc<dyn CtapBackend>>,
 ) -> Connection {
+    serve_sharing(daemon, account, held, backend, None).await
+}
+
+/// As [`serve`], with the requests in flight shared with the test, as `main.rs` shares them with
+/// the virtual key manager (#570).
+async fn serve_sharing(
+    daemon: &Daemon,
+    account: Option<u32>,
+    held: Vec<u32>,
+    backend: Option<Arc<dyn CtapBackend>>,
+    pending: Option<Pending>,
+) -> Connection {
     serve_with_extras(
         Builder::address(daemon.address.as_str()),
         Config::new(vec![]),
@@ -78,6 +90,7 @@ async fn serve(
             ctap_account: account,
             key_holders: Some(Arc::new(Holds(held))),
             ctap_backend: backend,
+            ctap_pending: pending,
             ..Extras::default()
         },
     )
@@ -230,6 +243,41 @@ fn a_cancelled_ctap_request_ends_its_prompt() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(backend.cancelled.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_removed_keys_pending_request_ends_with_0x2d() {
+    let daemon = Daemon::start();
+    let backend = Arc::new(Waits::default());
+    let pending = Pending::default();
+    run(async {
+        let _service = serve_sharing(
+            &daemon,
+            Some(my_uid()),
+            vec![1000],
+            Some(Arc::clone(&backend) as Arc<dyn CtapBackend>),
+            Some(pending.clone()),
+        )
+        .await;
+        let helper = connect(&daemon).await;
+        let mut status = signals(&helper, "CtapStatus").await;
+        let body = (1000_u32, 7_u32, assertion(32));
+        let call = call(&helper, "CtapGetAssertion", &body);
+        let remove = async {
+            next_within(&mut status, 5000)
+                .await
+                .expect("CtapStatus: the request waits for the user");
+            // What the virtual key manager does before it calls RemoveKey (ADR-0033, decision 6).
+            pending.end_key(1000);
+        };
+        let (reply, ()) = futures_lite::future::zip(call, remove).await;
+        let (answer, _): (u8, Fields) = reply
+            .expect("the pending call answers")
+            .body()
+            .deserialize()
+            .expect("the answer");
+        assert_eq!(answer, ctap_status::KEEPALIVE_CANCEL);
+    });
 }
 
 #[test]

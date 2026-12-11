@@ -369,6 +369,15 @@ impl Pending {
         }
     }
 
+    /// Ends whatever request the key of `uid` has in flight: its call answers `0x2D`. The virtual
+    /// key manager calls it before it removes the key (ADR-0033, decision 6); a key without a
+    /// request changes nothing.
+    pub fn end_key(&self, uid: u32) {
+        if let Some((_, cancel)) = self.lock().get(&uid) {
+            cancel.fire();
+        }
+    }
+
     /// Cancels request `request` of `uid`; a request that is not in flight changes nothing.
     pub fn cancel(&self, uid: u32, request: u32) {
         if let Some((number, cancel)) = self.lock().get(&uid) {
@@ -684,6 +693,36 @@ mod tests {
                 .answer(Command::MakeCredential, 1000, &creation(), &cancel, &|| {})
                 .map(|(status, _)| status),
             Err(ApiError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn ending_a_key_ends_its_request_with_0x2d() {
+        let pending = Pending::with_limit(Duration::from_secs(5));
+        // A key without a request: nothing happens.
+        pending.end_key(1000);
+        let mut running = Vec::new();
+        for uid in [1000_u32, 1001] {
+            let (started, wait) = mpsc::channel();
+            let mine = pending.clone();
+            running.push(std::thread::spawn(move || {
+                mine.run(uid, 7, move |cancel| {
+                    started.send(()).unwrap();
+                    let _ = cancel.wait(Duration::from_millis(400));
+                    Ok((ctap_status::OK, Fields::new()))
+                })
+            }));
+            wait.recv().unwrap();
+        }
+        pending.end_key(1000);
+        let mut answers = running
+            .into_iter()
+            .map(|thread| thread.join().unwrap().map(|(status, _)| status));
+        assert_eq!(answers.next(), Some(Ok(ctap_status::KEEPALIVE_CANCEL)));
+        assert_eq!(
+            answers.next(),
+            Some(Ok(ctap_status::OK)),
+            "another user's request runs on"
         );
     }
 }

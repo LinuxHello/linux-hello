@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
 use linuxhello_agent::audit::Audit;
+use linuxhello_agent::bus::ctap::Pending;
 use linuxhello_agent::bus::logind::{
     watch, watch_sessions, LogindFront, LogindProbe, LogindSessions,
 };
@@ -39,8 +40,9 @@ use linuxhello_agent::policy::load;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::{prompt_hosts_from, Config};
 use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
-use linuxhello_agent::vkey::{CtapHelper, VirtualKeys};
+use linuxhello_agent::vkey::{CtapHelper, HeldKeys, VirtualKeys};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
+use linuxhello_dbus::CTAP_ACCOUNT;
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
 
@@ -194,9 +196,13 @@ fn close_unlock_windows(closer: Arc<dyn Closer>) {
 /// It creates no key before its first complete reading of logind (decision 4). When the system bus
 /// closes it removes every key it asked for, because it can no longer follow logind (fail closed),
 /// and listens again after [`LOGIND_RETRY`]; the same set of keys lives across the retries.
-fn follow_virtual_keys() {
+/// Before it removes a key it ends that key's CTAP2 request in `pending` (ADR-0033, decision 6;
+/// #570). Returns the keys it holds, which the `Ctap*` members serve requests for.
+fn follow_virtual_keys(pending: Pending) -> HeldKeys {
+    let mut keys = VirtualKeys::new(CtapHelper::system());
+    keys.on_removal(Box::new(move |uid| pending.end_key(uid)));
+    let holders = keys.holders();
     std::thread::spawn(move || {
-        let mut keys = VirtualKeys::new(CtapHelper::system());
         let front = LogindFront::system();
         loop {
             let watched = futures_lite::future::block_on(watch_sessions(None, || {
@@ -209,6 +215,19 @@ fn follow_virtual_keys() {
             std::thread::sleep(LOGIND_RETRY);
         }
     });
+    holders
+}
+
+/// The uid of the uhid helper's account `linuxhello-ctap`, the only caller the `Ctap*` members
+/// serve (ADR-0033, decision 2), read once from `/etc/passwd`. A missing account, or one that is
+/// root, leaves it unknown, and every `Ctap*` call is then `Denied` (fail closed).
+fn ctap_account() -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let (accounts, problems) = prompt_hosts_from(Some(CTAP_ACCOUNT), &passwd);
+    for problem in problems {
+        eprintln!("linuxhello-agent: the security key helper's account: {problem}");
+    }
+    accounts.first().copied()
 }
 
 /// The file that keeps the PIN lockout records across a restart, in the state directory.
@@ -319,7 +338,8 @@ async fn run() -> zbus::Result<()> {
     }
     let tpm = Arc::new(tpm);
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
-    follow_virtual_keys();
+    let ctap_pending = Pending::default();
+    let key_holders = follow_virtual_keys(ctap_pending.clone());
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
     let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));
@@ -368,11 +388,13 @@ async fn run() -> zbus::Result<()> {
         // The PIN that `SetUserPolicy` asks before it stores a layer (ADR-0018, amendment of
         // 2026-12-06).
         pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
-        // The CTAP2 members (ADR-0033, #558) refuse every call until #570 passes the helper's
-        // account and the held keys (fail closed).
-        ctap_account: None,
-        key_holders: None,
+        // The CTAP2 members (ADR-0033, #558, #570): only the helper's account, only for a key the
+        // virtual key manager holds; a removed key's request ends first. No provider is wired
+        // yet, so an admitted request finds no passkey and cannot create one.
+        ctap_account: ctap_account(),
+        key_holders: Some(Arc::new(key_holders)),
         ctap_backend: None,
+        ctap_pending: Some(ctap_pending),
     };
     let connection = serve_with_extras(
         Builder::system(),

@@ -201,6 +201,8 @@ pub struct VirtualKeys<H> {
     /// The users whose key the Agent serves CTAP2 requests for, shared with the bus (ADR-0033,
     /// decision 3).
     holders: HeldKeys,
+    /// Ends a key's pending CTAP2 requests before the key is removed (ADR-0033, decision 6).
+    ends: Option<Box<dyn Fn(u32) + Send>>,
 }
 
 /// Whether the Agent holds a user's virtual key, as the CTAP2 members of `Agent1` ask it
@@ -241,7 +243,14 @@ impl<H: KeyHelper> VirtualKeys<H> {
             held: BTreeSet::new(),
             read: false,
             holders: HeldKeys::default(),
+            ends: None,
         }
+    }
+
+    /// Calls `end` with each uid whose key is about to be removed, before the call to the helper,
+    /// so that the key's pending request answers `0x2D` first (ADR-0033, decision 6).
+    pub fn on_removal(&mut self, end: Box<dyn Fn(u32) + Send>) {
+        self.ends = Some(end);
     }
 
     /// The view of the keys that the bus serves requests for; it follows every reading.
@@ -295,6 +304,9 @@ impl<H: KeyHelper> VirtualKeys<H> {
     /// Removes the key of each of `uids`; one whose removal fails is held, to be removed again.
     fn remove_all(&mut self, uids: BTreeSet<u32>) {
         for uid in uids {
+            if let Some(end) = &self.ends {
+                end(uid);
+            }
             if self.helper.remove_key(uid).is_ok() {
                 self.held.remove(&uid);
             } else {
@@ -314,6 +326,8 @@ mod tests {
     enum Call {
         Create(u32),
         Remove(u32),
+        /// The removal hook ended the key's pending requests.
+        End(u32),
     }
 
     /// A helper that records its calls and fails the ones it is told to.
@@ -326,6 +340,11 @@ mod tests {
     impl Fake {
         fn calls(&self) -> Vec<Call> {
             std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+        /// A removal hook that records into the same log as the helper's calls.
+        fn ender(&self) -> Box<dyn Fn(u32) + Send> {
+            let calls = Arc::clone(&self.calls);
+            Box::new(move |uid| calls.lock().unwrap().push(Call::End(uid)))
         }
         fn fail(&self, uid: u32, fail: bool) {
             let mut failing = self.failing.lock().unwrap();
@@ -552,6 +571,34 @@ mod tests {
         );
         // Later readings remove only what this Agent holds.
         keys.refresh(Some(vec![back(1000), front(1001), back(1002)]));
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn a_removed_keys_requests_end_before_remove_key() {
+        let fake = Fake::default();
+        let mut keys = VirtualKeys::new(fake.clone());
+        keys.on_removal(fake.ender());
+        keys.refresh(Some(vec![front(1000), back(1001)]));
+        fake.calls();
+        keys.refresh(Some(vec![back(1000), front(1001)]));
+        assert_eq!(
+            fake.calls(),
+            vec![Call::End(1000), Call::Remove(1000), Call::Create(1001)]
+        );
+        // logind cannot be read: the same order for every key.
+        keys.refresh(None);
+        assert_eq!(fake.calls(), vec![Call::End(1001), Call::Remove(1001)]);
+    }
+
+    #[test]
+    fn a_key_that_stays_in_front_is_not_ended() {
+        let fake = Fake::default();
+        let mut keys = VirtualKeys::new(fake.clone());
+        keys.on_removal(fake.ender());
+        keys.refresh(Some(vec![front(1000)]));
+        fake.calls();
+        keys.refresh(Some(vec![front(1000)]));
         assert!(fake.calls().is_empty());
     }
 }

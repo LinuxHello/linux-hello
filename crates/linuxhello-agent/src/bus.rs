@@ -556,6 +556,9 @@ pub struct Extras {
     pub key_holders: Option<Arc<dyn KeyHolders>>,
     /// What answers an admitted CTAP2 request; [`ctap::NoProvider`] by default.
     pub ctap_backend: Option<Arc<dyn CtapBackend>>,
+    /// The CTAP2 requests in flight, shared with the virtual key manager so that it ends a key's
+    /// request before it removes the key (ADR-0033, decision 6); a fresh set by default.
+    pub ctap_pending: Option<Pending>,
     /// What `ListFingerprints` and `DeleteFingerprint` use; without it they are `Unavailable`.
     pub fingerprints: Option<Fingerprints>,
     /// What the face calls use; without it they are `Unavailable`.
@@ -608,6 +611,9 @@ pub async fn serve_with_extras(
     service.pin_verifier = extras.pin_verifier;
     service.ctap_account = extras.ctap_account;
     service.key_holders = extras.key_holders;
+    if let Some(pending) = extras.ctap_pending {
+        service.ctap_pending = pending;
+    }
     if let Some(backend) = extras.ctap_backend {
         service.ctap_backend = backend;
     }
