@@ -24,7 +24,7 @@ use std::time::Instant;
 use zbus::OwnedVariant;
 
 use crate::ctap2::{Params, Request};
-use crate::requests::{Action, KeyRequests, Outcome, KEEPALIVE_EVERY};
+use crate::requests::{Action, KeyRequests, Outcome, RequestNumbers, KEEPALIVE_EVERY};
 use crate::uhid::{self, Event, READ_LEN};
 
 /// A call on the Agent failed with any D-Bus error; the browser gets `0x7F`.
@@ -105,15 +105,17 @@ pub fn read_events<R: Read>(mut device: R, to: Sender<Input>) {
 }
 
 /// Runs the key of `uid` until [`Input::Stop`], until every sender of `inputs` is gone, or until
-/// a write to `device` fails. `me` is a sender of `inputs`, for the answers of the calls.
+/// a write to `device` fails. The key takes its request numbers from `numbers`, which every key of
+/// the helper shares (#577). `me` is a sender of `inputs`, for the answers of the calls.
 pub fn run_key<A: Agent, W: Write>(
     uid: u32,
     mut device: W,
     agent: Arc<A>,
+    numbers: Arc<RequestNumbers>,
     inputs: Receiver<Input>,
     me: Sender<Input>,
 ) {
-    let mut key = KeyRequests::new();
+    let mut key = KeyRequests::sharing(numbers);
     loop {
         let actions = match inputs.recv_timeout(KEEPALIVE_EVERY) {
             Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => return,

@@ -15,6 +15,7 @@ use crate::ctaphid::{
     self, BROADCAST, CANCEL, CBOR, ERROR, ERR_CHANNEL_BUSY, INIT, KEEPALIVE, KEEPALIVE_PROCESSING,
     KEEPALIVE_UP_NEEDED, REPORT_LEN,
 };
+use crate::requests::RequestNumbers;
 use crate::uhid::{self, Event};
 
 /// The uid of the key under test.
@@ -163,11 +164,16 @@ struct Running {
 
 /// Starts a runner for `UID` and opens channel `CID` on it.
 fn start(agent: Arc<Fake>) -> Running {
+    start_sharing(UID, agent, Arc::new(RequestNumbers::default()))
+}
+
+/// Starts a runner for `uid` on `numbers` and opens channel `CID` on it.
+fn start_sharing(uid: u32, agent: Arc<Fake>, numbers: Arc<RequestNumbers>) -> Running {
     let (to, inputs) = mpsc::channel();
     let device = Device::default();
     let me = to.clone();
     let writer = device.clone();
-    let thread = thread::spawn(move || run_key(UID, writer, agent, inputs, me));
+    let thread = thread::spawn(move || run_key(uid, writer, agent, numbers, inputs, me));
     let running = Running { to, device, thread };
     send(&running, BROADCAST, INIT, &[0; 8]);
     wait_for(|| !running.device.reports().is_empty());
@@ -316,7 +322,8 @@ fn the_runner_ends_on_stop_and_when_its_senders_are_gone() {
     // is given a sender whose receiver is a different channel here.
     let (to, inputs) = mpsc::channel::<Input>();
     let (me, _unused) = mpsc::channel();
-    let thread = thread::spawn(move || run_key(UID, Device::default(), agent, inputs, me));
+    let numbers = Arc::new(RequestNumbers::default());
+    let thread = thread::spawn(move || run_key(UID, Device::default(), agent, numbers, inputs, me));
     drop(to);
     thread.join().expect("runner did not panic");
 }
@@ -348,4 +355,27 @@ fn read_events_passes_each_event_and_ends_at_end_of_file() {
         })
         .collect();
     assert_eq!(got, vec![first, second]);
+}
+
+#[test]
+fn two_runners_sharing_numbers_call_the_agent_with_different_numbers() {
+    let (agent, release) = Fake::new(false);
+    let numbers = Arc::new(RequestNumbers::default());
+    let first = start_sharing(UID, Arc::clone(&agent), Arc::clone(&numbers));
+    let second = start_sharing(UID + 1, Arc::clone(&agent), numbers);
+    send(&first, CID, CBOR, &get_assertion());
+    wait_for(|| agent.calls().len() == 1);
+    send(&second, CID, CBOR, &[GET_INFO]);
+    wait_for(|| agent.calls().len() == 2);
+    // Get-info takes number 2 without passing it to the Agent; the second key's next request
+    // shows that neither 1 nor 2 is used again.
+    send(&second, CID, CBOR, &get_assertion());
+    wait_for(|| agent.calls().len() == 3);
+    let calls = agent.calls();
+    assert_eq!(calls[0], Call::GetAssertion(UID, 1));
+    assert_eq!(calls[1], Call::GetInfo(UID + 1));
+    assert_eq!(calls[2], Call::GetAssertion(UID + 1, 3));
+    release.send(()).expect("fake waits");
+    stop(first);
+    stop(second);
 }

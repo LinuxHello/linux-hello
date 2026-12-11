@@ -293,3 +293,54 @@ fn a_late_continuation_is_reported_by_tick() {
         vec![hid_error(1, ctaphid::ERR_MSG_TIMEOUT)]
     );
 }
+
+/// The request number of the one `Call` in `actions`.
+fn number(actions: &[Action]) -> u32 {
+    match actions {
+        [Action::Call { request, .. }] => *request,
+        other => panic!("not one call: {other:?}"),
+    }
+}
+
+/// A key on `numbers` with channel 1 handed out.
+fn sharing(numbers: &std::sync::Arc<RequestNumbers>, now: Instant) -> KeyRequests {
+    let mut key = KeyRequests::sharing(std::sync::Arc::clone(numbers));
+    let init = ctaphid::frames(BROADCAST, INIT, &[0; 8]).expect("fits");
+    assert!(matches!(
+        key.report(&init[0], now).as_slice(),
+        [Action::Write(_)]
+    ));
+    key
+}
+
+#[test]
+fn two_keys_sharing_numbers_never_use_the_same_number() {
+    let numbers = std::sync::Arc::new(RequestNumbers::default());
+    let now = Instant::now();
+    let mut keys = [sharing(&numbers, now), sharing(&numbers, now)];
+    let mut seen = Vec::new();
+    for round in 0..3 {
+        for key in &mut keys {
+            let request = number(&send(key, 1, CBOR, &get_assertion(), now));
+            assert!(
+                !key.answered(request, Outcome::Refused, now).is_empty(),
+                "{round}"
+            );
+            seen.push(request);
+        }
+    }
+    let mut distinct = seen.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+    assert!(!seen.contains(&0));
+}
+
+#[test]
+fn request_numbers_skip_zero_when_they_wrap() {
+    let numbers = RequestNumbers::starting_at(u32::MAX - 1);
+    assert_eq!(numbers.next(), u32::MAX - 1);
+    assert_eq!(numbers.next(), u32::MAX);
+    assert_eq!(numbers.next(), 1);
+    assert_eq!(RequestNumbers::starting_at(0).next(), 1);
+}
