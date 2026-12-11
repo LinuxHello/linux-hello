@@ -20,13 +20,9 @@ use zbus::{interface, Connection};
 
 use crate::{Created, Error, Keys, Removed, Uhid};
 
-/// Well-known bus name of the helper (ADR-0030, decision 1). It moves to `linuxhello-dbus` when the
-/// Agent calls it (#533).
-pub const CTAP_BUS_NAME: &str = "io.github.LinuxHello.Ctap1";
-/// Object path of the helper.
-pub const CTAP_OBJECT_PATH: &str = "/io/github/LinuxHello/Ctap1";
-/// Interface of the helper.
-pub const CTAP_INTERFACE: &str = "io.github.LinuxHello.Ctap1";
+/// The helper's bus name, object path and interface (ADR-0030, decision 1). They live in
+/// `linuxhello-dbus`, next to the Agent's own names, because the Agent calls them too (#566).
+pub use linuxhello_dbus::{CTAP_BUS_NAME, CTAP_INTERFACE, CTAP_OBJECT_PATH};
 
 /// The errors of the interface, under `io.github.LinuxHello.Error`, from the Agent's closed set
 /// (`linuxhello_dbus::ERRORS`). A caller matches the name; the text is fixed.

@@ -23,6 +23,14 @@ pub const AGENT_OBJECT_PATH: &str = "/io/github/LinuxHello/Agent1";
 /// Interface of the Agent.
 pub const AGENT_INTERFACE: &str = "io.github.LinuxHello.Agent1";
 
+/// Well-known bus name of the uhid helper `linuxhello-ctap`, which creates and removes the users'
+/// virtual security keys when the Agent asks (ADR-0030, decision 1).
+pub const CTAP_BUS_NAME: &str = "io.github.LinuxHello.Ctap1";
+/// Object path of the uhid helper.
+pub const CTAP_OBJECT_PATH: &str = "/io/github/LinuxHello/Ctap1";
+/// Interface of the uhid helper, with its members `CreateKey` and `RemoveKey`.
+pub const CTAP_INTERFACE: &str = "io.github.LinuxHello.Ctap1";
+
 /// The prefix of every error name the Agent answers with (ADR-0014, amendment 2026-11-17).
 pub const ERROR_PREFIX: &str = "io.github.LinuxHello.Error";
 
@@ -673,6 +681,25 @@ mod tests {
         assert_eq!(AGENT_BUS_NAME, "io.github.LinuxHello.Agent1");
         assert_eq!(AGENT_INTERFACE, "io.github.LinuxHello.Agent1");
         assert_eq!(AGENT_OBJECT_PATH, "/io/github/LinuxHello/Agent1");
+    }
+
+    #[test]
+    fn ctap_names_are_the_ones_in_adr_0030() {
+        assert_eq!(CTAP_BUS_NAME, "io.github.LinuxHello.Ctap1");
+        assert_eq!(CTAP_OBJECT_PATH, "/io/github/LinuxHello/Ctap1");
+        assert_eq!(CTAP_INTERFACE, "io.github.LinuxHello.Ctap1");
+    }
+
+    #[test]
+    fn ctap_object_path_matches_bus_name() {
+        let expected = format!("/{}", CTAP_BUS_NAME.replace('.', "/"));
+        assert_eq!(CTAP_OBJECT_PATH, expected);
+    }
+
+    #[test]
+    fn ctap_names_use_the_reserved_prefix() {
+        assert!(CTAP_BUS_NAME.starts_with("io.github.LinuxHello."));
+        assert_eq!(CTAP_INTERFACE, CTAP_BUS_NAME);
     }
 
     #[test]
