@@ -17,13 +17,15 @@
 //! `credentials.toml` (#588 notes the drift).
 
 use std::fs;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use linuxhello_tpm_provider::wire::Blobs;
 use serde::{Deserialize, Serialize};
+
+use crate::pinrecord::{hex, replace_file, unhex};
 
 /// The most resident passkeys one user may have.
 pub const MAX_RECORDS: usize = 128;
@@ -224,15 +226,7 @@ impl CredentialIndex {
             credential: records.iter().map(RecordText::from).collect(),
         })
         .map_err(io::Error::other)?;
-        let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
-        let result = write_new(&temporary, text.as_bytes())
-            .and_then(|()| fs::rename(&temporary, &path))
-            // The rename is on disk only once its directory is (R-22, #364).
-            .and_then(|()| fs::File::open(dir)?.sync_all());
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        replace_file(dir, &path, FILE_NAME, text.as_bytes())
     }
 }
 
@@ -320,34 +314,6 @@ impl From<&Record> for RecordText {
             key_private: hex(&r.key.private),
         }
     }
-}
-
-/// Writes `bytes` to a new file at `path`, mode 0600, and flushes it to the disk.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let _ = fs::remove_file(path);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// Lower-case hexadecimal.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The bytes of a hexadecimal text, or `None` for an odd length or a character that is not a digit.
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.is_ascii() {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-        .collect()
 }
 
 #[cfg(test)]
