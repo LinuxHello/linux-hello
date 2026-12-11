@@ -368,6 +368,11 @@ async fn run() -> zbus::Result<()> {
         // The PIN that `SetUserPolicy` asks before it stores a layer (ADR-0018, amendment of
         // 2026-12-06).
         pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
+        // The CTAP2 members (ADR-0033, #558) refuse every call until #570 passes the helper's
+        // account and the held keys (fail closed).
+        ctap_account: None,
+        key_holders: None,
+        ctap_backend: None,
     };
     let connection = serve_with_extras(
         Builder::system(),

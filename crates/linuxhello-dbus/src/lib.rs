@@ -58,6 +58,11 @@ pub const CAPABILITIES: &[&str] = &[
     "Authenticate",
     "ChangePin",
     "Closed",
+    "CtapCancel",
+    "CtapGetAssertion",
+    "CtapGetInfo",
+    "CtapMakeCredential",
+    "CtapStatus",
     "DeleteFace",
     "DeleteFingerprint",
     "EnrolFace",
@@ -270,6 +275,37 @@ pub const METHOD_AUTHENTICATE: &str = "Authenticate";
 /// Method that announces a PIN: the opener of a prompt is about to send one on the PIN socket
 /// (ADR-0021, amendment 2026-11-18).
 pub const METHOD_EXPECT_PIN: &str = "ExpectPin";
+
+/// The account the uhid helper `linuxhello-ctap` runs as: the only caller the Agent serves a CTAP2
+/// request from (ADR-0033, decision 2).
+pub const CTAP_ACCOUNT: &str = "linuxhello-ctap";
+
+/// Method that answers a browser's `authenticatorGetInfo` for the key of a user (ADR-0033).
+pub const METHOD_CTAP_GET_INFO: &str = "CtapGetInfo";
+/// Method that answers a browser's `authenticatorMakeCredential`: create a passkey (ADR-0033).
+pub const METHOD_CTAP_MAKE_CREDENTIAL: &str = "CtapMakeCredential";
+/// Method that answers a browser's `authenticatorGetAssertion`: sign in with a passkey (ADR-0033).
+pub const METHOD_CTAP_GET_ASSERTION: &str = "CtapGetAssertion";
+/// Method that ends a pending CTAP2 request: the browser cancelled it (ADR-0033, decision 6).
+pub const METHOD_CTAP_CANCEL: &str = "CtapCancel";
+/// Unicast signal to the helper: a pending CTAP2 request now waits for the user (ADR-0033).
+pub const SIGNAL_CTAP_STATUS: &str = "CtapStatus";
+
+/// The CTAP2 status bytes the Agent answers with (CTAP 2.2, section 8.2), which the helper passes to
+/// the browser unchanged.
+pub mod ctap_status {
+    /// The request succeeded (`CTAP2_OK`).
+    pub const OK: u8 = 0x00;
+    /// The request was cancelled (`CTAP2_ERR_KEEPALIVE_CANCEL`).
+    pub const KEEPALIVE_CANCEL: u8 = 0x2D;
+    /// No passkey fits the request (`CTAP2_ERR_NO_CREDENTIALS`).
+    pub const NO_CREDENTIALS: u8 = 0x2E;
+    /// The user did not act in time (`CTAP2_ERR_USER_ACTION_TIMEOUT`).
+    pub const USER_ACTION_TIMEOUT: u8 = 0x2F;
+    /// The `CtapStatus` value: the request waits for the user's presence (CTAPHID keep-alive
+    /// status `UPNEEDED`).
+    pub const WAITS_FOR_USER: u8 = 2;
+}
 
 /// Method that returns the interface version and the optional members the Agent supports.
 pub const METHOD_GET_CAPABILITIES: &str = "GetCapabilities";
@@ -916,6 +952,15 @@ mod tests {
     fn capabilities_name_the_version() {
         assert_eq!(INTERFACE_VERSION, 1);
         assert!(CAPABILITIES.contains(&"GetCapabilities"));
+        for member in [
+            METHOD_CTAP_GET_INFO,
+            METHOD_CTAP_MAKE_CREDENTIAL,
+            METHOD_CTAP_GET_ASSERTION,
+            METHOD_CTAP_CANCEL,
+            SIGNAL_CTAP_STATUS,
+        ] {
+            assert!(CAPABILITIES.contains(&member), "{member}");
+        }
         let mut sorted = CAPABILITIES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

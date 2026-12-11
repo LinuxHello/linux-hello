@@ -26,7 +26,7 @@
 //! [fail closed]: https://github.com/LinuxHello/linux-hello-architecture/blob/main/arc42/12-glossary.md#fail-closed
 
 use std::collections::BTreeSet;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use linuxhello_dbus::{CTAP_BUS_NAME, CTAP_INTERFACE, CTAP_OBJECT_PATH};
@@ -198,6 +198,39 @@ pub struct VirtualKeys<H> {
     held: BTreeSet<u32>,
     /// Whether a complete reading has been applied since the Agent started.
     read: bool,
+    /// The users whose key the Agent serves CTAP2 requests for, shared with the bus (ADR-0033,
+    /// decision 3).
+    holders: HeldKeys,
+}
+
+/// Whether the Agent holds a user's virtual key, as the CTAP2 members of `Agent1` ask it
+/// (ADR-0033, decision 3; #558).
+pub trait KeyHolders: Send + Sync {
+    /// Whether the Agent asked for the key of `uid`, it was created, and it has not been removed or
+    /// marked for removal since.
+    fn holds(&self, uid: u32) -> bool;
+}
+
+/// The users whose key exists and should exist: a cloneable view of [`VirtualKeys`] for the bus.
+/// A key whose removal failed is held, to be removed again, but is not in this set, so no request
+/// is served for it.
+#[derive(Clone, Debug, Default)]
+pub struct HeldKeys(Arc<Mutex<BTreeSet<u32>>>);
+
+impl HeldKeys {
+    /// Replaces the set.
+    fn publish(&self, uids: BTreeSet<u32>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = uids;
+    }
+}
+
+impl KeyHolders for HeldKeys {
+    fn holds(&self, uid: u32) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&uid)
+    }
 }
 
 impl<H: KeyHelper> VirtualKeys<H> {
@@ -207,7 +240,14 @@ impl<H: KeyHelper> VirtualKeys<H> {
             helper,
             held: BTreeSet::new(),
             read: false,
+            holders: HeldKeys::default(),
         }
+    }
+
+    /// The view of the keys that the bus serves requests for; it follows every reading.
+    #[must_use]
+    pub fn holders(&self) -> HeldKeys {
+        self.holders.clone()
     }
 
     /// The users whose key may exist now.
@@ -221,6 +261,8 @@ impl<H: KeyHelper> VirtualKeys<H> {
     /// reading tries again; a failed remove stays held, so the next reading removes again.
     pub fn apply(&mut self, reading: Option<&Reading>) {
         let Some(reading) = reading else {
+            // Nothing is served from the moment logind cannot be read, before any removal.
+            self.holders.publish(BTreeSet::new());
             let held = std::mem::take(&mut self.held);
             self.remove_all(held);
             return;
@@ -230,6 +272,9 @@ impl<H: KeyHelper> VirtualKeys<H> {
             gone.extend(reading.listed.difference(&reading.front));
             self.read = true;
         }
+        // A key that is to go is no longer served, even before (or if) its removal succeeds.
+        self.holders
+            .publish(self.held.intersection(&reading.front).copied().collect());
         self.remove_all(gone);
         let missing: Vec<u32> = reading.front.difference(&self.held).copied().collect();
         for uid in missing {
@@ -237,6 +282,8 @@ impl<H: KeyHelper> VirtualKeys<H> {
                 self.held.insert(uid);
             }
         }
+        self.holders
+            .publish(self.held.intersection(&reading.front).copied().collect());
     }
 
     /// Applies logind's `sessions`, `None` when they could not be read.
@@ -327,6 +374,13 @@ mod tests {
         }
     }
 
+    fn front_on(uid: u32, seat: &str) -> SessionFacts {
+        SessionFacts {
+            seat: seat.to_string(),
+            ..front(uid)
+        }
+    }
+
     fn set(uids: &[u32]) -> BTreeSet<u32> {
         uids.iter().copied().collect()
     }
@@ -405,6 +459,32 @@ mod tests {
         keys.refresh(None);
         assert_eq!(fake.calls(), vec![Call::Remove(1000)]);
         assert!(keys.held().is_empty());
+    }
+
+    #[test]
+    fn held_keys_follow_what_virtual_keys_holds() {
+        let fake = Fake::default();
+        let mut keys = VirtualKeys::new(fake.clone());
+        let holders = keys.holders();
+        assert!(!holders.holds(1000), "nothing before the first reading");
+        fake.fail(1001, true);
+        keys.refresh(Some(vec![front(1000), front_on(1001, "seat1")]));
+        assert!(holders.holds(1000), "a created key is served");
+        assert!(!holders.holds(1001), "a failed create is not served");
+        // 1000 goes to the back and its removal fails: still held, to be removed again, but no
+        // longer served.
+        fake.fail(1000, true);
+        keys.refresh(Some(vec![back(1000)]));
+        assert_eq!(keys.held(), &set(&[1000]));
+        assert!(
+            !holders.holds(1000),
+            "a key that should be gone is not served"
+        );
+        fake.fail(1000, false);
+        keys.refresh(Some(vec![front(1000)]));
+        assert!(holders.holds(1000));
+        keys.refresh(None);
+        assert!(!holders.holds(1000), "logind unreadable: nothing is served");
     }
 
     #[test]
