@@ -849,3 +849,123 @@ fn the_largest_credential_request_fits_in_a_frame() {
     assert!(body.len() <= MAX_FRAME, "{} bytes", body.len());
     assert!(write_frame(&mut Vec::new(), &body).is_ok());
 }
+
+/// Reads a committed fuzz seed: the seeds are checked here so they cannot drift from the format.
+macro_rules! seed {
+    ($dir:literal, $name:literal) => {
+        &include_bytes!(concat!("../../fuzz/seeds/", $dir, "/", $name))[..]
+    };
+}
+
+#[test]
+fn the_passkey_seeds_decode_as_their_names_say() {
+    // The valid requests decode to their kind and have one encoding.
+    for (body, op) in [
+        (seed!("request", "make_credential"), OP_MAKE_CREDENTIAL),
+        (
+            seed!("request", "sign_with_credential"),
+            OP_SIGN_WITH_CREDENTIAL,
+        ),
+        (
+            seed!("request", "make_credential_by_match"),
+            OP_MAKE_CREDENTIAL_BY_MATCH,
+        ),
+        (
+            seed!("request", "sign_with_credential_by_match"),
+            OP_SIGN_WITH_CREDENTIAL_BY_MATCH,
+        ),
+    ] {
+        assert_eq!(body[0], op);
+        let request = decode_request(body).expect("a valid seed decodes");
+        let kind = match request {
+            Request::MakeCredential { .. } => OP_MAKE_CREDENTIAL,
+            Request::SignWithCredential { .. } => OP_SIGN_WITH_CREDENTIAL,
+            Request::MakeCredentialByMatch { .. } => OP_MAKE_CREDENTIAL_BY_MATCH,
+            Request::SignWithCredentialByMatch { .. } => OP_SIGN_WITH_CREDENTIAL_BY_MATCH,
+            _ => 0,
+        };
+        assert_eq!(kind, op, "seed for op {op}");
+        assert_eq!(&encode_request(&request).unwrap()[..], body);
+    }
+    // `make_credential` carries both optional fields.
+    match decode_request(seed!("request", "make_credential")) {
+        Some(Request::MakeCredential {
+            unlock, site_key, ..
+        }) => assert!(unlock.is_some() && site_key.is_some()),
+        _ => panic!("another request"),
+    }
+    // The broken ones do not decode: a 31-byte hash or digest, a byte too many, a marker of 2.
+    for (name, body) in [
+        (
+            "make_credential_short_hash",
+            seed!("request", "make_credential_short_hash"),
+        ),
+        (
+            "sign_with_credential_short_digest",
+            seed!("request", "sign_with_credential_short_digest"),
+        ),
+        (
+            "make_credential_by_match_short_hash",
+            seed!("request", "make_credential_by_match_short_hash"),
+        ),
+        (
+            "sign_with_credential_by_match_short_digest",
+            seed!("request", "sign_with_credential_by_match_short_digest"),
+        ),
+        (
+            "make_credential_leftover_byte",
+            seed!("request", "make_credential_leftover_byte"),
+        ),
+        (
+            "sign_with_credential_leftover_byte",
+            seed!("request", "sign_with_credential_leftover_byte"),
+        ),
+        (
+            "make_credential_by_match_leftover_byte",
+            seed!("request", "make_credential_by_match_leftover_byte"),
+        ),
+        (
+            "sign_with_credential_by_match_leftover_byte",
+            seed!("request", "sign_with_credential_by_match_leftover_byte"),
+        ),
+        (
+            "make_credential_marker_two",
+            seed!("request", "make_credential_marker_two"),
+        ),
+        (
+            "sign_with_credential_marker_two",
+            seed!("request", "sign_with_credential_marker_two"),
+        ),
+        (
+            "make_credential_by_match_marker_two",
+            seed!("request", "make_credential_by_match_marker_two"),
+        ),
+    ] {
+        assert!(decode_request(body).is_none(), "{name} decodes");
+    }
+
+    // The answers.
+    let credential = seed!("response", "credential");
+    match decode_credential(credential) {
+        Some(Ok(made)) => assert_eq!(encode_credential(&made).as_deref(), Some(credential)),
+        other => panic!("credential seed: {other:?}"),
+    }
+    assert_eq!(
+        decode_credential(seed!("response", "credential_short_public")),
+        None
+    );
+    assert_eq!(
+        decode_credential(seed!("response", "credential_leftover_byte")),
+        None
+    );
+    let signature = seed!("response", "signature");
+    match decode_signature(signature) {
+        Some(Ok(sig)) => assert_eq!(encode_signature(&sig), signature),
+        other => panic!("signature seed: {other:?}"),
+    }
+    assert_eq!(decode_signature(seed!("response", "signature_short")), None);
+    assert_eq!(
+        decode_signature(seed!("response", "signature_leftover_byte")),
+        None
+    );
+}
