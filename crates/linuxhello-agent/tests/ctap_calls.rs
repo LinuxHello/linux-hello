@@ -324,3 +324,77 @@ fn a_malformed_ctap_field_is_refused() {
         "the back end was not called"
     );
 }
+
+/// The whole life of a passkey prompt (#568): a `CtapGetAssertion` for the test's own uid, whose
+/// key the Agent holds, with a back end that waits for the user. A watcher of that uid gets
+/// `PromptStarted(_, "passkey")` and may read the prompt but not close it; the helper is told
+/// nothing; after `CtapCancel` the subscriber gets `Closed` and the prompt is gone. Both tests
+/// below run it, each for the property it names.
+async fn passkey_prompt(daemon: &Daemon) {
+    let backend = Arc::new(Waits::default());
+    let uid = my_uid();
+    let _service = serve(
+        daemon,
+        Some(uid),
+        vec![uid],
+        Some(Arc::clone(&backend) as Arc<dyn CtapBackend>),
+    )
+    .await;
+    let (helper, watcher) = (connect(daemon).await, connect(daemon).await);
+    call(&watcher, "WatchPrompts", &()).await.expect("watch");
+    let mut started = signals(&watcher, "PromptStarted").await;
+    let mut closed = signals(&watcher, "Closed").await;
+    let mut helper_started = signals(&helper, "PromptStarted").await;
+    let body = (uid, 7_u32, assertion(32));
+    let pending = call(&helper, "CtapGetAssertion", &body);
+    let follow = async {
+        let signal = next_within(&mut started, 5000)
+            .await
+            .expect("PromptStarted reaches the key owner's watcher");
+        let (id, context): (String, String) = signal.body().deserialize().expect("the body");
+        assert_eq!(context, "passkey");
+        // The helper, which watches nothing, is not told.
+        assert!(next_within(&mut helper_started, 200).await.is_none());
+        // The owner may follow it but not close it.
+        call(&watcher, "Subscribe", &(id.as_str(),))
+            .await
+            .expect("the owner may read the passkey prompt");
+        assert!(call(&watcher, "ClosePrompt", &(id.as_str(),))
+            .await
+            .is_err());
+        call(&helper, "CtapCancel", &(uid, 7_u32))
+            .await
+            .expect("the helper's account may cancel");
+        let signal = next_within(&mut closed, 5000)
+            .await
+            .expect("Closed reaches the subscriber when the request ends");
+        let (gone,): (String,) = signal.body().deserialize().expect("the body");
+        assert_eq!(gone, id);
+        id
+    };
+    let (reply, id) = futures_lite::future::zip(pending, follow).await;
+    let (answer, _): (u8, Fields) = reply
+        .expect("the pending call answers")
+        .body()
+        .deserialize()
+        .expect("the answer");
+    assert_eq!(answer, ctap_status::KEEPALIVE_CANCEL);
+    assert!(
+        call(&watcher, "GetState", &(id.as_str(),)).await.is_err(),
+        "the prompt is gone"
+    );
+}
+
+#[test]
+fn the_passkey_prompt_is_announced_only_to_the_key_owner() {
+    // On the private bus every connection has the test's uid; that a watcher of another uid is
+    // told nothing is tested in `api.rs` under the same name.
+    let daemon = Daemon::start();
+    run(passkey_prompt(&daemon));
+}
+
+#[test]
+fn a_passkey_prompt_closes_when_its_request_ends() {
+    let daemon = Daemon::start();
+    run(passkey_prompt(&daemon));
+}
