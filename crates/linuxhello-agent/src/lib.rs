@@ -9,6 +9,7 @@ pub mod agentkey;
 pub mod api;
 pub mod audit;
 pub mod bus;
+pub mod credindex;
 pub mod methods;
 pub mod orchestrator;
 pub mod passkey;

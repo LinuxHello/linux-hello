@@ -83,6 +83,10 @@ const MAX_USER_ID: usize = 64;
 const MAX_NAME: usize = 64;
 /// The most algorithms a request may offer.
 const MAX_ALGORITHMS: usize = 16;
+/// The most extension names a request may carry; their values do not reach the Agent.
+const MAX_EXTENSIONS: usize = 16;
+/// The longest `pinUvAuthParam` (CTAP 2.2: 16 or 32 bytes; 0 for the selection probe).
+const MAX_PIN_UV_AUTH_PARAM: usize = 64;
 
 /// The type a field must have, with the limits of its value.
 #[derive(Clone, Copy)]
@@ -97,8 +101,14 @@ enum Kind {
     Name,
     /// At most [`MAX_LIST`] credential ids of [`CREDENTIAL_ID`] bytes (`aay`).
     CredentialList,
-    /// 1 to [`MAX_ALGORITHMS`] COSE algorithm ids (`ai`).
+    /// 1 to [`MAX_ALGORITHMS`] COSE algorithm ids (`ax`).
     Algorithms,
+    /// At most [`MAX_EXTENSIONS`] names of at most [`MAX_NAME`] bytes (`as`).
+    Extensions,
+    /// At most [`MAX_PIN_UV_AUTH_PARAM`] bytes (`ay`).
+    PinUvAuthParam,
+    /// An unsigned number (`u`).
+    Number,
     /// A flag (`b`).
     Flag,
 }
@@ -111,7 +121,10 @@ fn fields_of(command: Command) -> &'static [(&'static str, Kind, bool)] {
             ("rp_id", Kind::RpId, true),
             ("client_data_hash", Kind::Hash, true),
             ("allow_list", Kind::CredentialList, false),
-            ("user_verification", Kind::Flag, false),
+            ("extensions", Kind::Extensions, false),
+            ("up", Kind::Flag, false),
+            ("uv", Kind::Flag, false),
+            ("pin_uv_auth_param", Kind::PinUvAuthParam, false),
         ],
         Command::MakeCredential => &[
             ("rp_id", Kind::RpId, true),
@@ -122,8 +135,12 @@ fn fields_of(command: Command) -> &'static [(&'static str, Kind, bool)] {
             ("user_display_name", Kind::Name, false),
             ("algorithms", Kind::Algorithms, true),
             ("exclude_list", Kind::CredentialList, false),
-            ("resident_key", Kind::Flag, false),
-            ("user_verification", Kind::Flag, false),
+            ("extensions", Kind::Extensions, false),
+            ("rk", Kind::Flag, false),
+            ("up", Kind::Flag, false),
+            ("uv", Kind::Flag, false),
+            ("pin_uv_auth_param", Kind::PinUvAuthParam, false),
+            ("enterprise_attestation", Kind::Number, false),
         ],
     }
 }
@@ -156,10 +173,21 @@ fn fits(kind: Kind, value: &OwnedVariant) -> bool {
                 })
         }
         Kind::Algorithms => {
-            signature == "ai"
-                && Vec::<i32>::try_from(value)
+            signature == "ax"
+                && Vec::<i64>::try_from(value)
                     .is_ok_and(|ids| (1..=MAX_ALGORITHMS).contains(&ids.len()))
         }
+        Kind::Extensions => {
+            signature == "as"
+                && Vec::<String>::try_from(value).is_ok_and(|names| {
+                    names.len() <= MAX_EXTENSIONS && names.iter().all(|n| n.len() <= MAX_NAME)
+                })
+        }
+        Kind::PinUvAuthParam => {
+            signature == "ay"
+                && Vec::<u8>::try_from(value).is_ok_and(|p| p.len() <= MAX_PIN_UV_AUTH_PARAM)
+        }
+        Kind::Number => signature == "u",
         Kind::Flag => signature == "b",
     }
 }
@@ -426,7 +454,7 @@ mod tests {
         params.insert("user_id".into(), bytes(16));
         params.insert(
             "algorithms".into(),
-            OwnedVariant::try_from(zbus::Variant::from(vec![-7_i32])).unwrap(),
+            OwnedVariant::try_from(zbus::Variant::from(vec![-7_i64])).unwrap(),
         );
         params
     }
@@ -458,7 +486,7 @@ mod tests {
         assert_eq!(check_params(Command::GetAssertion, &assertion()), Ok(()));
         let mut full = assertion();
         full.insert("allow_list".into(), ids(MAX_LIST, 1023));
-        full.insert("user_verification".into(), OwnedVariant::from(true));
+        full.insert("uv".into(), OwnedVariant::from(true));
         assert_eq!(check_params(Command::GetAssertion, &full), Ok(()));
         assert_eq!(check_params(Command::MakeCredential, &creation()), Ok(()));
     }
@@ -588,7 +616,7 @@ mod tests {
             let mut params = creation();
             params.insert(
                 "algorithms".into(),
-                OwnedVariant::try_from(zbus::Variant::from(vec![-7_i32; n])).unwrap(),
+                OwnedVariant::try_from(zbus::Variant::from(vec![-7_i64; n])).unwrap(),
             );
             assert_eq!(
                 check_params(Command::MakeCredential, &params).is_ok(),
@@ -597,10 +625,126 @@ mod tests {
             );
         }
         let mut params = creation();
-        params.insert("resident_key".into(), text("yes"));
+        params.insert("rk".into(), text("yes"));
         assert!(
             check_params(Command::MakeCredential, &params).is_err(),
             "a flag is a b"
+        );
+    }
+
+    fn flag(set: bool) -> OwnedVariant {
+        OwnedVariant::from(set)
+    }
+
+    fn names(n: usize, len: usize) -> OwnedVariant {
+        OwnedVariant::try_from(zbus::Variant::from(vec!["x".repeat(len); n])).unwrap()
+    }
+
+    /// The keys and types `linuxhello_ctap::ctap2` sends for `makeCredential`, every one present.
+    fn helpers_creation() -> Fields {
+        let mut params = assertion();
+        params.insert("rp_name".into(), text("GitHub"));
+        params.insert("user_id".into(), bytes(16));
+        params.insert("user_name".into(), text("octocat"));
+        params.insert("user_display_name".into(), text("The Octocat"));
+        params.insert(
+            "algorithms".into(),
+            OwnedVariant::try_from(zbus::Variant::from(vec![-7_i64, -257])).unwrap(),
+        );
+        params.insert("exclude_list".into(), ids(1, 32));
+        params.insert("extensions".into(), names(1, 11));
+        params.insert("rk".into(), flag(true));
+        params.insert("up".into(), flag(true));
+        params.insert("uv".into(), flag(true));
+        params.insert("pin_uv_auth_param".into(), bytes(32));
+        params.insert("enterprise_attestation".into(), OwnedVariant::from(1_u32));
+        params
+    }
+
+    /// The keys and types `linuxhello_ctap::ctap2` sends for `getAssertion`, every one present.
+    fn helpers_assertion() -> Fields {
+        let mut params = assertion();
+        params.insert("allow_list".into(), ids(2, 64));
+        params.insert("extensions".into(), names(0, 0));
+        params.insert("up".into(), flag(true));
+        params.insert("uv".into(), flag(false));
+        params.insert("pin_uv_auth_param".into(), bytes(0));
+        params
+    }
+
+    #[test]
+    fn the_helpers_make_credential_keys_pass_the_check() {
+        assert_eq!(
+            check_params(Command::MakeCredential, &helpers_creation()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_helpers_get_assertion_keys_pass_the_check() {
+        assert_eq!(
+            check_params(Command::GetAssertion, &helpers_assertion()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_old_option_names_are_refused() {
+        let mut params = assertion();
+        params.insert("user_verification".into(), flag(true));
+        assert_eq!(
+            check_params(Command::GetAssertion, &params),
+            Err(ApiError::InvalidArgument)
+        );
+        let mut params = creation();
+        params.insert("resident_key".into(), flag(true));
+        assert_eq!(
+            check_params(Command::MakeCredential, &params),
+            Err(ApiError::InvalidArgument)
+        );
+        let mut params = creation();
+        params.insert(
+            "algorithms".into(),
+            OwnedVariant::try_from(zbus::Variant::from(vec![-7_i32])).unwrap(),
+        );
+        assert_eq!(
+            check_params(Command::MakeCredential, &params),
+            Err(ApiError::InvalidArgument),
+            "algorithms are ax, not ai"
+        );
+    }
+
+    #[test]
+    fn extensions_and_the_pin_param_have_limits() {
+        for (n, len, ok) in [(16, 64, true), (17, 1, false), (1, 65, false)] {
+            let mut params = assertion();
+            params.insert("extensions".into(), names(n, len));
+            assert_eq!(
+                check_params(Command::GetAssertion, &params).is_ok(),
+                ok,
+                "{n} names of {len}"
+            );
+        }
+        for (n, ok) in [(0, true), (64, true), (65, false)] {
+            let mut params = assertion();
+            params.insert("pin_uv_auth_param".into(), bytes(n));
+            assert_eq!(
+                check_params(Command::GetAssertion, &params).is_ok(),
+                ok,
+                "{n}"
+            );
+        }
+        let mut params = creation();
+        params.insert("enterprise_attestation".into(), flag(true));
+        assert!(
+            check_params(Command::MakeCredential, &params).is_err(),
+            "enterprise_attestation is a u"
+        );
+        let mut params = assertion();
+        params.insert("enterprise_attestation".into(), OwnedVariant::from(1_u32));
+        assert!(
+            check_params(Command::GetAssertion, &params).is_err(),
+            "not a getAssertion field"
         );
     }
 

@@ -123,7 +123,7 @@ fn assertion(allow: Vec<Vec<u8>>, uv: bool) -> Fields {
     params.insert("rp_id".into(), variant("github.com"));
     params.insert("client_data_hash".into(), variant(vec![3_u8; 32]));
     params.insert("allow_list".into(), variant(allow));
-    params.insert("user_verification".into(), variant(uv));
+    params.insert("uv".into(), variant(uv));
     params
 }
 
@@ -132,8 +132,8 @@ fn creation(uv: bool) -> Fields {
     params.insert("rp_id".into(), variant("github.com"));
     params.insert("client_data_hash".into(), variant(vec![3_u8; 32]));
     params.insert("user_id".into(), variant(vec![9_u8; 16]));
-    params.insert("algorithms".into(), variant(vec![-7_i32]));
-    params.insert("user_verification".into(), variant(uv));
+    params.insert("algorithms".into(), variant(vec![-7_i64]));
+    params.insert("uv".into(), variant(uv));
     params
 }
 
@@ -404,7 +404,7 @@ fn a_creation_without_es256_is_refused_without_a_prompt() {
         RpProvider::Tpm,
     );
     let mut params = creation(true);
-    params.insert("algorithms".into(), variant(vec![-257_i32]));
+    params.insert("algorithms".into(), variant(vec![-257_i64]));
     let (status, _) = run(&s, Command::MakeCredential, &params);
     assert_eq!(status, UNSUPPORTED_ALGORITHM);
     assert_eq!(*s.presence.asked.lock().unwrap(), 0);
@@ -482,4 +482,224 @@ fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
     // Without an unlock index a match gesture opens nothing.
     assert!(matches!(keys.make(1000, &Gesture::Match, here), Ok(None)));
     drop(stop);
+}
+
+// Resident passkeys and the Credential Index (#588).
+
+use crate::credindex::{resident_id, CredentialIndex, Record as IndexRecord};
+
+/// A setup whose back end keeps resident passkeys in an index under `dir`.
+fn setup_with_index(
+    presence: FakePresence,
+    keys: FakeKeys,
+    dir: &tempfile::TempDir,
+) -> (Setup, Arc<CredentialIndex>) {
+    let index = Arc::new(CredentialIndex::new(
+        dir.path(),
+        rustix::process::getuid().as_raw(),
+    ));
+    let mut s = setup(presence, keys, RpProvider::Tpm);
+    s.backend = s.backend.with_index(Arc::clone(&index));
+    (s, index)
+}
+
+fn resident_creation(uv: bool) -> Fields {
+    let mut params = creation(uv);
+    params.insert("rk".into(), variant(true));
+    params.insert("user_name".into(), variant("octocat"));
+    params.insert("user_display_name".into(), variant("The Octocat"));
+    params
+}
+
+/// A record for `rp` whose passkey key has the public blob `n` (so `FakeKeys` can sign for it).
+fn stored(rp: &str, user: u8, n: u8, created_at: u64) -> IndexRecord {
+    IndexRecord {
+        handle: [n; 16],
+        rp_id: rp.into(),
+        rp_id_hash: rp_id_hash(rp),
+        user_id: vec![user; 8],
+        user_name: Some(format!("user{user}")),
+        user_display_name: Some(format!("User {user}")),
+        provider: "tpm".into(),
+        created_at,
+        site_key: blobs(1),
+        key: blobs(n),
+    }
+}
+
+/// The credential ID inside the authenticator data of a creation (WebAuthn, section 6.5.1).
+fn created_id(auth_data: &[u8]) -> Vec<u8> {
+    let len = usize::from(u16::from_be_bytes([auth_data[53], auth_data[54]]));
+    auth_data[55..55 + len].to_vec()
+}
+
+#[test]
+fn get_info_reports_rk_only_with_an_index() {
+    let s = setup(
+        FakePresence::new(Ok(())),
+        FakeKeys::default(),
+        RpProvider::Tpm,
+    );
+    let info = s.backend.get_info(1000);
+    assert_eq!(bool::try_from(info["rk"].try_clone().unwrap()), Ok(false));
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    let info = s.backend.get_info(1000);
+    assert_eq!(bool::try_from(info["rk"].try_clone().unwrap()), Ok(true));
+    let options = HashMap::<String, bool>::try_from(info["options"].try_clone().unwrap()).unwrap();
+    assert_eq!(options.get("rk"), Some(&true));
+}
+
+#[test]
+fn a_resident_creation_writes_one_record_and_returns_its_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    let (status, fields) = run(&s, Command::MakeCredential, &resident_creation(true));
+    assert_eq!(status, ctap_status::OK);
+    let id = created_id(&bytes(&fields, "auth_data"));
+    assert_eq!(id.len(), 17);
+    let record = index.by_id(1000, &id).unwrap().expect("a record");
+    assert_eq!(resident_id(&record.handle), id);
+    assert_eq!(record.rp_id, "github.com");
+    assert_eq!(record.user_id, vec![9_u8; 16]);
+    assert_eq!(record.user_name.as_deref(), Some("octocat"));
+    assert_eq!(record.user_display_name.as_deref(), Some("The Octocat"));
+    assert_eq!(record.provider, "tpm");
+    assert_eq!((record.site_key, record.key), (blobs(1), blobs(2)));
+    assert_eq!(
+        index.for_rp(1000, &rp_id_hash("github.com")).unwrap().len(),
+        1
+    );
+    // A non-resident creation writes no record.
+    let (status, fields) = run(&s, Command::MakeCredential, &creation(true));
+    assert_eq!(status, ctap_status::OK);
+    assert_ne!(created_id(&bytes(&fields, "auth_data")).len(), 17);
+    assert_eq!(
+        index.for_rp(1000, &rp_id_hash("github.com")).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_resident_creation_without_an_index_is_0x2b_without_a_prompt() {
+    let s = setup(
+        FakePresence::new(Ok(())),
+        FakeKeys::default(),
+        RpProvider::Tpm,
+    );
+    let (status, fields) = run(&s, Command::MakeCredential, &resident_creation(true));
+    assert_eq!(status, UNSUPPORTED_OPTION);
+    assert!(fields.is_empty());
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+}
+
+#[test]
+fn an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = FakeKeys {
+        signs: vec![blobs(5).public, blobs(6).public],
+        ..FakeKeys::default()
+    };
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), keys, &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    index.put(1000, stored("github.com", 2, 6, 20)).unwrap();
+    index.put(1000, stored("example.com", 3, 7, 30)).unwrap();
+    let (status, fields) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1);
+    assert_eq!(s.keys.signs_tried.lock().unwrap().len(), 1, "one signature");
+    assert_eq!(bytes(&fields, "credential_id"), resident_id(&[6; 16]));
+    assert_eq!(bytes(&fields, "user_id"), vec![2_u8; 8]);
+    assert!(!fields.contains_key("number_of_credentials"));
+    // A handle in the allow list resolves through the index too.
+    let (status, fields) = run(
+        &s,
+        Command::GetAssertion,
+        &assertion(vec![resident_id(&[5; 16])], true),
+    );
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(bytes(&fields, "credential_id"), resident_id(&[5; 16]));
+    assert_eq!(bytes(&fields, "user_id"), vec![1_u8; 8]);
+}
+
+#[test]
+fn an_empty_index_is_0x2e_without_a_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_handle_of_another_rp_is_dropped_before_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = FakeKeys {
+        signs: vec![blobs(7).public],
+        ..FakeKeys::default()
+    };
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), keys, &dir);
+    index.put(1000, stored("example.com", 1, 7, 10)).unwrap();
+    let (status, _) = run(
+        &s,
+        Command::GetAssertion,
+        &assertion(vec![resident_id(&[7; 16])], true),
+    );
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert!(s.keys.signs_tried.lock().unwrap().is_empty());
+}
+
+#[test]
+fn user_names_are_returned_only_with_uv() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = FakeKeys {
+        signs: vec![blobs(5).public],
+        ..FakeKeys::default()
+    };
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), keys, &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    let (status, fields) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(
+        String::try_from(fields["user_name"].try_clone().unwrap()).unwrap(),
+        "user1"
+    );
+    assert_eq!(
+        String::try_from(fields["user_display_name"].try_clone().unwrap()).unwrap(),
+        "User 1"
+    );
+    let (status, fields) = run(&s, Command::GetAssertion, &assertion(vec![], false));
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(bytes(&fields, "user_id"), vec![1_u8; 8]);
+    assert!(!fields.contains_key("user_name"));
+    assert!(!fields.contains_key("user_display_name"));
+}
+
+#[test]
+fn an_untrusted_index_fails_closed_with_0x2e() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let keys = FakeKeys {
+        signs: vec![blobs(5).public],
+        ..FakeKeys::default()
+    };
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), keys, &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    std::fs::set_permissions(index.path(1000), std::fs::Permissions::from_mode(0o620)).unwrap();
+    let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    let (status, _) = run(
+        &s,
+        Command::GetAssertion,
+        &assertion(vec![resident_id(&[5; 16])], true),
+    );
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    // A resident creation is refused before the prompt, so no key is made for nothing.
+    let (status, _) = run(&s, Command::MakeCredential, &resident_creation(true));
+    assert_eq!(status, ERR_OTHER);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+    assert!(s.keys.signs_tried.lock().unwrap().is_empty());
 }

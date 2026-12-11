@@ -438,15 +438,7 @@ impl PinRecordStore {
             }),
         })
         .map_err(io::Error::other)?;
-        let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
-        let result = write_new(&temporary, text.as_bytes())
-            .and_then(|()| fs::rename(&temporary, &path))
-            // The rename is on disk only once its directory is (R-22, #364).
-            .and_then(|()| fs::File::open(dir)?.sync_all());
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        replace_file(dir, &path, FILE_NAME, text.as_bytes())
     }
 }
 
@@ -526,6 +518,26 @@ fn unlock_from(text: &UnlockText) -> Result<UnlockRecord, RecordError> {
     })
 }
 
+/// Replaces the file `path`, named `file_name` in `dir`, with `bytes`: writes them to a temporary
+/// file in `dir`, mode 0600, renames it over `path` and flushes `dir`, so that a reader sees the old
+/// file or the new one and never a part (R-22, #364). The temporary file is removed on an error.
+pub(crate) fn replace_file(
+    dir: &Path,
+    path: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let temporary = dir.join(format!(".{file_name}.{}", std::process::id()));
+    let result = write_new(&temporary, bytes)
+        .and_then(|()| fs::rename(&temporary, path))
+        // The rename is on disk only once its directory is (R-22, #364).
+        .and_then(|()| fs::File::open(dir)?.sync_all());
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 /// Writes `bytes` to a new file at `path`, mode 0600, and flushes it to the disk.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _ = fs::remove_file(path);
@@ -539,12 +551,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Lower-case hexadecimal.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The bytes of a hexadecimal text, or `None` for an odd length or a character that is not a digit.
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 || !text.is_ascii() {
         return None;
     }
