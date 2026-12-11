@@ -210,6 +210,89 @@ pub enum Request {
         /// The value to check.
         auth: Auth,
     },
+    /// Make a passkey key for the relying party whose id hash is `rp_id_hash`, under the root key
+    /// opened with the PIN (#581). The answer is [`encode_credential`]'s, not a [`Response`].
+    /// [`STATUS_WRONG`] for a wrong PIN, which counts in the TPM's lockout.
+    MakeCredential {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index, for a root key that may have the match branch as its policy.
+        unlock: Option<Unlock>,
+        /// The stretched PIN.
+        pin: Auth,
+        /// The user's site key H; without it the provider makes one and returns it.
+        site_key: Option<Blobs>,
+        /// The SHA-256 of the relying party's id.
+        rp_id_hash: [u8; DIGEST_BYTES],
+    },
+    /// Sign `digest` with the passkey key `key` for the relying party whose id hash is
+    /// `rp_id_hash`, under the root key opened with the PIN (#581). The answer is
+    /// [`encode_signature`]'s. [`STATUS_WRONG`] for a wrong PIN, which counts in the TPM's lockout.
+    SignWithCredential {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index, for a root key that may have the match branch as its policy.
+        unlock: Option<Unlock>,
+        /// The stretched PIN.
+        pin: Auth,
+        /// The user's site key H.
+        site_key: Blobs,
+        /// The passkey key.
+        key: Blobs,
+        /// The SHA-256 of the relying party's id.
+        rp_id_hash: [u8; DIGEST_BYTES],
+        /// What to sign.
+        digest: [u8; DIGEST_BYTES],
+    },
+    /// [`Request::MakeCredential`] with the root key opened through its match branch, as a
+    /// fingerprint or face match does (#582). [`STATUS_WRONG`] when the window is not open; nothing
+    /// counts in the TPM's lockout.
+    MakeCredentialByMatch {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+        /// The user's site key H; without it the provider makes one and returns it.
+        site_key: Option<Blobs>,
+        /// The SHA-256 of the relying party's id.
+        rp_id_hash: [u8; DIGEST_BYTES],
+    },
+    /// [`Request::SignWithCredential`] with the root key opened through its match branch (#582).
+    /// [`STATUS_WRONG`] when the window is not open; nothing counts in the TPM's lockout.
+    SignWithCredentialByMatch {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+        /// The user's site key H.
+        site_key: Blobs,
+        /// The passkey key.
+        key: Blobs,
+        /// The SHA-256 of the relying party's id.
+        rp_id_hash: [u8; DIGEST_BYTES],
+        /// What to sign.
+        digest: [u8; DIGEST_BYTES],
+    },
+}
+
+/// A passkey key as it goes back over the socket: the answer to [`Request::MakeCredential`] and
+/// [`Request::MakeCredentialByMatch`]. Nothing here is secret: the blobs are wrapped by the TPM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeCredential {
+    /// The user's site key H: the one sent, or the one made for this request.
+    pub site_key: Blobs,
+    /// The passkey key.
+    pub key: Blobs,
+    /// The passkey key's public point, uncompressed: `0x04`, then x and y, 32 bytes each.
+    pub public: [u8; 65],
 }
 
 /// The most values one [`Request::HistoryMacs`] hashes: the new PIN and the one it replaces.
@@ -259,6 +342,19 @@ const OP_LOADS_BOUND: u8 = 14;
 /// The operation byte of [`Request::HistoryMacs`] with an unlock index: the request of
 /// [`OP_HISTORY_MACS`], then the index.
 const OP_HISTORY_MACS_BOUND: u8 = 15;
+/// The operation byte of [`Request::MakeCredential`].
+const OP_MAKE_CREDENTIAL: u8 = 16;
+/// The operation byte of [`Request::SignWithCredential`].
+const OP_SIGN_WITH_CREDENTIAL: u8 = 17;
+/// The operation byte of [`Request::MakeCredentialByMatch`].
+const OP_MAKE_CREDENTIAL_BY_MATCH: u8 = 18;
+/// The operation byte of [`Request::SignWithCredentialByMatch`].
+const OP_SIGN_WITH_CREDENTIAL_BY_MATCH: u8 = 19;
+
+/// The bytes of a passkey key's public point: `0x04`, then x and y.
+const POINT_BYTES: usize = 65;
+/// The bytes of a passkey signature: r and s, 32 bytes each.
+const SIGNATURE_BYTES: usize = 64;
 
 /// The bytes of a policy digest in an [`Unlock`]: SHA-256.
 const DIGEST_BYTES: usize = 32;
@@ -322,6 +418,16 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// An optional value: a byte 0 (absent) or 1 followed by what `read` takes. `None` for any other
+    /// marker or a value that does not read; `Some(None)` when it is absent.
+    fn optional<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.byte()? {
+            0 => Some(None),
+            1 => read(self).map(Some),
+            _ => None,
+        }
+    }
+
     /// A count byte from 1 to `max`.
     fn count(&mut self, max: usize) -> Option<usize> {
         let count = usize::from(self.byte()?);
@@ -371,11 +477,95 @@ fn unlock_length(unlock: &Unlock) -> usize {
         + unlock.match_branch.map_or(0, |_| field(DIGEST_BYTES))
 }
 
+/// Appends the two fields of `blobs`; `None` if one is over 65535 bytes.
+fn put_blobs(body: &mut Vec<u8>, blobs: &Blobs) -> Option<()> {
+    put(body, &blobs.public)?;
+    put(body, &blobs.private)
+}
+
+/// Appends an optional unlock index as [`Reader::optional`] reads it.
+fn put_optional_unlock(body: &mut Vec<u8>, unlock: Option<&Unlock>) -> Option<()> {
+    match unlock {
+        Some(unlock) => {
+            body.push(1);
+            put_unlock(body, unlock)
+        }
+        None => {
+            body.push(0);
+            Some(())
+        }
+    }
+}
+
+/// Appends optional blobs as [`Reader::optional`] reads them.
+fn put_optional_blobs(body: &mut Vec<u8>, blobs: Option<&Blobs>) -> Option<()> {
+    match blobs {
+        Some(blobs) => {
+            body.push(1);
+            put_blobs(body, blobs)
+        }
+        None => {
+            body.push(0);
+            Some(())
+        }
+    }
+}
+
 /// The number of bytes [`encode_request`] writes for `request`: the operation byte, and each field
 /// with its two-byte length.
 fn request_length(request: &Request) -> usize {
     let field = |bytes: &[u8]| 2 + bytes.len();
+    let blobs = |blobs: &Blobs| field(&blobs.public) + field(&blobs.private);
+    let optional_unlock = |unlock: &Option<Unlock>| 1 + unlock.as_ref().map_or(0, unlock_length);
+    let optional_blobs = |key: &Option<Blobs>| 1 + key.as_ref().map_or(0, blobs);
+    let hash = field(&[0; DIGEST_BYTES]);
+    let secret = field(&[0; AUTH_BYTES]);
     1 + match request {
+        Request::MakeCredential {
+            root,
+            unlock,
+            site_key,
+            ..
+        } => blobs(root) + optional_unlock(unlock) + secret + optional_blobs(site_key) + hash,
+        Request::SignWithCredential {
+            root,
+            unlock,
+            site_key,
+            key,
+            ..
+        } => {
+            blobs(root) + optional_unlock(unlock) + secret + blobs(site_key) + blobs(key) + 2 * hash
+        }
+        Request::MakeCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            site_key,
+            ..
+        } => {
+            blobs(root)
+                + unlock_length(unlock)
+                + blobs(agent)
+                + secret
+                + optional_blobs(site_key)
+                + hash
+        }
+        Request::SignWithCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            site_key,
+            key,
+            ..
+        } => {
+            blobs(root)
+                + unlock_length(unlock)
+                + blobs(agent)
+                + secret
+                + blobs(site_key)
+                + blobs(key)
+                + 2 * hash
+        }
         Request::Limits => 0,
         Request::Loads { blobs, unlock } => {
             field(&blobs.public) + field(&blobs.private) + unlock.as_ref().map_or(0, unlock_length)
@@ -580,6 +770,74 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             put(&mut body, &agent.private)?;
             put(&mut body, &**agent_auth)?;
         }
+        Request::MakeCredential {
+            root,
+            unlock,
+            pin,
+            site_key,
+            rp_id_hash,
+        } => {
+            body.push(OP_MAKE_CREDENTIAL);
+            put_blobs(&mut body, root)?;
+            put_optional_unlock(&mut body, unlock.as_ref())?;
+            put(&mut body, &**pin)?;
+            put_optional_blobs(&mut body, site_key.as_ref())?;
+            put(&mut body, rp_id_hash)?;
+        }
+        Request::SignWithCredential {
+            root,
+            unlock,
+            pin,
+            site_key,
+            key,
+            rp_id_hash,
+            digest,
+        } => {
+            body.push(OP_SIGN_WITH_CREDENTIAL);
+            put_blobs(&mut body, root)?;
+            put_optional_unlock(&mut body, unlock.as_ref())?;
+            put(&mut body, &**pin)?;
+            put_blobs(&mut body, site_key)?;
+            put_blobs(&mut body, key)?;
+            put(&mut body, rp_id_hash)?;
+            put(&mut body, digest)?;
+        }
+        Request::MakeCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            site_key,
+            rp_id_hash,
+        } => {
+            body.push(OP_MAKE_CREDENTIAL_BY_MATCH);
+            put_blobs(&mut body, root)?;
+            put_unlock(&mut body, unlock)?;
+            put_blobs(&mut body, agent)?;
+            put(&mut body, &**agent_auth)?;
+            put_optional_blobs(&mut body, site_key.as_ref())?;
+            put(&mut body, rp_id_hash)?;
+        }
+        Request::SignWithCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            site_key,
+            key,
+            rp_id_hash,
+            digest,
+        } => {
+            body.push(OP_SIGN_WITH_CREDENTIAL_BY_MATCH);
+            put_blobs(&mut body, root)?;
+            put_unlock(&mut body, unlock)?;
+            put_blobs(&mut body, agent)?;
+            put(&mut body, &**agent_auth)?;
+            put_blobs(&mut body, site_key)?;
+            put_blobs(&mut body, key)?;
+            put(&mut body, rp_id_hash)?;
+            put(&mut body, digest)?;
+        }
     }
     Some(body)
 }
@@ -671,6 +929,40 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             agent: reader.blobs()?,
             agent_auth: reader.auth()?,
         },
+        OP_MAKE_CREDENTIAL => Request::MakeCredential {
+            root: reader.blobs()?,
+            unlock: reader.optional(Reader::unlock)?,
+            pin: reader.auth()?,
+            site_key: reader.optional(Reader::blobs)?,
+            rp_id_hash: reader.digest()?,
+        },
+        OP_SIGN_WITH_CREDENTIAL => Request::SignWithCredential {
+            root: reader.blobs()?,
+            unlock: reader.optional(Reader::unlock)?,
+            pin: reader.auth()?,
+            site_key: reader.blobs()?,
+            key: reader.blobs()?,
+            rp_id_hash: reader.digest()?,
+            digest: reader.digest()?,
+        },
+        OP_MAKE_CREDENTIAL_BY_MATCH => Request::MakeCredentialByMatch {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+            site_key: reader.optional(Reader::blobs)?,
+            rp_id_hash: reader.digest()?,
+        },
+        OP_SIGN_WITH_CREDENTIAL_BY_MATCH => Request::SignWithCredentialByMatch {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+            site_key: reader.blobs()?,
+            key: reader.blobs()?,
+            rp_id_hash: reader.digest()?,
+            digest: reader.digest()?,
+        },
         _ => return None,
     };
     reader.done().then_some(request)
@@ -744,6 +1036,63 @@ pub fn decode_enrolled(body: &[u8]) -> Option<Result<(Blobs, Unlock), u8>> {
             let root = reader.blobs()?;
             let unlock = reader.unlock()?;
             reader.done().then_some(Ok((root, unlock)))
+        }
+        _ => None,
+    }
+}
+
+/// The body of an answer to [`Request::MakeCredential`] or [`Request::MakeCredentialByMatch`] that
+/// made a passkey key: [`STATUS_OK`], the site key's blobs, the passkey key's blobs and its public
+/// point as one field. A refusal is the status byte alone. `None` if a blob is over 65535 bytes.
+pub fn encode_credential(made: &MadeCredential) -> Option<Vec<u8>> {
+    let mut body = vec![STATUS_OK];
+    put_blobs(&mut body, &made.site_key)?;
+    put_blobs(&mut body, &made.key)?;
+    put(&mut body, &made.public)?;
+    Some(body)
+}
+
+/// The answer to [`Request::MakeCredential`] or [`Request::MakeCredentialByMatch`] in `body`: the
+/// made key, or the status when it is a refusal. `None` for anything that is not exactly one such
+/// answer.
+pub fn decode_credential(body: &[u8]) -> Option<Result<MadeCredential, u8>> {
+    match body {
+        [status @ (STATUS_WRONG | STATUS_LOCKED | STATUS_FAILED)] => Some(Err(*status)),
+        [STATUS_OK, rest @ ..] => {
+            let mut reader = Reader(rest);
+            let site_key = reader.blobs()?;
+            let key = reader.blobs()?;
+            let public: [u8; POINT_BYTES] = reader.field()?.try_into().ok()?;
+            reader.done().then_some(Ok(MadeCredential {
+                site_key,
+                key,
+                public,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// The body of an answer to [`Request::SignWithCredential`] or
+/// [`Request::SignWithCredentialByMatch`] that signed: [`STATUS_OK`] and `r || s` as one field.
+pub fn encode_signature(signature: &[u8; SIGNATURE_BYTES]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + 2 + SIGNATURE_BYTES);
+    body.push(STATUS_OK);
+    // A field of 64 bytes always fits its two-byte length.
+    let _ = put(&mut body, signature);
+    body
+}
+
+/// The answer to [`Request::SignWithCredential`] or [`Request::SignWithCredentialByMatch`] in
+/// `body`: the signature, or the status when it is a refusal. `None` for anything that is not
+/// exactly one such answer.
+pub fn decode_signature(body: &[u8]) -> Option<Result<[u8; SIGNATURE_BYTES], u8>> {
+    match body {
+        [status @ (STATUS_WRONG | STATUS_LOCKED | STATUS_FAILED)] => Some(Err(*status)),
+        [STATUS_OK, rest @ ..] => {
+            let mut reader = Reader(rest);
+            let signature = reader.field()?.try_into().ok()?;
+            reader.done().then_some(Ok(signature))
         }
         _ => None,
     }

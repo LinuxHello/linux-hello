@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 
 pub mod watchdog;
 
-use crate::keys::{Tpm, TpmError};
+use crate::keys::{Credential, Tpm, TpmError};
 use crate::wire::{
-    decode_request, encode_enrolled, encode_limits, encode_response, read_frame, write_frame,
-    Blobs, Request, Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_request, encode_credential, encode_enrolled, encode_limits, encode_response,
+    encode_signature, read_frame, write_frame, Blobs, MadeCredential, Request, Response,
+    STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a client may take to send its whole request: a slow or silent one is dropped. It is a
@@ -276,10 +277,145 @@ impl Server {
             let _ = write_frame(&mut stream, &body);
             return;
         }
+        if let Some(body) = self.passkey(&request) {
+            let _ = write_frame(&mut stream, &body);
+            return;
+        }
         let answer = self.answer(request);
         if let Some(body) = encode_response(&answer) {
             let _ = write_frame(&mut stream, &body);
         }
+    }
+
+    /// Whether `request` checks a PIN while one more wrong try would come within `RESERVED_TRIES`
+    /// of the TPM's limit; it is then not asked of the TPM, and logged.
+    fn held_back(&mut self, request: &Request) -> bool {
+        let held = matches!(
+            request,
+            Request::Verify { .. }
+                | Request::ChangeAuth { .. }
+                | Request::HistoryMacs { .. }
+                | Request::VerifyBound { .. }
+                | Request::OpenWindow { .. }
+                | Request::MakeCredential { .. }
+                | Request::SignWithCredential { .. }
+        ) && matches!(self.tpm.has_headroom(), Ok(false));
+        if held {
+            eprintln!(
+                "linuxhello-tpm-provider: not asking the TPM: one more wrong try would lock it for everyone"
+            );
+        }
+        held
+    }
+
+    /// The answer to a passkey request (#583), or `None` for any other request. A refusal is the
+    /// status byte alone: [`STATUS_WRONG`] for a wrong PIN or a closed window, [`STATUS_LOCKED`] in
+    /// lockout, [`STATUS_FAILED`] otherwise. The `_by_match` requests carry no PIN and count
+    /// nothing, so only the two with a PIN are held back near the TPM's limit.
+    fn passkey(&mut self, request: &Request) -> Option<Vec<u8>> {
+        let made = |made: Option<Credential>| {
+            made.map(|credential| {
+                encode_credential(&MadeCredential {
+                    site_key: credential.site_key,
+                    key: credential.key,
+                    public: credential.public,
+                })
+                .unwrap_or_else(|| vec![STATUS_FAILED])
+            })
+        };
+        let signed = |signature: Option<[u8; 64]>| signature.map(|s| encode_signature(&s));
+        let outcome = match request {
+            Request::MakeCredential { .. } | Request::SignWithCredential { .. }
+                if self.held_back(request) =>
+            {
+                self.health.note(false);
+                return Some(vec![STATUS_FAILED]);
+            }
+            Request::MakeCredential {
+                root,
+                unlock,
+                pin,
+                site_key,
+                rp_id_hash,
+            } => self
+                .tpm
+                .make_credential(root, unlock.as_ref(), pin, site_key.as_ref(), rp_id_hash)
+                .map(made),
+            Request::SignWithCredential {
+                root,
+                unlock,
+                pin,
+                site_key,
+                key,
+                rp_id_hash,
+                digest,
+            } => self
+                .tpm
+                .sign_with_credential(
+                    root,
+                    unlock.as_ref(),
+                    pin,
+                    site_key,
+                    key,
+                    rp_id_hash,
+                    digest,
+                )
+                .map(signed),
+            Request::MakeCredentialByMatch {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+                site_key,
+                rp_id_hash,
+            } => self
+                .tpm
+                .make_credential_by_match(
+                    root,
+                    unlock,
+                    agent,
+                    agent_auth,
+                    site_key.as_ref(),
+                    rp_id_hash,
+                )
+                .map(made),
+            Request::SignWithCredentialByMatch {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+                site_key,
+                key,
+                rp_id_hash,
+                digest,
+            } => self
+                .tpm
+                .sign_with_credential_by_match(
+                    root, unlock, agent, agent_auth, site_key, key, rp_id_hash, digest,
+                )
+                .map(signed),
+            _ => return None,
+        };
+        Some(match outcome {
+            Ok(Some(body)) => {
+                self.health.note(false);
+                body
+            }
+            Ok(None) => {
+                self.health.note(false);
+                vec![STATUS_WRONG]
+            }
+            Err(TpmError::Locked) => {
+                self.health.note(false);
+                vec![STATUS_LOCKED]
+            }
+            Err(TpmError::Failed(text)) => {
+                // The text is the TPM stack's own and carries no PIN.
+                eprintln!("linuxhello-tpm-provider: the TPM refused a request: {text}");
+                self.health.note(true);
+                vec![STATUS_FAILED]
+            }
+        })
     }
 
     /// What the TPM says to a request.
@@ -288,18 +424,7 @@ impl Server {
         // administrator: a check of a PIN is not made when one more wrong try would come within
         // `RESERVED_TRIES` of the limit, whatever the PIN is. It is a refusal, not a failure of the
         // TPM, and the Agent reads it as "cannot check now", never as a wrong PIN.
-        if matches!(
-            request,
-            Request::Verify { .. }
-                | Request::ChangeAuth { .. }
-                | Request::HistoryMacs { .. }
-                | Request::VerifyBound { .. }
-                | Request::OpenWindow { .. }
-        ) && matches!(self.tpm.has_headroom(), Ok(false))
-        {
-            eprintln!(
-                "linuxhello-tpm-provider: not asking the TPM: one more wrong try would lock it for everyone"
-            );
+        if self.held_back(&request) {
             self.health.note(false);
             return Response {
                 status: STATUS_FAILED,
@@ -347,6 +472,12 @@ impl Server {
                 }),
             Request::EnrolWithUnlock { .. } | Request::ChangePin { .. } => Err(TpmError::Failed(
                 "an enrolment and a PIN change are answered elsewhere".into(),
+            )),
+            Request::MakeCredential { .. }
+            | Request::SignWithCredential { .. }
+            | Request::MakeCredentialByMatch { .. }
+            | Request::SignWithCredentialByMatch { .. } => Err(TpmError::Failed(
+                "a passkey request is answered elsewhere".into(),
             )),
             Request::VerifyBound { root, unlock, auth } => self
                 .tpm

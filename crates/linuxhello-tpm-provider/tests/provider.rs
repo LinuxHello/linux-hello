@@ -421,3 +421,177 @@ fn a_request_whose_client_has_already_gone_is_not_asked_of_the_tpm() {
     assert_eq!(client.verify(blobs, auth(9)), Ok(false));
     assert_eq!(soft.open().counters(), Ok((1, 4)));
 }
+
+/// The relying party of the passkey tests, as its id hash.
+const RP: [u8; 32] = [0x11; 32];
+/// What the passkey tests sign.
+const DIGEST: [u8; 32] = [0x5a; 32];
+
+#[test]
+fn a_passkey_is_made_and_signs_through_the_socket() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let agent = client.make_agent_key(auth(7)).unwrap();
+    let (root, unlock) = client
+        .enrol_with_unlock(auth(1), agent.clone(), auth(7))
+        .unwrap();
+
+    // With the PIN: the site key is made with the first passkey and kept for the next.
+    let made = client
+        .make_credential(root.clone(), Some(unlock.clone()), auth(1), None, RP)
+        .unwrap()
+        .expect("made with the right PIN");
+    let signature = client
+        .sign_with_credential(
+            root.clone(),
+            Some(unlock.clone()),
+            auth(1),
+            made.site_key.clone(),
+            made.key.clone(),
+            RP,
+            DIGEST,
+        )
+        .unwrap()
+        .expect("signed with the right PIN");
+    assert_eq!(
+        soft.open()
+            .verify_credential_signature(&made.public, &DIGEST, &signature),
+        Ok(true)
+    );
+
+    // By match, while the window is open (it is, after enrolment).
+    let second = client
+        .make_credential_by_match(
+            root.clone(),
+            unlock.clone(),
+            agent.clone(),
+            auth(7),
+            Some(made.site_key.clone()),
+            RP,
+        )
+        .unwrap()
+        .expect("made by match while the window is open");
+    assert_eq!(second.site_key, made.site_key, "the site key is kept");
+    assert_ne!(second.public, made.public, "a new passkey key");
+    let signature = client
+        .sign_with_credential_by_match(
+            root,
+            unlock,
+            agent,
+            auth(7),
+            second.site_key.clone(),
+            second.key.clone(),
+            RP,
+            DIGEST,
+        )
+        .unwrap()
+        .expect("signed by match while the window is open");
+    assert_eq!(
+        soft.open()
+            .verify_credential_signature(&second.public, &DIGEST, &signature),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_wrong_pin_makes_no_passkey_through_the_socket() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let root = client.enrol(auth(1)).unwrap();
+    assert_eq!(
+        client.make_credential(root.clone(), None, auth(2), None, RP),
+        Ok(None)
+    );
+    let made = client
+        .make_credential(root.clone(), None, auth(1), None, RP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client.sign_with_credential(root, None, auth(2), made.site_key, made.key, RP, DIGEST),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_closed_window_makes_and_signs_nothing_by_match_through_the_socket() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let agent = client.make_agent_key(auth(7)).unwrap();
+    let (root, unlock) = client
+        .enrol_with_unlock(auth(1), agent.clone(), auth(7))
+        .unwrap();
+    let made = client
+        .make_credential(root.clone(), Some(unlock.clone()), auth(1), None, RP)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client.close_window(root.clone(), unlock.clone(), agent.clone(), auth(7)),
+        Ok(())
+    );
+    assert_eq!(
+        client.make_credential_by_match(
+            root.clone(),
+            unlock.clone(),
+            agent.clone(),
+            auth(7),
+            Some(made.site_key.clone()),
+            RP,
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        client.sign_with_credential_by_match(
+            root,
+            unlock,
+            agent,
+            auth(7),
+            made.site_key,
+            made.key,
+            RP,
+            DIGEST,
+        ),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_passkey_request_is_held_back_when_one_more_wrong_try_would_lock_the_tpm() {
+    // As `the_provider_does_not_ask_the_tpm_when_one_more_wrong_try_would_lock_it_for_everyone`:
+    // a passkey request carries the PIN, and a wrong one counts.
+    let Some(soft) = SoftTpm::start() else { return };
+    if !limit_or_skip(&soft, 4) {
+        return;
+    }
+    let (path, _dir, _stop) = provider(&soft, me());
+    let client = TpmClient::new(&path);
+    let root = client.enrol(auth(1)).unwrap();
+    let made = client
+        .make_credential(root.clone(), None, auth(1), None, RP)
+        .unwrap()
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(client.verify(root.clone(), auth(9)), Ok(false));
+    }
+    assert_eq!(
+        soft.open().counters(),
+        Ok((3, 4)),
+        "three of four are spent"
+    );
+    // Even the right PIN is not tried.
+    assert_eq!(
+        client.make_credential(root.clone(), None, auth(1), Some(made.site_key.clone()), RP),
+        Err(ClientError::Failed)
+    );
+    assert_eq!(
+        client.sign_with_credential(root, None, auth(1), made.site_key, made.key, RP, DIGEST),
+        Err(ClientError::Failed)
+    );
+    assert_eq!(
+        soft.open().counters(),
+        Ok((3, 4)),
+        "nothing was spent, and the TPM is not locked"
+    );
+}

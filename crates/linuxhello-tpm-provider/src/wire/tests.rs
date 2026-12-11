@@ -565,3 +565,287 @@ fn a_loads_and_a_history_request_with_an_unlock_index_survive_the_wire() {
     longer.push(0);
     assert!(decode_request(&longer).is_none());
 }
+
+/// The four passkey requests, each with every combination of its optional fields.
+fn credential_requests() -> Vec<Request> {
+    let mut requests = Vec::new();
+    for with_unlock in [false, true] {
+        for with_site_key in [false, true] {
+            requests.push(Request::MakeCredential {
+                root: blobs(),
+                unlock: with_unlock.then(|| unlock(true)),
+                pin: auth(1),
+                site_key: with_site_key.then(blobs),
+                rp_id_hash: [0x11; 32],
+            });
+        }
+        requests.push(Request::SignWithCredential {
+            root: blobs(),
+            unlock: with_unlock.then(|| unlock(false)),
+            pin: auth(2),
+            site_key: blobs(),
+            key: blobs(),
+            rp_id_hash: [0x22; 32],
+            digest: [0x33; 32],
+        });
+    }
+    for with_site_key in [false, true] {
+        requests.push(Request::MakeCredentialByMatch {
+            root: blobs(),
+            unlock: unlock(true),
+            agent: blobs(),
+            agent_auth: auth(3),
+            site_key: with_site_key.then(blobs),
+            rp_id_hash: [0x44; 32],
+        });
+    }
+    requests.push(Request::SignWithCredentialByMatch {
+        root: blobs(),
+        unlock: unlock(true),
+        agent: blobs(),
+        agent_auth: auth(4),
+        site_key: blobs(),
+        key: blobs(),
+        rp_id_hash: [0x55; 32],
+        digest: [0x66; 32],
+    });
+    requests
+}
+
+/// `Request` has no `PartialEq` (it holds secrets), so a round trip is checked on the bytes: what
+/// decodes encodes again to the very same body, and it is the same kind of request.
+#[test]
+fn each_credential_request_round_trips() {
+    for request in credential_requests() {
+        let body = encode_request(&request).unwrap();
+        let back = decode_request(&body).expect("decodes");
+        assert_eq!(
+            std::mem::discriminant(&back),
+            std::mem::discriminant(&request)
+        );
+        assert_eq!(*encode_request(&back).unwrap(), *body);
+        // Built without growing its buffer, like every request holding an auth value.
+        assert_eq!(body.len(), request_length(&request));
+        assert_eq!(body.capacity(), request_length(&request));
+    }
+    // The optional fields come back as they went.
+    match roundtrip(&Request::MakeCredential {
+        root: blobs(),
+        unlock: Some(unlock(true)),
+        pin: auth(1),
+        site_key: None,
+        rp_id_hash: [0x11; 32],
+    }) {
+        Request::MakeCredential {
+            root,
+            unlock: u,
+            pin,
+            site_key,
+            rp_id_hash,
+        } => {
+            assert_eq!(root, blobs());
+            assert_eq!(u, Some(unlock(true)));
+            assert_eq!(*pin, [1; AUTH_BYTES]);
+            assert_eq!(site_key, None);
+            assert_eq!(rp_id_hash, [0x11; 32]);
+        }
+        _ => panic!("another request"),
+    }
+    match roundtrip(&Request::SignWithCredentialByMatch {
+        root: blobs(),
+        unlock: unlock(false),
+        agent: blobs(),
+        agent_auth: auth(4),
+        site_key: blobs(),
+        key: Blobs {
+            public: vec![7; 90],
+            private: vec![8; 128],
+        },
+        rp_id_hash: [0x55; 32],
+        digest: [0x66; 32],
+    }) {
+        Request::SignWithCredentialByMatch {
+            agent_auth,
+            key,
+            rp_id_hash,
+            digest,
+            ..
+        } => {
+            assert_eq!(*agent_auth, [4; AUTH_BYTES]);
+            assert_eq!(key.public, vec![7; 90]);
+            assert_eq!((rp_id_hash, digest), ([0x55; 32], [0x66; 32]));
+        }
+        _ => panic!("another request"),
+    }
+}
+
+/// A `MakeCredential` body without the optional fields, with an rp id hash of `hash` bytes.
+fn make_credential_body(hash: usize) -> Vec<u8> {
+    let mut body = vec![OP_MAKE_CREDENTIAL];
+    put(&mut body, &blobs().public).unwrap();
+    put(&mut body, &blobs().private).unwrap();
+    body.push(0);
+    put(&mut body, &[1; AUTH_BYTES]).unwrap();
+    body.push(0);
+    put(&mut body, &vec![0x11; hash]).unwrap();
+    body
+}
+
+/// A `SignWithCredential` body without an unlock index, with a hash and a digest of the given
+/// lengths.
+fn sign_body(hash: usize, digest: usize) -> Vec<u8> {
+    let mut body = vec![OP_SIGN_WITH_CREDENTIAL];
+    put(&mut body, &blobs().public).unwrap();
+    put(&mut body, &blobs().private).unwrap();
+    body.push(0);
+    put(&mut body, &[1; AUTH_BYTES]).unwrap();
+    for _ in 0..2 {
+        put(&mut body, &blobs().public).unwrap();
+        put(&mut body, &blobs().private).unwrap();
+    }
+    put(&mut body, &vec![0x22; hash]).unwrap();
+    put(&mut body, &vec![0x33; digest]).unwrap();
+    body
+}
+
+#[test]
+fn a_credential_request_with_a_short_hash_or_digest_is_refused() {
+    // The hand-built bodies are right at 32 bytes, so the refusals below are the lengths'.
+    assert!(matches!(
+        decode_request(&make_credential_body(32)),
+        Some(Request::MakeCredential { .. })
+    ));
+    assert!(matches!(
+        decode_request(&sign_body(32, 32)),
+        Some(Request::SignWithCredential { .. })
+    ));
+    for wrong in [0, 31, 33] {
+        assert!(decode_request(&make_credential_body(wrong)).is_none());
+        assert!(decode_request(&sign_body(wrong, 32)).is_none());
+        assert!(decode_request(&sign_body(32, wrong)).is_none());
+    }
+}
+
+#[test]
+fn an_optional_marker_other_than_zero_or_one_is_refused() {
+    let unlock_marker = 1 + 2 + blobs().public.len() + 2 + blobs().private.len();
+    let site_key_marker = unlock_marker + 1 + 2 + AUTH_BYTES;
+    let good = make_credential_body(32);
+    assert_eq!(good[unlock_marker], 0);
+    assert_eq!(good[site_key_marker], 0);
+    for at in [unlock_marker, site_key_marker] {
+        for marker in [2_u8, 0xff] {
+            let mut bad = good.clone();
+            bad[at] = marker;
+            assert!(decode_request(&bad).is_none(), "marker {marker} at {at}");
+        }
+    }
+    // The site key marker of the match request too.
+    let by_match = encode_request(&Request::MakeCredentialByMatch {
+        root: blobs(),
+        unlock: unlock(false),
+        agent: blobs(),
+        agent_auth: auth(3),
+        site_key: None,
+        rp_id_hash: [0x44; 32],
+    })
+    .unwrap();
+    let marker = by_match.len() - (2 + 32) - 1;
+    assert_eq!(by_match[marker], 0);
+    let mut bad = by_match.to_vec();
+    bad[marker] = 2;
+    assert!(decode_request(&bad).is_none());
+}
+
+#[test]
+fn a_credential_request_with_a_leftover_byte_is_refused() {
+    for request in credential_requests() {
+        let good = encode_request(&request).unwrap();
+        let mut longer = good.to_vec();
+        longer.push(0);
+        assert!(decode_request(&longer).is_none());
+        for length in 0..good.len() {
+            assert!(decode_request(&good[..length]).is_none(), "cut at {length}");
+        }
+    }
+}
+
+#[test]
+fn credential_and_signature_answers_round_trip_and_a_refusal_is_one_byte() {
+    let made = MadeCredential {
+        site_key: Blobs {
+            public: vec![1; 50],
+            private: vec![2; 160],
+        },
+        key: Blobs {
+            public: vec![3; 90],
+            private: vec![4; 128],
+        },
+        public: [0x04; 65],
+    };
+    let body = encode_credential(&made).unwrap();
+    assert_eq!(body[0], STATUS_OK);
+    assert_eq!(decode_credential(&body), Some(Ok(made)));
+    let signature = [0x5a; 64];
+    let body = encode_signature(&signature);
+    assert_eq!(body[0], STATUS_OK);
+    assert_eq!(decode_signature(&body), Some(Ok(signature)));
+
+    for status in [STATUS_WRONG, STATUS_LOCKED, STATUS_FAILED] {
+        assert_eq!(decode_credential(&[status]), Some(Err(status)));
+        assert_eq!(decode_signature(&[status]), Some(Err(status)));
+    }
+    // Nothing else: no body, a bare OK, an unknown status, a short point or signature, a refusal
+    // with bytes after it, and a byte too many.
+    assert_eq!(decode_credential(&[]), None);
+    assert_eq!(decode_signature(&[]), None);
+    assert_eq!(decode_credential(&[STATUS_OK]), None);
+    assert_eq!(decode_signature(&[STATUS_OK]), None);
+    assert_eq!(decode_credential(&[STATUS_FAILED + 1]), None);
+    assert_eq!(decode_signature(&[STATUS_WRONG, 0]), None);
+    let mut short = vec![STATUS_OK, 0, 63];
+    short.extend_from_slice(&[0; 63]);
+    assert_eq!(decode_signature(&short), None);
+    let mut longer = encode_signature(&signature);
+    longer.push(0);
+    assert_eq!(decode_signature(&longer), None);
+    let good = encode_credential(&MadeCredential {
+        site_key: blobs(),
+        key: blobs(),
+        public: [4; 65],
+    })
+    .unwrap();
+    let mut longer = good.clone();
+    longer.push(0);
+    assert_eq!(decode_credential(&longer), None);
+    for length in 1..good.len() {
+        assert_eq!(decode_credential(&good[..length]), None, "cut at {length}");
+    }
+}
+
+#[test]
+fn the_largest_credential_request_fits_in_a_frame() {
+    // Sizes from swtpm, rounded well up: a root key and K of a few hundred bytes each, A, H and a
+    // passkey key (spike 0119: 90 + 128 and 50 + 160 bytes).
+    let big = |public: usize, private: usize| Blobs {
+        public: vec![1; public],
+        private: vec![2; private],
+    };
+    let request = Request::SignWithCredentialByMatch {
+        root: big(600, 400),
+        unlock: Unlock {
+            key: big(200, 200),
+            match_branch: Some([9; 32]),
+            ..unlock(true)
+        },
+        agent: big(200, 200),
+        agent_auth: auth(4),
+        site_key: big(200, 200),
+        key: big(200, 200),
+        rp_id_hash: [0x55; 32],
+        digest: [0x66; 32],
+    };
+    let body = encode_request(&request).unwrap();
+    assert!(body.len() <= MAX_FRAME, "{} bytes", body.len());
+    assert!(write_frame(&mut Vec::new(), &body).is_ok());
+}

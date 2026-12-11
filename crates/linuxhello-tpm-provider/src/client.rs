@@ -12,8 +12,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::wire::{
-    decode_enrolled, decode_limits, decode_response, encode_request, read_frame, write_frame, Auth,
-    Blobs, Request, TpmLimits, Unlock, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_credential, decode_enrolled, decode_limits, decode_response, decode_signature,
+    encode_request, read_frame, write_frame, Auth, Blobs, MadeCredential, Request, TpmLimits,
+    Unlock, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a call to the provider may take: a TPM command takes a fraction of a second, and a
@@ -317,6 +318,137 @@ impl TpmClient {
             agent,
             agent_auth,
         })
+    }
+
+    /// Makes a passkey key for the relying party whose id hash is `rp_id_hash`, under the root key
+    /// opened with `pin` (#581). `unlock` is the root key's unlock index when it has one. Without
+    /// `site_key` the provider makes the user's site key and returns it with the passkey key.
+    /// `Ok(None)` for a wrong PIN, which counts in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout; [`ClientError::Failed`] otherwise, among them a refusal
+    /// to ask the TPM near its limit of wrong tries.
+    pub fn make_credential(
+        &self,
+        root: Blobs,
+        unlock: Option<Unlock>,
+        pin: Auth,
+        site_key: Option<Blobs>,
+        rp_id_hash: [u8; 32],
+    ) -> Result<Option<MadeCredential>, ClientError> {
+        self.made(&Request::MakeCredential {
+            root,
+            unlock,
+            pin,
+            site_key,
+            rp_id_hash,
+        })
+    }
+
+    /// Signs `digest` with the passkey key `key` for the relying party whose id hash is
+    /// `rp_id_hash`, under the root key opened with `pin` (#581): `r || s`. `Ok(None)` for a wrong
+    /// PIN, which counts in the TPM's lockout. A key of another relying party is refused by the TPM.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout; [`ClientError::Failed`] otherwise, a key of another
+    /// relying party and a refusal near the TPM's limit of wrong tries among them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_credential(
+        &self,
+        root: Blobs,
+        unlock: Option<Unlock>,
+        pin: Auth,
+        site_key: Blobs,
+        key: Blobs,
+        rp_id_hash: [u8; 32],
+        digest: [u8; 32],
+    ) -> Result<Option<[u8; 64]>, ClientError> {
+        self.signed(&Request::SignWithCredential {
+            root,
+            unlock,
+            pin,
+            site_key,
+            key,
+            rp_id_hash,
+            digest,
+        })
+    }
+
+    /// [`TpmClient::make_credential`] with the root key opened through its match branch, as a
+    /// fingerprint or face match does (#582). `Ok(None)` when the window is not open (P-06).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] for a refusal, such as a signature by another key.
+    pub fn make_credential_by_match(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        agent: Blobs,
+        agent_auth: Auth,
+        site_key: Option<Blobs>,
+        rp_id_hash: [u8; 32],
+    ) -> Result<Option<MadeCredential>, ClientError> {
+        self.made(&Request::MakeCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            site_key,
+            rp_id_hash,
+        })
+    }
+
+    /// [`TpmClient::sign_with_credential`] with the root key opened through its match branch
+    /// (#582). `Ok(None)` when the window is not open (P-06).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] for a refusal, such as a key of another relying party.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_credential_by_match(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        agent: Blobs,
+        agent_auth: Auth,
+        site_key: Blobs,
+        key: Blobs,
+        rp_id_hash: [u8; 32],
+        digest: [u8; 32],
+    ) -> Result<Option<[u8; 64]>, ClientError> {
+        self.signed(&Request::SignWithCredentialByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            site_key,
+            key,
+            rp_id_hash,
+            digest,
+        })
+    }
+
+    /// The answer to a request that makes a passkey key.
+    fn made(&self, request: &Request) -> Result<Option<MadeCredential>, ClientError> {
+        match decode_credential(&self.exchange(request)?) {
+            Some(Ok(made)) => Ok(Some(made)),
+            Some(Err(STATUS_WRONG)) => Ok(None),
+            Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// The answer to a request that signs with a passkey key.
+    fn signed(&self, request: &Request) -> Result<Option<[u8; 64]>, ClientError> {
+        match decode_signature(&self.exchange(request)?) {
+            Some(Ok(signature)) => Ok(Some(signature)),
+            Some(Err(STATUS_WRONG)) => Ok(None),
+            Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
     }
 
     /// The answer to a request whose status says yes ([`STATUS_OK`]) or no ([`STATUS_WRONG`]).
