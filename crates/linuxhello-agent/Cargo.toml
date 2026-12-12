@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 # Catches SIGTERM so that the count of wrong PINs pending on the writer thread is saved before the
 # Agent exits (#192). The crate forbids `unsafe`, and installing a signal handler needs it;
 # signal-hook keeps that `unsafe` in its registry crate, which tokio's signal support uses too.
-signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 # SHA-256 for the WebAuthn hashes (`webauthn`); already in the build through linuxhello-dbus.
 sha2 = { version = "0.11", default-features = false }
 toml = "1.1"
