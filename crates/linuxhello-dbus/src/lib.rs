@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod confinement;
 pub mod notify;
 pub mod restart;
 
@@ -21,6 +22,14 @@ pub const AGENT_BUS_NAME: &str = "io.github.LinuxHello.Agent1";
 pub const AGENT_OBJECT_PATH: &str = "/io/github/LinuxHello/Agent1";
 /// Interface of the Agent.
 pub const AGENT_INTERFACE: &str = "io.github.LinuxHello.Agent1";
+
+/// Well-known bus name of the uhid helper `linuxhello-ctap`, which creates and removes the users'
+/// virtual security keys when the Agent asks (ADR-0030, decision 1).
+pub const CTAP_BUS_NAME: &str = "io.github.LinuxHello.Ctap1";
+/// Object path of the uhid helper.
+pub const CTAP_OBJECT_PATH: &str = "/io/github/LinuxHello/Ctap1";
+/// Interface of the uhid helper, with its members `CreateKey` and `RemoveKey`.
+pub const CTAP_INTERFACE: &str = "io.github.LinuxHello.Ctap1";
 
 /// The prefix of every error name the Agent answers with (ADR-0014, amendment 2026-11-17).
 pub const ERROR_PREFIX: &str = "io.github.LinuxHello.Error";
@@ -49,6 +58,11 @@ pub const CAPABILITIES: &[&str] = &[
     "Authenticate",
     "ChangePin",
     "Closed",
+    "CtapCancel",
+    "CtapGetAssertion",
+    "CtapGetInfo",
+    "CtapMakeCredential",
+    "CtapStatus",
     "DeleteFace",
     "DeleteFingerprint",
     "EnrolFace",
@@ -261,6 +275,37 @@ pub const METHOD_AUTHENTICATE: &str = "Authenticate";
 /// Method that announces a PIN: the opener of a prompt is about to send one on the PIN socket
 /// (ADR-0021, amendment 2026-11-18).
 pub const METHOD_EXPECT_PIN: &str = "ExpectPin";
+
+/// The account the uhid helper `linuxhello-ctap` runs as: the only caller the Agent serves a CTAP2
+/// request from (ADR-0033, decision 2).
+pub const CTAP_ACCOUNT: &str = "linuxhello-ctap";
+
+/// Method that answers a browser's `authenticatorGetInfo` for the key of a user (ADR-0033).
+pub const METHOD_CTAP_GET_INFO: &str = "CtapGetInfo";
+/// Method that answers a browser's `authenticatorMakeCredential`: create a passkey (ADR-0033).
+pub const METHOD_CTAP_MAKE_CREDENTIAL: &str = "CtapMakeCredential";
+/// Method that answers a browser's `authenticatorGetAssertion`: sign in with a passkey (ADR-0033).
+pub const METHOD_CTAP_GET_ASSERTION: &str = "CtapGetAssertion";
+/// Method that ends a pending CTAP2 request: the browser cancelled it (ADR-0033, decision 6).
+pub const METHOD_CTAP_CANCEL: &str = "CtapCancel";
+/// Unicast signal to the helper: a pending CTAP2 request now waits for the user (ADR-0033).
+pub const SIGNAL_CTAP_STATUS: &str = "CtapStatus";
+
+/// The CTAP2 status bytes the Agent answers with (CTAP 2.2, section 8.2), which the helper passes to
+/// the browser unchanged.
+pub mod ctap_status {
+    /// The request succeeded (`CTAP2_OK`).
+    pub const OK: u8 = 0x00;
+    /// The request was cancelled (`CTAP2_ERR_KEEPALIVE_CANCEL`).
+    pub const KEEPALIVE_CANCEL: u8 = 0x2D;
+    /// No passkey fits the request (`CTAP2_ERR_NO_CREDENTIALS`).
+    pub const NO_CREDENTIALS: u8 = 0x2E;
+    /// The user did not act in time (`CTAP2_ERR_USER_ACTION_TIMEOUT`).
+    pub const USER_ACTION_TIMEOUT: u8 = 0x2F;
+    /// The `CtapStatus` value: the request waits for the user's presence (CTAPHID keep-alive
+    /// status `UPNEEDED`).
+    pub const WAITS_FOR_USER: u8 = 2;
+}
 
 /// Method that returns the interface version and the optional members the Agent supports.
 pub const METHOD_GET_CAPABILITIES: &str = "GetCapabilities";
@@ -675,6 +720,25 @@ mod tests {
     }
 
     #[test]
+    fn ctap_names_are_the_ones_in_adr_0030() {
+        assert_eq!(CTAP_BUS_NAME, "io.github.LinuxHello.Ctap1");
+        assert_eq!(CTAP_OBJECT_PATH, "/io/github/LinuxHello/Ctap1");
+        assert_eq!(CTAP_INTERFACE, "io.github.LinuxHello.Ctap1");
+    }
+
+    #[test]
+    fn ctap_object_path_matches_bus_name() {
+        let expected = format!("/{}", CTAP_BUS_NAME.replace('.', "/"));
+        assert_eq!(CTAP_OBJECT_PATH, expected);
+    }
+
+    #[test]
+    fn ctap_names_use_the_reserved_prefix() {
+        assert!(CTAP_BUS_NAME.starts_with("io.github.LinuxHello."));
+        assert_eq!(CTAP_INTERFACE, CTAP_BUS_NAME);
+    }
+
+    #[test]
     fn prompt_id_is_the_same_on_both_sides() {
         let id1 = PromptId::derive("sddm", "tty3", "c12");
         let id2 = PromptId::derive("sddm", "tty3", "c12");
@@ -888,6 +952,15 @@ mod tests {
     fn capabilities_name_the_version() {
         assert_eq!(INTERFACE_VERSION, 1);
         assert!(CAPABILITIES.contains(&"GetCapabilities"));
+        for member in [
+            METHOD_CTAP_GET_INFO,
+            METHOD_CTAP_MAKE_CREDENTIAL,
+            METHOD_CTAP_GET_ASSERTION,
+            METHOD_CTAP_CANCEL,
+            SIGNAL_CTAP_STATUS,
+        ] {
+            assert!(CAPABILITIES.contains(&member), "{member}");
+        }
         let mut sorted = CAPABILITIES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();

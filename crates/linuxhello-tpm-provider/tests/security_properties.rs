@@ -14,13 +14,6 @@ fn credential_for_another_relying_party_is_never_returned() {
     unimplemented!("P-03: write this test when it is unblocked");
 }
 
-/// P-06: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, blocked: the TPM policy of ADR-0029 is not built yet"]
-fn biometric_match_outside_a_tpm_bounded_window_does_not_load_a_key() {
-    unimplemented!("P-06: write this test when it is unblocked");
-}
-
 /// P-08: see `docs/security/properties.md`.
 #[test]
 #[ignore = "placeholder, not blocked: the key service exists (`src/keys.rs`); no test of this property is written yet"]

@@ -18,9 +18,13 @@ use std::time::Duration;
 
 use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
 use linuxhello_agent::audit::Audit;
-use linuxhello_agent::bus::logind::{watch, LogindProbe, LogindSessions};
+use linuxhello_agent::bus::ctap::Pending;
+use linuxhello_agent::bus::logind::{
+    watch, watch_sessions, LogindFront, LogindProbe, LogindSessions,
+};
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
+use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
@@ -29,6 +33,7 @@ use linuxhello_agent::methods::pin::{
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
+use linuxhello_agent::passkey::{NoPrompt, PasskeyBackend, TpmKeys};
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::PinRecordStore;
@@ -37,7 +42,9 @@ use linuxhello_agent::policy::load;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::{prompt_hosts_from, Config};
 use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
+use linuxhello_agent::vkey::{CtapHelper, HeldKeys, VirtualKeys};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
+use linuxhello_dbus::CTAP_ACCOUNT;
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
 
@@ -186,6 +193,45 @@ fn close_unlock_windows(closer: Arc<dyn Closer>) {
     });
 }
 
+/// Starts the virtual key manager on a thread of its own (ADR-0025, decision 3; #533, #567): it
+/// keeps a user's virtual key only while that user's session is in front on its seat and unlocked.
+/// It creates no key before its first complete reading of logind (decision 4). When the system bus
+/// closes it removes every key it asked for, because it can no longer follow logind (fail closed),
+/// and listens again after [`LOGIND_RETRY`]; the same set of keys lives across the retries.
+/// Before it removes a key it ends that key's CTAP2 request in `pending` (ADR-0033, decision 6;
+/// #570). Returns the keys it holds, which the `Ctap*` members serve requests for.
+fn follow_virtual_keys(pending: Pending) -> HeldKeys {
+    let mut keys = VirtualKeys::new(CtapHelper::system());
+    keys.on_removal(Box::new(move |uid| pending.end_key(uid)));
+    let holders = keys.holders();
+    std::thread::spawn(move || {
+        let front = LogindFront::system();
+        loop {
+            let watched = futures_lite::future::block_on(watch_sessions(None, || {
+                keys.refresh(front.sessions());
+            }));
+            if let Err(error) = watched {
+                eprintln!("linuxhello-agent: cannot listen to logind: {error}");
+            }
+            keys.refresh(None);
+            std::thread::sleep(LOGIND_RETRY);
+        }
+    });
+    holders
+}
+
+/// The uid of the uhid helper's account `linuxhello-ctap`, the only caller the `Ctap*` members
+/// serve (ADR-0033, decision 2), read once from `/etc/passwd`. A missing account, or one that is
+/// root, leaves it unknown, and every `Ctap*` call is then `Denied` (fail closed).
+fn ctap_account() -> Option<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let (accounts, problems) = prompt_hosts_from(Some(CTAP_ACCOUNT), &passwd);
+    for problem in problems {
+        eprintln!("linuxhello-agent: the security key helper's account: {problem}");
+    }
+    accounts.first().copied()
+}
+
 /// The file that keeps the PIN lockout records across a restart, in the state directory.
 const PIN_LOCK_FILE: &str = "/var/lib/linuxhello/pinlock.toml";
 
@@ -289,11 +335,18 @@ async fn run() -> zbus::Result<()> {
         TPM_SOCKET,
     )
     .with_audit(Arc::new(Audit::journal()));
+    let mut passkey_keys = TpmKeys::new(
+        PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
+        TPM_SOCKET,
+    );
     if let Some(agent) = agent_key() {
+        passkey_keys = passkey_keys.with_agent_key(Arc::clone(&agent));
         tpm = tpm.with_agent_key(agent);
     }
     let tpm = Arc::new(tpm);
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
+    let ctap_pending = Pending::default();
+    let key_holders = follow_virtual_keys(ctap_pending.clone());
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
     let key_probe: Arc<dyn KeyProbe> = Arc::new(CachedKeyProbe::new(Arc::clone(&tpm)));
@@ -305,6 +358,7 @@ async fn run() -> zbus::Result<()> {
     let store = UserPolicyStore::new(USER_POLICY_ROOT).with_admin_layer(ADMIN_POLICY_DIR, 0);
     let policies = store.clone();
     let policies_for_faces = store.clone();
+    let policies_for_passkeys = store.clone();
     let extras = Extras {
         audit: Some(Audit::journal()),
         pin_socket,
@@ -342,6 +396,31 @@ async fn run() -> zbus::Result<()> {
         // The PIN that `SetUserPolicy` asks before it stores a layer (ADR-0018, amendment of
         // 2026-12-06).
         pin_verifier: Some(Arc::clone(&verifier_for_pin_change)),
+        // The CTAP2 members (ADR-0033, #558, #570): only the helper's account, only for a key the
+        // virtual key manager holds; a removed key's request ends first. The back end serves
+        // TPM passkeys routed by the user's policy (#587), resident ones kept in each user's
+        // Credential Index next to the PIN record (#588), behind `NoPrompt` until the confined
+        // prompt exists (#175, decision #590): every ceremony is refused for now.
+        ctap_account: ctap_account(),
+        key_holders: Some(Arc::new(key_holders)),
+        ctap_backend: Some(Arc::new(
+            PasskeyBackend::new(
+                Arc::new(passkey_keys),
+                Arc::new(NoPrompt),
+                Arc::new(move |uid, rp_id| {
+                    policies_for_passkeys
+                        .policy_of(uid)
+                        .decision_for(rp_id)
+                        .provider
+                }),
+                Arc::new(Audit::journal()),
+            )
+            .with_index(Arc::new(CredentialIndex::new(
+                USER_POLICY_ROOT,
+                rustix::process::getuid().as_raw(),
+            ))),
+        )),
+        ctap_pending: Some(ctap_pending),
     };
     let connection = serve_with_extras(
         Builder::system(),
@@ -371,37 +450,13 @@ async fn run() -> zbus::Result<()> {
 /// The AppArmor profile the Agent must run under.
 const PROFILE: &str = "linuxhello-agent";
 
-/// Where the kernel gives a process its AppArmor label: the AppArmor file first, which is right
-/// when several security modules are stacked, then the older shared one.
-const LABEL_FILES: [&str; 2] = [
-    "/proc/self/attr/apparmor/current",
-    "/proc/self/attr/current",
-];
-
 /// Whether `label`, the text of a label file, says the Agent's profile enforces this process:
 /// `linuxhello-agent (enforce)`, or a stack of it with `unconfined`, as Ubuntu 26.04 starts the
 /// unit (`linuxhello-agent//&unconfined (enforce)`), which enforces exactly the Agent's profile.
 /// A complain-mode or mixed label, another profile, a child profile and `unconfined` alone do not
 /// count (`only_the_agents_profile_in_enforce_mode_counts`, P-24).
 fn enforced(label: &str) -> bool {
-    let Some(stack) = label
-        .trim_end_matches(['\n', '\0'])
-        .strip_suffix(" (enforce)")
-    else {
-        return false;
-    };
-    let parts: Vec<&str> = stack.split("//&").collect();
-    parts.contains(&PROFILE) && parts.iter().all(|p| *p == PROFILE || *p == "unconfined")
-}
-
-/// The process's own AppArmor label, from the first label file that can be read and is not empty;
-/// `None` when there is none, which counts as not confined.
-fn own_label() -> Option<String> {
-    LABEL_FILES.iter().find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .filter(|label| !label.trim().is_empty())
-    })
+    linuxhello_dbus::confinement::enforced(label, PROFILE)
 }
 
 /// Before anything holds a secret: makes the process not dumpable, so that neither a core file nor
@@ -416,7 +471,7 @@ fn own_label() -> Option<String> {
 fn guard() -> Result<(), String> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
         .map_err(|e| format!("cannot mark the process not dumpable: {e}"))?;
-    match own_label() {
+    match linuxhello_dbus::confinement::own_label() {
         Some(label) if enforced(&label) => Ok(()),
         label => Err(format!(
             "refusing to start: the AppArmor profile linuxhello-agent does not enforce this process (its label is {:?})",

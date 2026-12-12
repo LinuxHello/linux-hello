@@ -4,7 +4,7 @@
 
 | Role | Who | Responsibilities |
 | :-- | :-- | :-- |
-| Maintainer and architect | @atterdag (Valdemar Lemche) | Owns the architecture, threat model and security properties; final say on merges and releases |
+| Maintainer and architect | @atterdag (Valdemar Lemche) | Owns the architecture, threat model and security properties; final say on merges and releases; certifies what the lead merges (ADR-0032) |
 | Contributors | Anyone, under the DCO | Issues, pull requests, reviews |
 
 Code is largely written with AI assistance. The maintainer reviews **behaviour**: every security property is written in plain language and backed by a test whose name states it. Upstream maintainers (credentialsd, Howdy, KDE) review contributions made to their projects, and an external security audit precedes any release that anyone should rely on.

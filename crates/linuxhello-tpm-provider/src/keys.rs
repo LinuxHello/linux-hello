@@ -33,6 +33,10 @@
 //! a reboot empties, with the PIN-proof key K that proves the PIN to it (ADR-0029, decisions 2 and
 //! 3; the nested module `unlock`).
 //!
+//! And it makes each passkey key, a child of the root key whose password the TPM derives from the
+//! relying party with the user's site key, so the TPM refuses it for any other relying party, and
+//! signs with it (spike 0119, P-03; the nested module `credential`).
+//!
 //! Not here yet: persistent handles (the blobs are kept on disk, so a primary is made again,
 //! identically, from the owner hierarchy's seed, when needed).
 //!
@@ -63,8 +67,10 @@ use zeroize::Zeroizing;
 use crate::wire::TpmLimits;
 
 pub use crate::wire::{Blobs, AUTH_BYTES};
+pub use credential::Credential;
 pub use unlock::Unlock;
 
+mod credential;
 mod unlock;
 
 /// How many wrong tries before its limit the TPM is left alone: the provider never spends the last

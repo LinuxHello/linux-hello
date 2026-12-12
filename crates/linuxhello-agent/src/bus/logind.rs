@@ -23,6 +23,10 @@
 //! Only signals that the bus says come from logind's own name are read, and a session's user is read
 //! from logind, never from the message (`logind_signals_become_unlock_events`).
 //!
+//! For the virtual keys (`crate::vkey`, ADR-0025, #533), [`LogindFront`] reads the facts of every
+//! session that decide who is in front, and [`watch_sessions`] says when any of them may have
+//! changed: a session came or went, locked or unlocked, or its `Active` or `LockedHint` changed.
+//!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 //!
 //! [fail closed]: https://github.com/LinuxHello/linux-hello-architecture/blob/main/arc42/12-glossary.md#fail-closed
@@ -36,6 +40,7 @@ use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::audit::SensorsRefusal;
 use crate::unlock::{Sessions, UnlockEvent};
+use crate::vkey::SessionFacts;
 use futures_lite::StreamExt;
 use zbus::message::Type;
 use zbus::{MatchRule, MessageStream, OwnedFd};
@@ -401,6 +406,160 @@ pub async fn watch(
     Ok(())
 }
 
+/// The interface of D-Bus properties.
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+/// The facts of logind's sessions that decide who holds a virtual key, asked over the system bus.
+pub struct LogindFront {
+    /// The bus to ask on: the system bus, or another address in a test.
+    address: Option<String>,
+    /// How long logind has to answer all the questions of one reading.
+    limit: Duration,
+}
+
+impl LogindFront {
+    /// The reader of the Agent: the system bus and the limit of [`ASK_LIMIT`].
+    pub fn system() -> Self {
+        Self {
+            address: None,
+            limit: ASK_LIMIT,
+        }
+    }
+
+    /// The reader on the bus at `address`, with its own `limit`, for a test with a fake logind.
+    pub fn at(address: &str, limit: Duration) -> Self {
+        Self {
+            address: Some(address.to_string()),
+            limit,
+        }
+    }
+
+    /// The facts of every session, read on a thread of its own so that the limit holds; `None`
+    /// when logind does not answer in time, or any answer is missing or of another type.
+    pub fn sessions(&self) -> Option<Vec<SessionFacts>> {
+        let address = self.address.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(futures_lite::future::block_on(read_sessions(address)));
+        });
+        receiver.recv_timeout(self.limit).ok().flatten()
+    }
+}
+
+/// `ListSessions`, then the properties of each session.
+async fn read_sessions(address: Option<String>) -> Option<Vec<SessionFacts>> {
+    let connection = connect(address.as_deref()).await.ok()?;
+    let reply = connection
+        .call_method(
+            Some(LOGIND),
+            MANAGER_PATH,
+            Some(MANAGER),
+            "ListSessions",
+            &(),
+        )
+        .await
+        .ok()?;
+    let sessions: Vec<(String, u32, String, String, OwnedObjectPath)> =
+        reply.body().deserialize().ok()?;
+    let mut facts = Vec::with_capacity(sessions.len());
+    for (_id, _uid, _name, _seat, path) in sessions {
+        let reply = connection
+            .call_method(
+                Some(LOGIND),
+                path.as_str(),
+                Some(PROPERTIES),
+                "GetAll",
+                &(SESSION,),
+            )
+            .await
+            .ok()?;
+        let properties: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
+        facts.push(session_facts(&properties)?);
+    }
+    Some(facts)
+}
+
+/// The facts of one session from its properties, `None` when one is missing or has another type
+/// (`a_session_without_all_its_facts_is_no_reading`). The user is logind's `User`, never the
+/// uid in the list.
+fn session_facts(properties: &HashMap<String, OwnedVariant>) -> Option<SessionFacts> {
+    let (uid, _user): (u32, OwnedObjectPath) =
+        properties.get("User")?.try_clone().ok()?.try_into().ok()?;
+    let (seat, _seat): (String, OwnedObjectPath) =
+        properties.get("Seat")?.try_clone().ok()?.try_into().ok()?;
+    let class = String::try_from(properties.get("Class")?.try_clone().ok()?).ok()?;
+    Some(SessionFacts {
+        uid,
+        seat,
+        class,
+        active: bool::try_from(properties.get("Active")?).ok()?,
+        locked: bool::try_from(properties.get("LockedHint")?).ok()?,
+        remote: bool::try_from(properties.get("Remote")?).ok()?,
+    })
+}
+
+/// Whether a `PropertiesChanged` of `interface` may change who is in front: a session's `Active`
+/// or `LockedHint` changed or was invalidated (`only_active_and_locked_hint_change_who_is_in_front`).
+fn changes_who_is_in_front(
+    interface: &str,
+    changed: &HashMap<String, OwnedVariant>,
+    invalidated: &[String],
+) -> bool {
+    interface == SESSION
+        && ["Active", "LockedHint"]
+            .iter()
+            .any(|name| changed.contains_key(*name) || invalidated.iter().any(|i| i == name))
+}
+
+/// Watches logind on the system bus, or on `address` in a test, and calls `on_change` once as soon
+/// as it listens, so that the first reading misses nothing, and again after each signal from
+/// logind that may change who is in front: `SessionNew`, `SessionRemoved`, a session's `Lock` or
+/// `Unlock`, and a change of its `Active` or `LockedHint`. Signals from anyone but logind's own
+/// name are not heard.
+///
+/// # Errors
+///
+/// When the bus cannot be reached or the match cannot be added; it returns when the bus closes.
+pub async fn watch_sessions(
+    address: Option<&str>,
+    mut on_change: impl FnMut(),
+) -> zbus::Result<()> {
+    let connection = connect(address).await?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(LOGIND)
+        .path_namespace(MANAGER_PATH)
+        .build()?;
+    let mut stream = MessageStream::for_match_rule(rule, &connection, None).await?;
+    on_change();
+    while let Some(message) = stream.next().await {
+        let Ok(message) = message else { continue };
+        let header = message.header();
+        let (Some(interface), Some(member)) = (header.interface(), header.member()) else {
+            continue;
+        };
+        match (interface.as_str(), member.as_str()) {
+            (MANAGER, "SessionNew" | "SessionRemoved") | (SESSION, "Lock" | "Unlock") => {
+                on_change();
+            }
+            (PROPERTIES, "PropertiesChanged") => {
+                let Ok((changed_interface, changed, invalidated)) =
+                    message
+                        .body()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+                else {
+                    continue;
+                };
+                if changes_who_is_in_front(&changed_interface, &changed, &invalidated) {
+                    on_change();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// `Remote`, the id of `Seat` and `Active` from the properties of a session, `None` when one is
 /// missing or has another type (`a_session_without_the_three_facts_is_unknown`).
 fn facts_of(properties: &HashMap<String, OwnedVariant>) -> Option<(bool, String, bool)> {
@@ -441,6 +600,38 @@ mod tests {
         let mut other = HashMap::new();
         other.insert("Active".to_string(), OwnedVariant::from(true));
         assert!(!locked_hint_turned_on(SESSION, &other));
+    }
+
+    #[test]
+    fn only_active_and_locked_hint_change_who_is_in_front() {
+        let one = |name: &str| {
+            let mut changed = HashMap::new();
+            changed.insert(name.to_string(), OwnedVariant::from(true));
+            changed
+        };
+        assert!(changes_who_is_in_front(SESSION, &one("Active"), &[]));
+        assert!(changes_who_is_in_front(SESSION, &one("LockedHint"), &[]));
+        assert!(changes_who_is_in_front(
+            SESSION,
+            &HashMap::new(),
+            &["Active".to_string()]
+        ));
+        assert!(!changes_who_is_in_front(SESSION, &one("IdleHint"), &[]));
+        assert!(!changes_who_is_in_front(MANAGER, &one("Active"), &[]));
+    }
+
+    #[test]
+    fn a_session_without_all_its_facts_is_no_reading() {
+        assert_eq!(session_facts(&HashMap::new()), None);
+        let mut properties = HashMap::new();
+        properties.insert("Active".to_string(), OwnedVariant::from(true));
+        properties.insert("LockedHint".to_string(), OwnedVariant::from(false));
+        properties.insert("Remote".to_string(), OwnedVariant::from(false));
+        assert_eq!(
+            session_facts(&properties),
+            None,
+            "User, Seat and Class are missing"
+        );
     }
 
     #[test]

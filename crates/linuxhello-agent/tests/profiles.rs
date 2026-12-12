@@ -324,18 +324,27 @@ fn statements(prefix: &str) -> Vec<String> {
 }
 
 #[test]
-fn agent_profile_receives_only_name_owner_changed_from_the_bus_the_scan_and_enrolment_steps_from_fprintd_and_loginds_lock_logout_and_sleep(
-) {
+fn agent_profile_receives_only_name_owner_changed_the_fprintd_steps_and_loginds_session_signals() {
     let received = statements("dbus receive");
-    assert_eq!(received.len(), 6, "six receive rules: {received:?}");
-    // logind's four signals for the unlock state manager (#502), one member each, from logind's
-    // label, on logind's paths only.
+    assert_eq!(received.len(), 8, "eight receive rules: {received:?}");
+    // logind's signals for the unlock state manager (#502) and the virtual key (ADR-0025, #533,
+    // #567), one member each, from logind's label, on logind's paths only.
     let from_logind: Vec<&String> = received
         .iter()
         .filter(|r| r.contains("path=/org/freedesktop/login1"))
         .collect();
-    assert_eq!(from_logind.len(), 4, "{from_logind:?}");
+    assert_eq!(from_logind.len(), 6, "{from_logind:?}");
     for (path, interface, member) in [
+        (
+            "path=/org/freedesktop/login1 ",
+            "org.freedesktop.login1.Manager",
+            "SessionNew",
+        ),
+        (
+            "path=/org/freedesktop/login1/session/* ",
+            "org.freedesktop.login1.Session",
+            "Unlock",
+        ),
         (
             "path=/org/freedesktop/login1 ",
             "org.freedesktop.login1.Manager",
@@ -395,7 +404,8 @@ fn agent_profile_talks_to_fprintd_and_polkit_and_to_no_other_service() {
                 || rule.contains("path=/io/github/LinuxHello/Agent1")
                 || (rule.contains("peer=(name=org.freedesktop.PolicyKit1)")
                     && rule.contains("member=CheckAuthorization"))
-                || rule.contains("peer=(name=org.freedesktop.login1)"),
+                || rule.contains("peer=(name=org.freedesktop.login1)")
+                || rule.contains("peer=(name=io.github.LinuxHello.Ctap1)"),
             "a send rule with another peer: {rule}"
         );
     }
@@ -404,6 +414,37 @@ fn agent_profile_talks_to_fprintd_and_polkit_and_to_no_other_service() {
         .any(|r| r.contains("peer=(name=net.reactivated.Fprint)")
             && r.contains("interface=net.reactivated.Fprint.{Manager,Device}")));
     assert!(profile_rules().contains(&"/etc/passwd r,".to_string()));
+}
+
+/// The virtual key (ADR-0025, decision 3; #533, #567): the Agent asks the CTAP helper to create a
+/// user's key and to remove it, and calls nothing else of the helper.
+#[test]
+fn agent_profile_calls_only_create_key_and_remove_key_on_the_helper() {
+    let to_helper: Vec<String> = statements("dbus send")
+        .into_iter()
+        .filter(|r| r.contains("io.github.LinuxHello.Ctap1"))
+        .collect();
+    assert_eq!(to_helper.len(), 2, "{to_helper:?}");
+    for rule in &to_helper {
+        assert!(rule.contains("path=/io/github/LinuxHello/Ctap1 "), "{rule}");
+        assert!(
+            rule.contains("interface=io.github.LinuxHello.Ctap1 "),
+            "{rule}"
+        );
+        assert!(
+            rule.contains("peer=(name=io.github.LinuxHello.Ctap1)"),
+            "{rule}"
+        );
+        assert!(!rule.contains('{'), "no member list: {rule}");
+    }
+    for member in ["CreateKey", "RemoveKey"] {
+        assert!(
+            to_helper
+                .iter()
+                .any(|r| r.contains(&format!("member={member} "))),
+            "{member}: {to_helper:?}"
+        );
+    }
 }
 
 /// The Agent asks logind where a `sudo` or `session` caller is (ADR-0023, amendment of 2026-11-23;

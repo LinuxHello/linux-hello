@@ -25,6 +25,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::api::PeerName;
+use crate::bus::ctap::Command;
 use crate::policy::load::Fault;
 use linuxhello_dbus::PromptResult;
 
@@ -68,6 +69,9 @@ const ID_WINDOW: &str = "4be8d21f6c7a4e0d93f5a1b2c8e6d704";
 
 /// `MESSAGE_ID` of a record that says refusal records were dropped by the rate limit.
 const ID_SUPPRESSED: &str = "7d3f2c1e9b8a4f60a5e1c2d3b4a59687";
+
+/// `MESSAGE_ID` of a passkey ceremony the Agent answered (#587).
+const ID_PASSKEY: &str = "50f0657d02ee462ea07daeb261461fb3";
 
 /// How many refusal records one uid may cause per window, for each kind of refusal.
 const REFUSAL_BURST: u32 = 5;
@@ -237,6 +241,17 @@ enum Kind {
     /// The Agent's close of the user's unlock window failed or took too long: the window is as the
     /// TPM has it, possibly still open (ADR-0029: "a missed lock").
     WindowNotClosed(CloseCause),
+    /// The Agent answered a passkey ceremony of the user with a CTAP2 status (#587).
+    Passkey {
+        /// Which ceremony.
+        command: Command,
+        /// The CTAP2 status byte of the answer.
+        status: u8,
+        /// The provider the policy routed it to: `tpm` or `keepassxc`.
+        provider: &'static str,
+        /// The first 8 bytes of SHA-256 of the relying party id; never its name.
+        rp_hash: [u8; 8],
+    },
     /// `count` records of the refusal kind named `of` were dropped by the rate limit.
     Suppressed {
         /// The event word of the dropped records.
@@ -329,6 +344,27 @@ impl Event {
     pub fn job_ended(subject: u32, action: Action, result: PromptResult) -> Self {
         Self {
             kind: Kind::JobEnded { action, result },
+            uid: Some(subject),
+            peer: None,
+        }
+    }
+
+    /// A passkey ceremony of `subject` answered with `status`: the command, the provider and the
+    /// first 8 bytes of the relying party's hash are recorded, never the relying party's name.
+    pub fn passkey(
+        subject: u32,
+        command: Command,
+        status: u8,
+        provider: &'static str,
+        rp_hash: [u8; 8],
+    ) -> Self {
+        Self {
+            kind: Kind::Passkey {
+                command,
+                status,
+                provider,
+                rp_hash,
+            },
             uid: Some(subject),
             peer: None,
         }
@@ -460,6 +496,13 @@ impl Event {
                 "failed",
                 "unlock window could not be closed: it stays as the TPM has it until the next close or reboot",
             ),
+            Kind::Passkey { status, .. } => (
+                if status == 0 { "5" } else { "4" },
+                ID_PASSKEY,
+                "passkey",
+                if status == 0 { "done" } else { "refused" },
+                "passkey ceremony answered",
+            ),
             Kind::Suppressed { .. } => (
                 "4",
                 ID_SUPPRESSED,
@@ -491,6 +534,23 @@ impl Event {
         }
         if let Kind::PolicyPinOnly(fault) = self.kind {
             fields.push(("LH_FAULT", fault.word().to_string()));
+        }
+        if let Kind::Passkey {
+            command,
+            status,
+            provider,
+            rp_hash,
+        } = self.kind
+        {
+            let command = match command {
+                Command::MakeCredential => "make_credential",
+                Command::GetAssertion => "get_assertion",
+            };
+            fields.push(("LH_COMMAND", command.to_string()));
+            fields.push(("LH_STATUS", format!("0x{status:02x}")));
+            fields.push(("LH_PROVIDER", provider.to_string()));
+            let hex: String = rp_hash.iter().map(|b| format!("{b:02x}")).collect();
+            fields.push(("LH_RP_HASH", hex));
         }
         if let Kind::Suppressed { of, count } = self.kind {
             fields.push(("LH_SUPPRESSED_EVENT", of.to_string()));

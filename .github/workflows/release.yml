@@ -2,7 +2,8 @@ name: Release
 
 # A release is a crate tag such as agent-v0.1.0 (GOVERNANCE.md, repository topology).
 # Nothing is published unless, in order (ADR-0006):
-#   1. the tagged commit is on main and has a verified quality-gate attestation;
+#   1. the tagged commit is on main, has a verified quality-gate attestation and is certified under
+#      the DCO: signed off, or covered by the maintainer's certification tag (ADR-0032);
 #   2. the binaries, source archive and SBOM are built from that commit;
 #   3. build provenance and an SBOM attestation are signed with Sigstore;
 #   4. the publish job verifies every attestation and checksum again.
@@ -32,6 +33,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/verify-quality-gate.sh "$GITHUB_SHA" refs/heads/main
+      - name: Every commit up to it is certified (ADR-0032)
+        run: bash scripts/ci/dco-check.sh certified "$GITHUB_SHA"
 
   # The build compiles third-party code (build scripts, proc macros, cargo-cyclonedx), so it has no
   # permission to sign: it can read the repository and nothing else. The signing job below never

@@ -4,7 +4,7 @@ Follow [AGENTS.md](../AGENTS.md) at the repository root. It is the single source
 
 In this repository Copilot is the **assistant** ([ADR-0004](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0004-agent-roles.md)): it writes pull request summaries and commit messages and reviews pull requests with suggested changes. It commits only when the maintainer accepts a suggestion or asks it to fix something.
 
-Prefer review comments with suggestion blocks, which the maintainer can commit with "Commit suggestion". Any commit Copilot authors itself has no DCO sign-off and needs the maintainer's certification before merge ([AGENTS.md](../AGENTS.md#copilot-suggestions-and-the-dco)).
+Prefer review comments with suggestion blocks, which the maintainer can commit with "Commit suggestion". Any commit Copilot authors itself has no DCO sign-off; the maintainer certifies the pull request when he merges it ([AGENTS.md](../AGENTS.md#certification-under-the-dco)).
 
 ## Pull request summaries
 

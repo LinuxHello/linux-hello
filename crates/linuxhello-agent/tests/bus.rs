@@ -437,7 +437,10 @@ fn pin_is_never_a_dbus_message_body() {
         // a prompt id and nothing secret (ADR-0021, amendment 2026-11-18); `SetPin` and `ChangePin`
         // start setting and changing the caller's PIN and carry a prompt id alone: the PINs go on
         // the socket (ADR-0021, amendment 2026-11-20); `GetPinState` says whether the caller has a
-        // PIN and when it was set, never the PIN (ADR-0027, point 1).
+        // PIN and when it was set, never the PIN (ADR-0027, point 1). `CtapMakeCredential` is the
+        // name ADR-0033 fixes for a browser's `authenticatorMakeCredential`: a WebAuthn credential
+        // is a passkey, whose private key never leaves the provider; the call carries a hash, ids
+        // and names, and returns the public credential id and an attestation, nothing secret.
         let names_only = {
             let mut text = xml.clone();
             while let (Some(start), Some(end)) = (text.find("<!--"), text.find("-->")) {
@@ -452,6 +455,7 @@ fn pin_is_never_a_dbus_message_body() {
                 "ExpectPin",
                 "SetPin",
                 "ChangePin",
+                "CtapMakeCredential",
             ]
             .contains(&name)
             {

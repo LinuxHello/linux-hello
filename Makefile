@@ -54,6 +54,7 @@ hygiene:
 	bash scripts/ci/test-prototype-lock-screen.sh
 	bash scripts/ci/test-verify-quality-gate.sh
 	bash scripts/ci/test-unsafe-policy.sh
+	bash scripts/ci/test-dco-check.sh
 
 no-tpm-in-agent:
 	bash scripts/ci/agent-links-no-tpm.sh

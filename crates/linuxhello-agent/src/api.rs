@@ -90,6 +90,14 @@ impl PeerName {
     }
 }
 
+/// The `context` value of `PromptStarted` for the prompt of a CTAP request (#568): a value of
+/// the signal only, not an authentication context of the policy.
+pub const PASSKEY_PROMPT: &str = "passkey";
+
+/// The opener name of the prompts the Agent opens itself. It does not start with `:`, so no bus
+/// connection has it, and no caller passes the opener check for such a prompt.
+pub const AGENT_OPENER: &str = "linuxhello-agent";
+
 /// Why the request layer refused a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
@@ -781,6 +789,54 @@ impl Api {
         }
         self.watchers.push((uid, peer));
         Ok(())
+    }
+
+    /// Opens the prompt of the CTAP request `request` of `subject`, the key's owner the Agent
+    /// admitted, and returns it with the `PromptStarted` signals to send (ADR-0025, decision 6;
+    /// ADR-0033, decision 3; #568). The prompt is the subject's own: opener uid `subject`, so
+    /// that only the subject's watchers are told and only the subject can read it, and opener
+    /// [`AGENT_OPENER`], a name no bus connection can have, so that no process, the subject's
+    /// included, can report on or close it
+    /// (`the_passkey_prompt_is_announced_only_to_the_key_owner`,
+    /// `no_process_can_report_on_or_close_a_passkey_prompt`). Not opened as root, because the
+    /// prompt hosts read root's prompts. Not reachable from a bus member.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Denied`] when a process of the subject holds a prompt of the same id, and
+    /// [`ApiError::LimitReached`] when the subject has too many prompts open. The request then
+    /// ends without a prompt and with an error (fail closed).
+    pub fn open_agent_prompt(
+        &mut self,
+        subject: u32,
+        request: u32,
+    ) -> Result<(PromptId, Vec<Notification>), ApiError> {
+        let prompt = PromptId::derive(
+            linuxhello_dbus::CTAP_ACCOUNT,
+            &subject.to_string(),
+            &request.to_string(),
+        );
+        self.store.open_named(
+            subject,
+            Peer(AGENT_OPENER.to_string()),
+            &prompt,
+            Some(subject),
+        )?;
+        let notes = self.started_notes(subject, &prompt, PASSKEY_PROMPT);
+        Ok((prompt, notes))
+    }
+
+    /// Closes a prompt [`Api::open_agent_prompt`] opened, so that [`Api::take_closures`] tells
+    /// its subscribers (`a_passkey_prompt_closes_when_its_request_ends`). A prompt already gone
+    /// is not an error.
+    pub fn close_agent_prompt(&mut self, subject: u32, prompt: &PromptId) {
+        let ours = self
+            .store
+            .check_opener(subject, prompt, Some(&Peer(AGENT_OPENER.to_string())))
+            .is_ok();
+        if ours {
+            let _ = self.store.close(subject, prompt);
+        }
     }
 
     /// The `PromptStarted` signals for a prompt that `opener_uid` opened and that now starts in
@@ -3829,5 +3885,78 @@ mod tests {
         let text = "[methods]\nbiometrics_allowed = false\n";
         assert_eq!(api.set_user_policy(USER, text), Ok(()));
         assert_eq!(api.get_user_policy(USER).unwrap(), text);
+    }
+
+    #[test]
+    fn the_passkey_prompt_is_announced_only_to_the_key_owner() {
+        let mut api = Api::new(Config::new(vec![990]));
+        api.watch_prompts(on_peer(1000, ":1.9"), ":1.9").unwrap();
+        api.watch_prompts(on_peer(1001, ":1.8"), ":1.8").unwrap();
+        api.watch_prompts(on_peer(990, ":1.7"), ":1.7").unwrap();
+        let (id, notes) = api.open_agent_prompt(1000, 7).unwrap();
+        assert!(PromptId::parse(id.as_str()).is_some());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].peer, Peer(":1.9".into()));
+        assert_eq!(notes[0].signal, "PromptStarted");
+        assert_eq!(notes[0].values, [PASSKEY_PROMPT]);
+        // The owner reads it; another user and a prompt host do not.
+        assert!(api.get_state(on_peer(1000, ":1.9"), id.as_str()).is_ok());
+        for other in [on_peer(1001, ":1.8"), on_peer(990, ":1.7")] {
+            assert_eq!(
+                api.get_state(other, id.as_str()).err(),
+                Some(ApiError::Denied)
+            );
+        }
+    }
+
+    #[test]
+    fn no_process_can_report_on_or_close_a_passkey_prompt() {
+        let mut api = Api::new(Config::new(vec![]));
+        let (id, _) = api.open_agent_prompt(1000, 7).unwrap();
+        for caller in [on_peer(1000, ":1.9"), on_peer(0, ":1.1")] {
+            assert_eq!(
+                api.report_state(caller, id.as_str(), "State", &["scanning"])
+                    .err(),
+                Some(ApiError::Denied)
+            );
+            assert_eq!(api.close_prompt(caller, id.as_str()), Err(ApiError::Denied));
+        }
+        // Nor can a process of the owner take its place by opening it again.
+        assert!(api
+            .open_prompt_from(on_peer(1000, ":1.9"), ":1.9", id.as_str(), Some(1000))
+            .is_err());
+    }
+
+    #[test]
+    fn a_passkey_prompt_closes_when_its_request_ends() {
+        let mut api = Api::new(Config::new(vec![]));
+        let (id, _) = api.open_agent_prompt(1000, 7).unwrap();
+        api.subscribe(on_peer(1000, ":1.9"), ":1.9", id.as_str())
+            .unwrap();
+        api.close_agent_prompt(1000, &id);
+        let closed = api.take_closures();
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert_eq!(closed[0].signal, "Closed");
+        assert_eq!(closed[0].peer, Peer(":1.9".into()));
+        assert_eq!(
+            api.get_state(on_peer(1000, ":1.9"), id.as_str()).err(),
+            Some(ApiError::Denied)
+        );
+        // Closing again, or a prompt of the owner's own process, does nothing.
+        api.close_agent_prompt(1000, &id);
+        let own = prompt("own");
+        api.open_prompt_from(on_peer(1000, ":1.9"), ":1.9", &own, Some(1000))
+            .unwrap();
+        api.close_agent_prompt(1000, &PromptId::parse(&own).unwrap());
+        assert!(api.get_state(on_peer(1000, ":1.9"), &own).is_ok());
+    }
+
+    #[test]
+    fn a_squatted_passkey_prompt_fails_closed() {
+        let mut api = Api::new(Config::new(vec![]));
+        let id = PromptId::derive(linuxhello_dbus::CTAP_ACCOUNT, "1000", "7");
+        api.open_prompt_from(on_peer(1000, ":1.9"), ":1.9", id.as_str(), Some(1000))
+            .unwrap();
+        assert_eq!(api.open_agent_prompt(1000, 7).err(), Some(ApiError::Denied));
     }
 }
