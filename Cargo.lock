@@ -992,7 +992,7 @@ dependencies = [
 [[package]]
 name = "tss-esapi"
 version = "7.7.0"
-source = "git+https://github.com/atterdag/rust-tss-esapi?rev=c5240d3836163d910b7ba2f194bd4eff768dbe53#c5240d3836163d910b7ba2f194bd4eff768dbe53"
+source = "git+https://github.com/parallaxsecond/rust-tss-esapi?rev=7aef5686763906dcac05525de8eb09e430944483#7aef5686763906dcac05525de8eb09e430944483"
 dependencies = [
  "bitfield",
  "enumflags2",
@@ -1014,7 +1014,7 @@ dependencies = [
 [[package]]
 name = "tss-esapi-sys"
 version = "0.6.0"
-source = "git+https://github.com/atterdag/rust-tss-esapi?rev=c5240d3836163d910b7ba2f194bd4eff768dbe53#c5240d3836163d910b7ba2f194bd4eff768dbe53"
+source = "git+https://github.com/parallaxsecond/rust-tss-esapi?rev=7aef5686763906dcac05525de8eb09e430944483#7aef5686763906dcac05525de8eb09e430944483"
 dependencies = [
  "pkg-config",
  "target-lexicon",

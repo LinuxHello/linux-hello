@@ -27,7 +27,7 @@ undocumented_unsafe_blocks = "deny"
 
 # TEMPORARY, not to be merged: tss-esapi 7.7.0 cannot read a policy session's TPM nonce, which
 # closing the unlock window needs (#504, #505). The accessor is backported to the 7.x line in
-# parallaxsecond/rust-tss-esapi#707. This pins the commit of that pull request until a 7.x release
-# carries it; then this section goes and the version in linuxhello-tpm-provider is raised.
+# parallaxsecond/rust-tss-esapi#707, merged into upstream's 7.x.y branch. This pins that merge
+# commit until a 7.x release carries it; then this section goes and the version in linuxhello-tpm-provider is raised.
 [patch.crates-io]
-tss-esapi = { git = "https://github.com/atterdag/rust-tss-esapi", rev = "c5240d3836163d910b7ba2f194bd4eff768dbe53" }
+tss-esapi = { git = "https://github.com/parallaxsecond/rust-tss-esapi", rev = "7aef5686763906dcac05525de8eb09e430944483" }
