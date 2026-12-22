@@ -55,6 +55,7 @@ pub mod credentials;
 pub mod ctap;
 pub mod logind;
 pub mod polkit;
+pub mod systemd;
 
 use credentials::{CallerCache, Credentials};
 use logind::{needs_local_seat, Locality, SessionProbe};
