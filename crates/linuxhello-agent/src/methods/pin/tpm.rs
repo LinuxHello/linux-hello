@@ -391,6 +391,27 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
         == 0
 }
 
+impl TpmVerifier {
+    /// The record of `uid` and the stretched PIN, when the TPM says that `pin` is right; `None` when
+    /// it says wrong. The TPM is asked once.
+    fn checked(&self, uid: u32, pin: &[u8]) -> Result<Option<(PinRecord, Auth)>, VerifyError> {
+        let Ok(Some(record)) = self.records.load(uid) else {
+            return Err(VerifyError);
+        };
+        let auth =
+            authorisation(pin, &record.salt, &record.params, uid).map_err(|_| VerifyError)?;
+        let blobs = record.blobs.clone();
+        let right = match &record.unlock {
+            None => self.client.verify(blobs, auth.clone()),
+            Some(unlock) => self
+                .client
+                .verify_bound(blobs, unlock.unlock.clone(), auth.clone()),
+        }
+        .map_err(|_| VerifyError)?;
+        Ok(right.then_some((record, auth)))
+    }
+}
+
 impl PinVerifier for TpmVerifier {
     fn available(&self, uid: u32) -> bool {
         matches!(self.records.load(uid), Ok(Some(_)))
@@ -409,22 +430,10 @@ impl PinVerifier for TpmVerifier {
         pin: &[u8],
         opens_window: bool,
     ) -> Result<bool, VerifyError> {
-        let Ok(Some(record)) = self.records.load(uid) else {
-            return Err(VerifyError);
+        let Some((record, auth)) = self.checked(uid, pin)? else {
+            return Ok(false);
         };
-        let auth =
-            authorisation(pin, &record.salt, &record.params, uid).map_err(|_| VerifyError)?;
-        let Some(unlock) = &record.unlock else {
-            return self
-                .client
-                .verify(record.blobs, auth)
-                .map_err(|_| VerifyError);
-        };
-        let right = self
-            .client
-            .verify_bound(record.blobs.clone(), unlock.unlock.clone(), auth.clone())
-            .map_err(|_| VerifyError)?;
-        if right && opens_window {
+        if opens_window {
             if let Some(unlock) = self.openable(uid, &record).cloned() {
                 // A failed write leaves the window closed, which is safe; the PIN stays right.
                 if !matches!(
@@ -435,7 +444,11 @@ impl PinVerifier for TpmVerifier {
                 }
             }
         }
-        Ok(right)
+        Ok(true)
+    }
+
+    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
+        Ok(self.checked(uid, pin)?.map(|(_, auth)| auth))
     }
 }
 

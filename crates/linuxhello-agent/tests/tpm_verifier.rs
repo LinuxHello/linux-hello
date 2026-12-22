@@ -928,6 +928,28 @@ fn a_right_pin_for_sudo_does_not_open_the_window() {
 }
 
 #[test]
+fn a_passkey_pin_does_not_open_the_unlock_window() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    // A right PIN gives the value that opens the root key, as the TPM itself confirms.
+    let auth = verifier
+        .authorise(1000, b"1234")
+        .expect("the TPM answered")
+        .expect("the PIN is right");
+    let record = record_1000(&s);
+    let unlock = record.unlock.expect("an unlock index").unlock;
+    let client = TpmClient::new(&s.socket);
+    assert!(client.verify_bound(record.blobs, unlock, auth).unwrap());
+    assert!(!match_opens(&s, &agent));
+    // A wrong PIN gives nothing, and a user without a PIN gets no answer.
+    assert!(matches!(verifier.authorise(1000, b"9999"), Ok(None)));
+    assert!(verifier.authorise(1001, b"1234").is_err());
+}
+
+#[test]
 fn a_wrong_pin_does_not_open_the_window() {
     let Some(s) = stack() else { return };
     let agent = agent_key(&s, "agent-key.toml");

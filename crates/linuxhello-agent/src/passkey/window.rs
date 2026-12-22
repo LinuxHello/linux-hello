@@ -14,6 +14,11 @@
 //! The gesture is the result of the Agent's own check of the sensor or the PIN, never the window's
 //! word, and there is none for a click.
 //!
+//! The PIN comes over the PIN socket, as for a sign-in, for the prompt that [`pin_target`] names. It
+//! is counted in the PIN lock before the TPM is asked, and one try is all a request gets
+//! (`a_right_pin_answers_the_request_with_the_stretched_pin`,
+//! `a_wrong_pin_is_counted_and_ends_the_request`). The sensor comes later (#643).
+//!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
 //! window reads its request and refuses it over the bus (`GetPasskeyRequest`,
@@ -26,9 +31,15 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use linuxhello_dbus::PromptId;
+use zeroize::Zeroizing;
+
 use super::{Gesture, NoGesture, Presence};
 use crate::api::ApiError;
 use crate::bus::ctap::Cancel;
+use crate::methods::pin::{PinInbox, PinVerifier};
+use crate::pinlock::service::PinLockService;
+use crate::pinsocket::PinTarget;
 
 #[cfg(test)]
 mod tests;
@@ -162,6 +173,54 @@ impl Drop for Seat<'_> {
     }
 }
 
+/// The prompt a PIN for request `request` of `uid` is announced for. Its opener is the Agent's own
+/// account: `ExpectPin` always names its caller there, so no user can announce a PIN for a passkey
+/// request that way, not even with the right id
+/// (`a_pin_announced_for_a_users_own_prompt_never_reaches_a_passkey_request`).
+#[must_use]
+pub fn pin_target(uid: u32, request: u64) -> PinTarget {
+    PinTarget {
+        opener: rustix::process::getuid().as_raw(),
+        prompt: PromptId::derive("linuxhello-passkey", &uid.to_string(), &request.to_string()),
+    }
+}
+
+/// What checks the PIN of a passkey request.
+pub struct PinCheck {
+    /// Where the PIN socket hands the PINs.
+    pub inbox: Arc<PinInbox>,
+    /// The per-user counter of wrong PINs, the one that sign-ins use.
+    pub lock: Arc<PinLockService>,
+    /// What decides whether a PIN is right.
+    pub verifier: Arc<dyn PinVerifier>,
+    /// The time in seconds since the Unix epoch.
+    pub clock: fn() -> u64,
+}
+
+impl PinCheck {
+    /// The gesture that `pin` is for `uid`. The try is reserved in the PIN lock before the TPM is
+    /// asked; without an answer of the TPM it goes back. Whatever is not a right PIN refuses the
+    /// request.
+    fn judge(&self, uid: u32, pin: &[u8]) -> Result<Gesture, NoGesture> {
+        let now = (self.clock)();
+        let attempt = self
+            .lock
+            .reserve(uid, now)
+            .map_err(|_| NoGesture::Refused)?;
+        match self.verifier.authorise(uid, pin) {
+            Ok(Some(auth)) => attempt
+                .succeeded()
+                .map(|()| Gesture::Pin(auth))
+                .map_err(|_| NoGesture::Refused),
+            Ok(None) => {
+                let _ = attempt.failed(now);
+                Err(NoGesture::Refused)
+            }
+            Err(_) => Err(NoGesture::Refused),
+        }
+    }
+}
+
 /// Whether a user has a PIN, so that a gesture can verify them.
 pub type HasPin = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
@@ -173,6 +232,8 @@ pub struct WindowPresence {
     unit: Arc<dyn WindowUnit>,
     /// Who has a PIN.
     has_pin: HasPin,
+    /// What checks a PIN; without it a request takes none.
+    pin: Option<PinCheck>,
 }
 
 impl WindowPresence {
@@ -182,6 +243,16 @@ impl WindowPresence {
             desk,
             unit,
             has_pin,
+            pin: None,
+        }
+    }
+
+    /// The same check, also taking a PIN.
+    #[must_use]
+    pub fn with_pin(self, pin: PinCheck) -> Self {
+        Self {
+            pin: Some(pin),
+            ..self
         }
     }
 }
@@ -201,7 +272,7 @@ impl Presence for WindowPresence {
             uid,
             request: None,
         };
-        let (receiver, started) = {
+        let (request, receiver, pins, started) = {
             let _turn = self
                 .desk
                 .turn
@@ -214,7 +285,12 @@ impl Presence for WindowPresence {
             }
             let (request, receiver) = self.desk.put(uid, rp_id);
             seat.request = Some(request);
-            (receiver, self.unit.start(uid))
+            // Before the window starts, so that no PIN it sends can come too early.
+            let pins = self
+                .pin
+                .as_ref()
+                .and_then(|pin| pin.inbox.expect_for(pin_target(uid, request)));
+            (request, receiver, pins, self.unit.start(uid))
         };
         if !started {
             return Err(NoGesture::Refused);
@@ -227,7 +303,15 @@ impl Presence for WindowPresence {
             }
             match answer {
                 Ok(answer) => return answer,
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let pin: Option<Zeroizing<Vec<u8>>> =
+                        pins.as_ref().and_then(|(_, pins)| pins.try_recv().ok());
+                    if let (Some(check), Some(pin)) = (&self.pin, pin) {
+                        // Through the desk, so that a refusal or a cancel that came while the TPM
+                        // was asked wins over the PIN.
+                        let _ = self.desk.answer(uid, request, check.judge(uid, &pin));
+                    }
+                }
                 // A newer request took the place.
                 Err(RecvTimeoutError::Disconnected) => return Err(NoGesture::Cancelled),
             }

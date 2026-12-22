@@ -2,6 +2,9 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use super::*;
+use crate::methods::pin::VerifyError;
+use crate::pinlock::service::Limits;
+use crate::pinlock::store::PinLockFile;
 
 /// A unit that records its calls.
 struct FakeUnit {
@@ -48,14 +51,18 @@ impl Rig {
         }
     }
 
-    /// Asks on a thread and returns once the request waits for the window.
+    /// Asks on a thread and returns once the request waits and its window has been started: no window
+    /// can answer before that.
     fn ask(&self, uid: u32, rp_id: &'static str, cancel: &Cancel) -> (Waiting, Asked) {
+        let before = self.calls().len();
         let (presence, cancel) = (Arc::clone(&self.presence), cancel.clone());
         let asked = std::thread::spawn(move || presence.ask(uid, rp_id, &cancel));
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             match self.desk.waiting(uid) {
-                Some(waiting) if waiting.rp_id == rp_id => return (waiting, asked),
+                Some(waiting) if waiting.rp_id == rp_id && self.calls().len() > before => {
+                    return (waiting, asked)
+                }
                 _ => assert!(Instant::now() < until, "the request never waited"),
             }
             std::thread::yield_now();
@@ -218,4 +225,193 @@ fn the_key_offers_verification_only_to_a_user_with_a_pin() {
     let rig = Rig::new(true);
     assert!(rig.presence.can_verify(1000));
     assert!(!rig.presence.can_verify(1001));
+}
+
+/// A verifier whose right PIN is `1234`; it counts how often it was asked and can wait for a word.
+struct Scripted {
+    asked: Mutex<u32>,
+    broken: bool,
+    /// Runs while the PIN is being checked.
+    during: Box<dyn Fn() + Send + Sync>,
+}
+
+impl PinVerifier for Scripted {
+    fn available(&self, _uid: u32) -> bool {
+        true
+    }
+
+    fn verify(&self, _uid: u32, _pin: &[u8]) -> Result<bool, VerifyError> {
+        panic!("a passkey request needs the stretched PIN");
+    }
+
+    fn authorise(
+        &self,
+        _uid: u32,
+        pin: &[u8],
+    ) -> Result<Option<linuxhello_tpm_provider::wire::Auth>, VerifyError> {
+        *self.asked.lock().unwrap() += 1;
+        (self.during)();
+        if self.broken {
+            return Err(VerifyError);
+        }
+        Ok((pin == b"1234").then(|| Zeroizing::new([7; 32])))
+    }
+}
+
+/// A rig that takes PINs. One wrong PIN locks the user out for ten minutes.
+struct PinRig {
+    rig: Rig,
+    inbox: Arc<PinInbox>,
+    lock: Arc<PinLockService>,
+    verifier: Arc<Scripted>,
+    _dir: tempfile::TempDir,
+}
+
+fn pin_rig(broken: bool, during: impl Fn(&Desk) + Send + Sync + 'static) -> PinRig {
+    let mut rig = Rig::new(true);
+    let dir = crate::private_tempdir();
+    let me = rustix::process::getuid().as_raw();
+    let lock = Arc::new(PinLockService::start(
+        PinLockFile::new(dir.path().join("pinlock.toml"), me),
+        Limits {
+            max_attempts: 1,
+            lockout_secs: 600,
+            max_lockout_secs: 86_400,
+        },
+    ));
+    let inbox = Arc::new(PinInbox::default());
+    let desk = Arc::clone(&rig.desk);
+    let verifier = Arc::new(Scripted {
+        asked: Mutex::new(0),
+        broken,
+        during: Box::new(move || during(&desk)),
+    });
+    let presence = WindowPresence::new(
+        Arc::clone(&rig.desk),
+        Arc::clone(&rig.unit) as Arc<dyn WindowUnit>,
+        Arc::new(|_| true),
+    )
+    .with_pin(PinCheck {
+        inbox: Arc::clone(&inbox),
+        lock: Arc::clone(&lock),
+        verifier: Arc::clone(&verifier) as Arc<dyn PinVerifier>,
+        clock: || 1_000,
+    });
+    rig.presence = Arc::new(presence);
+    PinRig {
+        rig,
+        inbox,
+        lock,
+        verifier,
+        _dir: dir,
+    }
+}
+
+impl PinRig {
+    /// Sends `pin` for request `request` of user 1000; whether anything waited for it.
+    fn send(&self, request: u64, pin: &[u8]) -> bool {
+        self.inbox
+            .deliver_to(&pin_target(1000, request), Zeroizing::new(pin.to_vec()))
+    }
+
+    fn asked(&self) -> u32 {
+        *self.verifier.asked.lock().unwrap()
+    }
+}
+
+#[test]
+fn a_right_pin_answers_the_request_with_the_stretched_pin() {
+    let s = pin_rig(false, |_| {});
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    assert!(s.send(waiting.request, b"1234"));
+    match asked.join().unwrap() {
+        Ok(Gesture::Pin(auth)) => assert!(*auth == [7; 32]),
+        _ => panic!("the request got no PIN"),
+    }
+    assert!(s.lock.check(1000, 1_000).is_ok());
+    assert_eq!(s.rig.calls(), [("start", 1000), ("stop", 1000)]);
+}
+
+#[test]
+fn a_wrong_pin_is_counted_and_ends_the_request() {
+    let s = pin_rig(false, |_| {});
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    assert!(s.send(waiting.request, b"0000"));
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert!(s.lock.check(1000, 1_000).is_err(), "the wrong PIN counts");
+}
+
+#[test]
+fn a_locked_user_is_refused_before_the_tpm_is_asked() {
+    let s = pin_rig(false, |_| {});
+    s.lock.record_failure(1000, 1_000).unwrap();
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    assert!(s.send(waiting.request, b"1234"));
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert_eq!(s.asked(), 0);
+}
+
+#[test]
+fn a_tpm_that_does_not_answer_refuses_the_request_and_counts_nothing() {
+    let s = pin_rig(true, |_| {});
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    assert!(s.send(waiting.request, b"1234"));
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert_eq!(s.asked(), 1);
+    assert!(s.lock.check(1000, 1_000).is_ok());
+}
+
+#[test]
+fn a_pin_that_arrives_after_the_request_ended_is_dropped() {
+    let s = pin_rig(false, |_| {});
+    let cancel = Cancel::default();
+    let (ended, asked) = s.rig.ask(1000, "example.org", &cancel);
+    cancel.fire();
+    assert!(asked.join().unwrap().is_err());
+    assert!(!s.send(ended.request, b"1234"));
+
+    // Nor does it reach the next request.
+    let cancel = Cancel::default();
+    let (_, asked) = s.rig.ask(1000, "example.org", &cancel);
+    assert!(!s.send(ended.request, b"1234"));
+    cancel.fire();
+    assert!(asked.join().unwrap().is_err());
+    assert_eq!(s.asked(), 0);
+}
+
+#[test]
+fn a_refusal_while_the_pin_is_checked_wins_over_the_pin() {
+    let s = pin_rig(false, |desk| {
+        let request = desk.waiting(1000).expect("it waits").request;
+        desk.answer(1000, request, Err(NoGesture::Refused)).unwrap();
+    });
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    assert!(s.send(waiting.request, b"1234"));
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert_eq!(s.asked(), 1);
+}
+
+#[test]
+fn a_pin_announced_for_a_users_own_prompt_never_reaches_a_passkey_request() {
+    let s = pin_rig(false, |_| {});
+    let cancel = Cancel::default();
+    // A user who is not the account the Agent, here this test, runs as.
+    let user = rustix::process::getuid().as_raw() + 1;
+    let (waiting, asked) = s.rig.ask(user, "example.org", &cancel);
+    let own = pin_target(user, waiting.request);
+    // `ExpectPin` names its caller as the opener: here a user who guessed the prompt's id.
+    let guessed = PinTarget {
+        opener: user,
+        prompt: own.prompt.clone(),
+    };
+    assert!(!s
+        .inbox
+        .deliver_to(&guessed, Zeroizing::new(b"1234".to_vec())));
+    assert!(
+        s.rig.desk.waiting(user).is_some(),
+        "the request still waits"
+    );
+    cancel.fire();
+    assert!(asked.join().unwrap().is_err());
+    assert_eq!(s.asked(), 0);
 }
