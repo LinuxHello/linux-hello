@@ -18,6 +18,7 @@ pub mod pinlock;
 pub mod pinrecord;
 pub mod pinsocket;
 pub mod policy;
+pub mod promptpeer;
 pub mod state;
 pub mod unlock;
 pub mod vkey;
