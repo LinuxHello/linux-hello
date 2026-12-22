@@ -6,8 +6,8 @@
 //! request is still waiting. A program of the same user can take the profile with `aa-exec`, but it
 //! cannot enter a system unit, so both must match.
 //!
-//! Collaborators: `crate::bus::systemd` reads the facts of a live caller and calls this. No member
-//! of the Agent's interface uses the answer yet; that comes with the Prompt UI (#175).
+//! Collaborators: `crate::bus::systemd` reads the facts of a live caller and calls this. The
+//! members `GetPasskeyRequest` and `RefusePasskeyRequest` use the answer (#639).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 

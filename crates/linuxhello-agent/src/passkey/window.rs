@@ -15,9 +15,10 @@
 //! word, and there is none for a click.
 //!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
-//! starts and stops the window. Nothing in production uses this module yet: the adapter for
-//! systemd and the calls the window makes come next (#175), and until then the Agent keeps
-//! `NoPrompt`.
+//! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
+//! window reads its request and refuses it over the bus (`GetPasskeyRequest`,
+//! `RefusePasskeyRequest`). The Agent's `main` uses none of this until the window exists (#175); until
+//! then it keeps `NoPrompt`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
