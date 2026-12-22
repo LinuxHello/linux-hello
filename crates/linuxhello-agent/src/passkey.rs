@@ -28,9 +28,9 @@
 //! 3. **One gesture.** The back end says that the request waits for the user, then asks the
 //!    [`Presence`] check for one gesture (`waiting_is_called_before_the_presence_check`). No
 //!    gesture, no key call (`signature_without_a_sensor_gesture_is_refused_when_policy_requires_it`).
-//!    Until the confined prompt (#175) exists, the production check is [`NoPrompt`]: it refuses
-//!    every request and `getInfo` offers no user verification
-//!    (`no_prompt_advertises_no_uv_and_refuses_every_ceremony`).
+//!    The Agent asks through the prompt window ([`window::WindowPresence`]). [`NoPrompt`] is the
+//!    check of an Agent without one: it refuses every request and `getInfo` offers no user
+//!    verification (`no_prompt_advertises_no_uv_and_refuses_every_ceremony`).
 //! 4. **The key.** The TPM provider makes the passkey key, or signs with it ([`TpmKeys`]). For a
 //!    non-resident passkey the credential ID is the provider's self-contained blob, and the Agent
 //!    keeps no state. For a resident one (`rk`) the Agent writes a record to the
@@ -158,8 +158,8 @@ pub trait Presence: Send + Sync {
     fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture>;
 }
 
-/// The presence check until the confined prompt (#175): it cannot verify and refuses every
-/// request, so no browser gets a passkey yet.
+/// The presence check of an Agent without a prompt window: it cannot verify and refuses every
+/// request.
 pub struct NoPrompt;
 
 impl Presence for NoPrompt {

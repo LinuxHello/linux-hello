@@ -395,14 +395,14 @@ fn agent_profile_receives_only_name_owner_changed_the_fprintd_steps_and_loginds_
 }
 
 #[test]
-fn agent_profile_denies_the_managers_property_changes_without_logging() {
+fn agent_profile_denies_property_changes_it_never_reads_without_logging() {
     // The Agent's match rules take every signal under logind's path, so the bus also offers it the
-    // manager's `PropertiesChanged`, which it never acts on. A `deny` rule refuses it without a
-    // line in the kernel log and permits nothing (#619).
+    // `PropertiesChanged` of the manager, the users and the seats, which it never acts on. A `deny`
+    // rule refuses them without a line in the kernel log and permits nothing (#619, #665).
     let denied = statements("deny dbus receive");
     assert_eq!(denied.len(), 1, "one quiet refusal: {denied:?}");
     for part in [
-        "path=/org/freedesktop/login1 ",
+        "path=/org/freedesktop/login1{,/user/*,/seat/*} ",
         "interface=org.freedesktop.DBus.Properties ",
         "member=PropertiesChanged ",
         "peer=(label=unconfined)",

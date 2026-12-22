@@ -1,7 +1,8 @@
-//! The files that start the Prompt UI (ADR-0034, point 2): the template unit
-//! `linuxhello-prompt@.service` and the polkit rule that lets only the Agent start and stop it.
-//! The property tests read the files; the rule is also run by `node` against a stand-in for
-//! polkit, and that test is skipped, saying so, where `node` is not installed.
+//! The files that start and confine the Prompt UI (ADR-0034, points 1 and 2): the template unit
+//! `linuxhello-prompt@.service`, the polkit rule that lets only the Agent start and stop it, and the
+//! AppArmor profile `linuxhello-prompt`. The property tests read the files. The rule is also run by
+//! `node` against a stand-in for polkit, and the profile is read by the real parser; each of the two
+//! is skipped, saying so, where its program is not installed.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -157,4 +158,137 @@ fn the_prompt_unit_reaches_the_wayland_session_and_ends_with_it() {
     }
     // BindsTo= would create a runtime directory for a user who has no session (spike 0616).
     assert!(!unit.contains_key("BindsTo"), "BindsTo must not be set");
+}
+
+/// The rules of the prompt's profile, without comments, each on one line; `deny` rules apart.
+fn profile_rules() -> (Vec<String>, Vec<String>) {
+    let path = Path::new(SECURITY).join("apparmor/linuxhello-prompt");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let text: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .collect();
+    let text = text.join(" ");
+    let body = text
+        .split_once("flags=(attach_disconnected) {")
+        .expect("a profile")
+        .1;
+    let body = body
+        .strip_suffix('}')
+        .expect("one profile, and nothing after it");
+    // A comma ends a rule only where a space follows; the ones inside braces have none.
+    body.replace('>', ">, ")
+        .replace("(connect, send)", "(connect,send)")
+        .split(", ")
+        .map(|rule| rule.trim().trim_end_matches(',').to_string())
+        .filter(|rule| !rule.is_empty())
+        .partition(|rule| !rule.starts_with("deny "))
+}
+
+#[test]
+fn the_prompt_profile_parses() {
+    let profile = Path::new(SECURITY).join("apparmor/linuxhello-prompt");
+    let Ok(out) = Command::new("apparmor_parser")
+        .args(["-Q", "-K", profile.to_str().expect("a path")])
+        .output()
+    else {
+        eprintln!("SKIPPED: apparmor_parser is not installed, so the profile was not parsed");
+        return;
+    };
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+}
+
+#[test]
+fn the_prompt_profile_calls_only_the_windows_four_members_of_the_agent() {
+    let (allowed, _) = profile_rules();
+    let bus: Vec<&String> = allowed.iter().filter(|r| r.starts_with("dbus")).collect();
+    assert_eq!(
+        bus,
+        [
+            "dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus \
+             member=Hello peer=(name=org.freedesktop.DBus)",
+            "dbus send bus=system path=/io/github/LinuxHello/Agent1 \
+             interface=io.github.LinuxHello.Agent1 \
+             member={GetPasskeyRequest,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin} \
+             peer=(name=io.github.LinuxHello.Agent1 label=\"linuxhello-agent{,//&unconfined}\")",
+        ]
+    );
+}
+
+#[test]
+fn the_prompt_profile_grants_no_network_no_capability_and_no_tracing() {
+    let (allowed, denied) = profile_rules();
+    for word in [
+        "capability",
+        "ptrace",
+        "mount",
+        "signal",
+        "userns",
+        "change_profile",
+    ] {
+        assert!(!allowed.iter().any(|r| r.starts_with(word)), "{word}");
+    }
+    let network: Vec<&String> = allowed
+        .iter()
+        .filter(|r| r.starts_with("network"))
+        .collect();
+    assert_eq!(network, ["network unix stream"]);
+    for rule in [
+        "deny ptrace",
+        "deny capability",
+        "deny network inet",
+        "deny network inet6",
+        "deny @{PROC}/*/mem rw",
+        "deny /home/** rwklx",
+        "deny /root/** rwklx",
+        "deny /dev/tpm* rwklx",
+        "deny /var/lib/linuxhello/** rwklx",
+        "deny /run/linuxhello-tpm/** rwklx",
+        "deny unix (connect,send) peer=(addr=@**)",
+        "deny unix (listen) addr=@**",
+    ] {
+        assert!(denied.iter().any(|r| r == rule), "{rule} is missing");
+    }
+}
+
+#[test]
+fn the_prompt_profile_reaches_only_the_compositor_the_bus_and_the_pin_socket() {
+    let (allowed, denied) = profile_rules();
+    let written: Vec<&String> = allowed
+        .iter()
+        .filter(|r| r.rsplit(' ').next().is_some_and(|mode| mode.contains('w')))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "owner @{run}/user/@{uid}/wayland-[0-9]* rw",
+            "/run/dbus/system_bus_socket rw",
+            "/run/linuxhello/pin.sock rw",
+        ]
+    );
+    // Any program of the person answers on the session bus.
+    assert!(denied.contains(&"deny @{run}/user/*/bus rw".to_string()));
+    let includes: Vec<&String> = allowed.iter().filter(|r| r.contains("include")).collect();
+    assert_eq!(
+        includes,
+        [
+            "include <abstractions/base>",
+            "include <abstractions/fonts>"
+        ]
+    );
+}
+
+#[test]
+fn the_prompt_profile_starts_no_program() {
+    let (allowed, _) = profile_rules();
+    for rule in allowed.iter().filter(|r| {
+        !["include", "dbus", "network"]
+            .iter()
+            .any(|kind| r.starts_with(kind))
+    }) {
+        let mode = rule.rsplit(' ').next().expect("a mode");
+        assert!(mode.chars().all(|c| "rwmk".contains(c)), "{rule}");
+    }
 }

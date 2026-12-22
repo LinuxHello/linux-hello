@@ -13,8 +13,8 @@
 //! `the_prompt_refuses_to_run_unconfined`). It takes no argument: nobody can hand it another window
 //! (`the_prompt_refuses_every_argument`).
 //!
-//! What the window shows is in `qml/` (#653). The AppArmor profile is not written yet (#648), so
-//! nothing starts the program today.
+//! What the window shows is in `qml/` (#653). Its profile is `security/apparmor/linuxhello-prompt`
+//! (#648). The Agent starts the program for each passkey request (#649).
 //!
 //! C4 container: `plasma` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl)),
 //! component `promptUi`.

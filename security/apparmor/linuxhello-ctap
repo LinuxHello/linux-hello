@@ -36,14 +36,16 @@ profile linuxhello-ctap /usr/libexec/linuxhello/linuxhello-ctap flags=(attach_di
        peer=(name=org.freedesktop.DBus),
   # The Agent, for the browser's requests (ADR-0033, #576): the four Ctap calls, answered only by
   # the Agent's profile, and the Agent's CtapStatus signal, received only from that profile. The
-  # helper also checks that a CtapStatus comes from the current owner of the Agent's name.
+  # helper also checks that a CtapStatus comes from the current owner of the Agent's name. Ubuntu
+  # 26.04 starts a unit under a stack of its profile and `unconfined`, which a rule that names the
+  # profile alone does not match (#663).
   dbus send bus=system path=/io/github/LinuxHello/Agent1
        interface=io.github.LinuxHello.Agent1
        member={CtapGetInfo,CtapMakeCredential,CtapGetAssertion,CtapCancel}
-       peer=(name=io.github.LinuxHello.Agent1 label=linuxhello-agent),
+       peer=(name=io.github.LinuxHello.Agent1 label="linuxhello-agent{,//&unconfined}"),
   dbus receive bus=system path=/io/github/LinuxHello/Agent1
        interface=io.github.LinuxHello.Agent1 member=CtapStatus
-       peer=(label=linuxhello-agent),
+       peer=(label="linuxhello-agent{,//&unconfined}"),
 
   # The helper names a uid's user from /etc/passwd before it creates a key, and refuses a uid that
   # names no user (#543).

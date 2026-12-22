@@ -698,3 +698,35 @@ fn the_adapter_starts_and_stops_the_unit_and_reports_a_refusal() {
         ]
     );
 }
+
+#[test]
+fn a_systemd_that_refuses_the_window_refuses_the_request() {
+    let daemon = Daemon::start();
+    let ask = |connection: Connection| {
+        let desk = Arc::new(Desk::default());
+        let window = Arc::new(SystemdWindow::new(connection));
+        let presence = WindowPresence::new(Arc::clone(&desk), window, Arc::new(|_| true));
+        let answer = presence.ask(1000, "example.org", &Cancel::default());
+        assert!(matches!(answer, Err(NoGesture::Refused)));
+        assert!(desk.waiting(1000).is_none(), "nothing waits afterwards");
+    };
+    // No systemd answers on this bus at all.
+    ask(run(connect(&daemon)));
+    // systemd refuses, as without the unit or without polkit's permission.
+    let jobs = Arc::default();
+    let manager = Manager {
+        jobs: Arc::clone(&jobs),
+        refuse: Arc::new(AtomicBool::new(true)),
+    };
+    let _systemd = run(async {
+        Builder::address(daemon.address.as_str())
+            .serve_at("/org/freedesktop/systemd1", manager)
+            .name("org.freedesktop.systemd1")
+            .build()
+            .await
+            .expect("the fake systemd")
+    });
+    ask(run(connect(&daemon)));
+    let asked = jobs.lock().unwrap();
+    assert_eq!(asked[0], "start linuxhello-prompt@1000.service");
+}
