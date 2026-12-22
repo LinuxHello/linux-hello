@@ -10,7 +10,12 @@ use libfuzzer_sys::fuzz_target;
 use linuxhello_kpxc_bridge::database::{NewPasskey, PasskeyFile};
 use zeroize::Zeroizing;
 
-const PASSWORD: &str = "a test password";
+/// The database's password, random for every run; no outcome depends on it.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+});
 
 /// An empty database that opens fast.
 static EMPTY: LazyLock<Vec<u8>> = LazyLock::new(|| {
@@ -18,7 +23,7 @@ static EMPTY: LazyLock<Vec<u8>> = LazyLock::new(|| {
     config.kdf_config = KdfConfig::Aes { rounds: 1 };
     let mut bytes = Vec::new();
     Database::with_config(config)
-        .save(&mut bytes, DatabaseKey::new().with_password(PASSWORD))
+        .save(&mut bytes, DatabaseKey::new().with_password(&PASSWORD))
         .unwrap();
     bytes
 });

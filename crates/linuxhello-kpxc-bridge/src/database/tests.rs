@@ -1,10 +1,18 @@
 //! Tests that need the inside of the module: the moment between reading and replacing the file, and
 //! the header that is read before the password.
 
+use std::sync::LazyLock;
+
 use super::*;
 
-/// The password of every test database.
-const PASSWORD: &str = "a test password";
+/// The database's password, random for every run.
+static PASSWORD: LazyLock<String> = LazyLock::new(random_password);
+
+fn random_password() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// A directory with a passkey database that opens fast.
 fn database() -> (tempfile::TempDir, PasskeyFile) {

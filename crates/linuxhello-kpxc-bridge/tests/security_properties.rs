@@ -16,11 +16,20 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::LazyLock;
 use zeroize::Zeroizing;
 
-const PASSWORD: &str = "a test password";
 const WEBSITE: &str = "example.org";
 const HASH: [u8; 32] = [7; 32];
+
+/// The database's password, random for every run.
+static PASSWORD: LazyLock<String> = LazyLock::new(random_password);
+
+fn random_password() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// An empty database that opens fast.
 fn empty() -> Database {
@@ -31,13 +40,13 @@ fn empty() -> Database {
 
 fn bytes(database: &Database) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let key = DatabaseKey::new().with_password(PASSWORD);
+    let key = DatabaseKey::new().with_password(&PASSWORD);
     database.save(&mut bytes, key).unwrap();
     bytes
 }
 
 fn parse(file: &[u8]) -> Result<OpenDatabase, Error> {
-    OpenDatabase::parse(file, PASSWORD, &Limits::default())
+    OpenDatabase::parse(file, &PASSWORD, &Limits::default())
 }
 
 fn passkey_file(path: &Path) -> PasskeyFile {
@@ -64,7 +73,7 @@ fn new(website: &str) -> NewPasskey<'_> {
 /// The library's view of the file, to look at and change what the bridge wrote.
 fn raw(directory: &tempfile::TempDir) -> Database {
     let file = std::fs::read(directory.path().join("passkeys.kdbx")).unwrap();
-    Database::parse(&file, DatabaseKey::new().with_password(PASSWORD)).unwrap()
+    Database::parse(&file, DatabaseKey::new().with_password(&PASSWORD)).unwrap()
 }
 
 fn authenticator_data(website: &str) -> Vec<u8> {
@@ -140,7 +149,7 @@ fn kpxc_bridge_never_gives_out_private_key_material() {
     );
     assert!(!said.contains(line));
     assert!(!said.contains("PRIVATE KEY"));
-    assert!(!said.contains(PASSWORD));
+    assert!(!said.contains(PASSWORD.as_str()));
     let secret = {
         use p256::pkcs8::DecodePrivateKey;
         p256::SecretKey::from_pkcs8_pem(pem).unwrap().to_bytes()
@@ -166,7 +175,7 @@ fn malformed_passkey_database_is_refused() {
         assert!(parse(&altered).is_err(), "byte {position} altered");
     }
     assert_eq!(
-        OpenDatabase::parse(&good, "another password", &Limits::default()).unwrap_err(),
+        OpenDatabase::parse(&good, &random_password(), &Limits::default()).unwrap_err(),
         Error::WrongPassword
     );
     assert_eq!(

@@ -15,6 +15,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+getrandom = "0.4"
 keepass = { version = "0.18.9", default-features = false, features = ["save_kdbx4"] }
 libfuzzer-sys = "0.4"
 tempfile = "3.27.0"

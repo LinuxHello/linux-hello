@@ -617,6 +617,7 @@ dependencies = [
 name = "linuxhello-kpxc-bridge-fuzz"
 version = "0.0.0"
 dependencies = [
+ "getrandom",
  "keepass",
  "libfuzzer-sys",
  "linuxhello-kpxc-bridge",
