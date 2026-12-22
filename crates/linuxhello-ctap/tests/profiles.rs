@@ -207,15 +207,17 @@ fn the_profile_grants_the_system_bus_for_its_own_name_only() {
     );
 }
 
-/// The helper's rule for calling the Agent (#576).
+/// The helper's rule for calling the Agent (#576). The label is the Agent's profile, alone or, as
+/// Ubuntu 26.04 starts a unit, stacked with `unconfined`; a rule that names the profile alone does
+/// not match the stack (#663).
 const AGENT_SEND: &str = "dbus send bus=system path=/io/github/LinuxHello/Agent1 \
      interface=io.github.LinuxHello.Agent1 \
      member={CtapGetInfo,CtapMakeCredential,CtapGetAssertion,CtapCancel} \
-     peer=(name=io.github.LinuxHello.Agent1 label=linuxhello-agent),";
+     peer=(name=io.github.LinuxHello.Agent1 label=\"linuxhello-agent{,//&unconfined}\"),";
 /// The helper's rule for the Agent's `CtapStatus` signal (#576).
 const AGENT_RECEIVE: &str = "dbus receive bus=system path=/io/github/LinuxHello/Agent1 \
      interface=io.github.LinuxHello.Agent1 member=CtapStatus \
-     peer=(label=linuxhello-agent),";
+     peer=(label=\"linuxhello-agent{,//&unconfined}\"),";
 
 /// The helper calls the Agent's four `Ctap` members and receives its `CtapStatus`, only from the
 /// Agent's profile; no other rule names the Agent (ADR-0033, #576).
