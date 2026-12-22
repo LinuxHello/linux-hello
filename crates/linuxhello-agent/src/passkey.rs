@@ -35,6 +35,23 @@
 //! 6. **Audit.** One record per ceremony, with the first 8 bytes of the relying party's hash and
 //!    never its name (`the_audit_record_carries_the_rp_hash_prefix_and_no_rp_text`).
 //!
+//! Browsers also send requests that are not a ceremony but a question to the key, a *probe*. None
+//! of them asks the user or uses a key, so one sign-in gives one prompt and one signature
+//! (ADR-0020, point 4; `repeated_assertion_for_one_ceremony_prompts_once`):
+//!
+//! - **Silent probe:** a sign-in with `up=false`. Firefox sends one before the real request, to
+//!   learn whether the key knows a credential. The answer names the first candidate of the allow
+//!   list and carries no flag and a signature that verifies under no key
+//!   (`a_silent_probe_is_answered_without_the_key_and_never_verifies`). It never names the user,
+//!   and without an allow list it says "no credentials" whatever the index holds
+//!   (`a_silent_probe_names_no_user_and_tells_nothing_without_an_allow_list`). It leaves no audit
+//!   record, because no key was used.
+//! - **Selection probe:** a creation for one of [`SELECTION_PROBES`]. It is refused
+//!   (`selection_probes_are_refused_without_a_prompt_or_a_key_call`).
+//!
+//! What a silent probe cannot tell: whether a self-contained credential ID belongs to this TPM.
+//! Only the key could, and the key needs a gesture.
+//!
 //! Every failure is a refusal (invariant 3): a missing PIN record, a closed window, a provider
 //! error, an index that cannot be trusted or a TPM in lockout never falls back to anything
 //! (`an_untrusted_index_fails_closed_with_0x2e`).
@@ -82,6 +99,14 @@ pub const UNSUPPORTED_ALGORITHM: u8 = 0x26;
 /// The most credential IDs of one allow list that reach the provider: at most this many refusals
 /// per request.
 pub const MAX_ALLOW_TRIES: usize = 8;
+
+/// The relying parties of the browsers' selection probes: Chromium's `.dummy` and Firefox's
+/// `make.me.blink` (spike 0120). They create a passkey for nobody, to make a key ask for a touch.
+pub const SELECTION_PROBES: [&str; 2] = [".dummy", "make.me.blink"];
+
+/// `r = 0, s = 0`: a signature that verifies under no key, because ECDSA requires both numbers to
+/// be at least 1.
+const NEVER_VERIFIES: [u8; 64] = [0; 64];
 
 /// COSE algorithm ES256, the only one the TPM passkey key has.
 const ES256: i64 = -7;
@@ -302,6 +327,8 @@ struct Request {
     rp_id: String,
     /// The client data hash.
     client_data_hash: [u8; 32],
+    /// Whether the request asks for user presence; a sign-in without it is a silent probe.
+    up: bool,
     /// Whether the request asks for user verification.
     uv: bool,
     /// The allow list of a sign-in.
@@ -332,6 +359,7 @@ impl Request {
         Ok(Self {
             rp_id,
             client_data_hash,
+            up: field(params, "up").unwrap_or(true),
             uv: field(params, "uv").unwrap_or(false),
             allow_list: field(params, "allow_list").unwrap_or_default(),
             algorithms: field(params, "algorithms").unwrap_or_default(),
@@ -425,6 +453,31 @@ impl PasskeyBackend {
             }
         }
         Ok(found)
+    }
+
+    /// Answers a silent probe: whether a candidate of its allow list is known, without a prompt
+    /// and without the key.
+    fn silent_probe(&self, uid: u32, request: &Request, rp_hash: &[u8; 32]) -> Answer {
+        // Without an allow list the answer would tell, with no gesture, that the user has a
+        // passkey for this website.
+        if request.allow_list.is_empty() {
+            return status(ctap_status::NO_CREDENTIALS);
+        }
+        let known = match self.candidates(uid, request, rp_hash) {
+            Ok(found) => found.into_iter().next(),
+            Err(_) => None,
+        };
+        let Some(candidate) = known else {
+            return status(ctap_status::NO_CREDENTIALS);
+        };
+        let mut fields = Fields::new();
+        fields.insert("credential_id".into(), variant(candidate.id()));
+        fields.insert(
+            "auth_data".into(),
+            variant(assertion_auth_data(rp_hash, 0).to_vec()),
+        );
+        fields.insert("signature".into(), variant(der_signature(&NEVER_VERIFIES)));
+        (ctap_status::OK, fields)
     }
 
     /// Answers one ceremony; the caller records it.
@@ -638,6 +691,14 @@ impl CtapBackend for PasskeyBackend {
         let rp_hash = rp_id_hash(&request.rp_id);
         let mut prefix = [0; 8];
         prefix.copy_from_slice(&rp_hash[..8]);
+        let selection = command == Command::MakeCredential
+            && SELECTION_PROBES.contains(&request.rp_id.as_str());
+        if selection {
+            let answer = status(OPERATION_DENIED);
+            self.audit
+                .record(Event::passkey(uid, command, answer.0, "tpm", prefix));
+            return Ok(answer);
+        }
         // 1. Routing, before any prompt or key call.
         let answer = match (self.routing)(uid, &request.rp_id) {
             RpProvider::Keepassxc => {
@@ -648,6 +709,16 @@ impl CtapBackend for PasskeyBackend {
                 self.audit
                     .record(Event::passkey(uid, command, answer.0, "keepassxc", prefix));
                 return Ok(answer);
+            }
+            RpProvider::Tpm | RpProvider::Any
+                if command == Command::GetAssertion && !request.up =>
+            {
+                let answer = self.silent_probe(uid, &request, &rp_hash);
+                if answer.0 == ctap_status::OK {
+                    // No key was used: a record would read as a sign-in.
+                    return Ok(answer);
+                }
+                answer
             }
             RpProvider::Tpm | RpProvider::Any => {
                 self.ceremony(command, uid, &request, rp_hash, cancel, waiting)
