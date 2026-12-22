@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use linuxhello_dbus::{AuthMethod, PromptReason};
+use linuxhello_tpm_provider::wire::Auth;
 use zeroize::Zeroizing;
 
 use crate::orchestrator::{Cancel, Method, MethodEnd};
@@ -70,6 +71,19 @@ pub trait PinVerifier: Send + Sync {
     ) -> Result<bool, VerifyError> {
         let _ = opens_window;
         self.verify(uid, pin)
+    }
+
+    /// The stretched PIN, the authorisation of the root key of `uid`, when `pin` is right, and `None`
+    /// when it is wrong: for a passkey request, whose key needs it (#640). It never opens the
+    /// unlock window (`a_passkey_pin_does_not_open_the_unlock_window`). A verifier that keeps no such value
+    /// cannot do this, which is neither right nor wrong.
+    ///
+    /// # Errors
+    ///
+    /// As [`PinVerifier::verify`].
+    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
+        let _ = (uid, pin);
+        Err(VerifyError)
     }
 }
 
@@ -254,6 +268,10 @@ impl PinVerifier for KeyAwareVerifier {
         opens_window: bool,
     ) -> Result<bool, VerifyError> {
         self.inner.verify_and_open(uid, pin, opens_window)
+    }
+
+    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
+        self.inner.authorise(uid, pin)
     }
 }
 
