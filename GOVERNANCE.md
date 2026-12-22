@@ -39,7 +39,7 @@ One monorepo, one crate per container, kept splittable:
 
 ## Upstream first
 
-Changes to upstream components (credentialsd, libwebauthn, Howdy, fprintd, KeePassXC, plasma-desktop) go upstream as contributions, not into private forks.
+Changes to upstream components (credentialsd, libwebauthn, Howdy, fprintd, KeePassXC, plasma-desktop) go upstream as contributions, not into private forks. Linux Hello does not wait for them: with each request it fills the gap in its own code, and says what replaces that part once upstream has the change ([AGENTS.md](AGENTS.md#invariants), invariant 6).
 
 ## Merging
 

@@ -18,7 +18,7 @@ Every commit you make must be signed off (`git commit -s`), certifying the [DCO]
 - Every item is documented, private ones included, and every crate root and top-level module names its C4 element from `architecture/workspace.dsl`, the C4 model in the [`LinuxHello/linux-hello-architecture`](https://github.com/LinuxHello/linux-hello-architecture) submodule (clone with `--recurse-submodules`) ([AGENTS.md](AGENTS.md#code-documentation), [ADR-0008](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0008-code-documentation-mapped-to-c4.md)). `make docs` checks it.
 - A security property change needs a test whose name states the property, e.g. `caller_without_peer_credentials_is_refused`.
 - New dependencies must pass `cargo-deny` (licences and advisories).
-- Changes to an upstream project go upstream first.
+- Changes to an upstream project go upstream first. We do not wait for them: fill the gap in our own code in the meantime, and say what replaces it (AGENTS.md invariant 6).
 
 ## AI-assisted contributions
 
