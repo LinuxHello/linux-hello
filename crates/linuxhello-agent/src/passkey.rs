@@ -88,6 +88,8 @@ use crate::webauthn::{
     own_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
 };
 
+pub mod window;
+
 #[cfg(test)]
 mod tests;
 
