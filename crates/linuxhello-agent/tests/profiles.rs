@@ -428,7 +428,7 @@ fn agent_profile_talks_to_fprintd_and_polkit_and_to_no_other_service() {
                 || (rule.contains("peer=(name=org.freedesktop.systemd1)")
                     && rule.contains("interface=org.freedesktop.systemd1.Manager ")
                     && rule.contains(
-                        "member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD} "
+                        "member={StartUnit,StopUnit,GetUnit,GetUnitByPID,GetUnitByPIDFD} "
                     )),
             "a send rule with another peer: {rule}"
         );

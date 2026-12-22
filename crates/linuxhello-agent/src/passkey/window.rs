@@ -6,7 +6,9 @@
 //! [`Desk`]), and the presence check [`WindowPresence`] ties the two together: the window is started
 //! for the request, the request takes one gesture, and the window is stopped when the request ends,
 //! however it ends (`one_request_starts_the_window_takes_one_gesture_and_stops_it`,
-//! `a_cancelled_request_stops_the_window_and_takes_no_gesture`).
+//! `a_cancelled_request_stops_the_window_and_takes_no_gesture`). A window that ends without an
+//! answer, for example in a crash, refuses the request
+//! (`a_window_that_ends_without_an_answer_refuses_the_request`).
 //!
 //! Every request gets a number of its own, and a gesture names that number. A gesture that comes
 //! twice, late, or for another user is refused (`a_second_gesture_for_one_request_is_refused`,
@@ -36,7 +38,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use linuxhello_dbus::PromptId;
 use zeroize::Zeroizing;
@@ -56,6 +58,9 @@ mod tests;
 /// How often a waiting request looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
+/// How often a waiting request asks whether its window still runs.
+const WINDOW_LOOK: Duration = Duration::from_secs(1);
+
 /// How many touches that do not match a request allows; after them only the PIN is left.
 const MAX_SCANS: u32 = 3;
 
@@ -70,6 +75,12 @@ pub trait WindowUnit: Send + Sync {
 
     /// Asks to end the window of `uid`. A window that is not there is not an error.
     fn stop(&self, uid: u32);
+
+    /// Whether the window of `uid`, whose start was accepted, has ended. `true` only when that is
+    /// certain; a unit that cannot tell says `false`, and the request then ends at its time limit.
+    fn ended(&self, _uid: u32) -> bool {
+        false
+    }
 }
 
 /// What the window of a waiting request shows.
@@ -478,6 +489,7 @@ impl Presence for WindowPresence {
             .sensor
             .as_ref()
             .map(|sensor| sensor.start(&self.desk, uid, request));
+        let mut looked = Instant::now();
         loop {
             let answer = receiver.recv_timeout(CANCEL_POLL);
             // First, so that a gesture that comes together with the cancel is not used.
@@ -493,6 +505,13 @@ impl Presence for WindowPresence {
                         // Through the desk, so that a refusal or a cancel that came while the TPM
                         // was asked wins over the PIN.
                         let _ = self.desk.answer(uid, request, check.judge(uid, &pin));
+                    } else if looked.elapsed() >= WINDOW_LOOK {
+                        if self.unit.ended(uid) {
+                            // Through the desk as well: an answer that came before this one counts
+                            // (`an_answer_that_came_before_the_window_ended_counts`).
+                            let _ = self.desk.answer(uid, request, Err(NoGesture::Refused));
+                        }
+                        looked = Instant::now();
                     }
                 }
                 // A newer request took the place.

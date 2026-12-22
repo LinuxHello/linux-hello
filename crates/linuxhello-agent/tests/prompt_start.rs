@@ -8,12 +8,25 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{connect, run, Daemon};
-use linuxhello_agent::bus::systemd::{start_prompt, stop_prompt, PromptUnitError};
+use linuxhello_agent::bus::systemd::{prompt_ended, start_prompt, stop_prompt, PromptUnitError};
 use zbus::connection::Builder;
 use zbus::{fdo, OwnedObjectPath};
 
 /// Every call the fake systemd got: the member, the unit and the job mode.
 type Asked = Arc<Mutex<Vec<(&'static str, String, String)>>>;
+
+/// The errors of the fake's `GetUnit`, under systemd's names.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.systemd1")]
+enum UnitError {
+    /// An error of the bus itself.
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// systemd does not know the unit: it never ran, or it has ended.
+    NoSuchUnit(String),
+    /// Any other refusal.
+    UnitMasked(String),
+}
 
 /// The fake `org.freedesktop.systemd1.Manager`.
 struct Manager {
@@ -47,6 +60,17 @@ impl Manager {
 
     async fn stop_unit(&self, name: String, mode: String) -> fdo::Result<OwnedObjectPath> {
         self.job("StopUnit", name, mode)
+    }
+
+    /// Knows the window of 1000 alone, and refuses to speak about the one of 1002.
+    async fn get_unit(&self, name: String) -> Result<OwnedObjectPath, UnitError> {
+        match name.as_str() {
+            "linuxhello-prompt@1000.service" => {
+                Ok(OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/a").expect("a path"))
+            }
+            "linuxhello-prompt@1002.service" => Err(UnitError::UnitMasked(name)),
+            _ => Err(UnitError::NoSuchUnit(name)),
+        }
     }
 }
 
@@ -93,6 +117,20 @@ fn the_agent_starts_and_stops_only_the_prompt_unit_of_the_persons_uid() {
 }
 
 #[test]
+fn only_a_unit_systemd_does_not_know_counts_as_ended() {
+    let daemon = Daemon::start();
+    run(async {
+        let agent = connect(&daemon).await;
+        // Without systemd nobody can say that the window ended.
+        assert!(!prompt_ended(&agent, 1000).await);
+        let (_fake, _asked) = systemd(&daemon, false).await;
+        assert!(!prompt_ended(&agent, 1000).await);
+        assert!(prompt_ended(&agent, 1001).await);
+        assert!(!prompt_ended(&agent, 1002).await);
+    });
+}
+
+#[test]
 fn the_agent_asks_systemd_nothing_for_a_uid_that_is_not_a_persons() {
     let daemon = Daemon::start();
     run(async {
@@ -134,7 +172,7 @@ fn the_agent_profile_allows_the_prompts_calls_to_systemd_and_no_other() {
         .collect();
     let text = rules.join(" ");
     let wanted = "dbus send bus=system path=/org/freedesktop/systemd1 \
-                  interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD} \
+                  interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnit,GetUnitByPID,GetUnitByPIDFD} \
                   peer=(name=org.freedesktop.systemd1),";
     let normal = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(normal.contains(wanted), "{normal}");
