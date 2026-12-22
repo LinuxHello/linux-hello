@@ -21,9 +21,9 @@
 //!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
-//! window reads its request and refuses it over the bus (`GetPasskeyRequest`,
-//! `RefusePasskeyRequest`). The Agent's `main` uses none of this until the window exists (#175); until
-//! then it keeps `NoPrompt`.
+//! window reads its request, refuses it and announces a PIN over the bus (`GetPasskeyRequest`,
+//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` uses none of this until the
+//! window exists (#175); until then it keeps `NoPrompt`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};

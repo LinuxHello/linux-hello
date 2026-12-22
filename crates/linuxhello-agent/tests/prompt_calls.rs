@@ -1,12 +1,18 @@
-//! The two calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest` and
-//! `RefusePasskeyRequest`, and the adapter that starts and stops the window (ADR-0034; P-75, #639).
+//! The calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest`,
+//! `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
+//! (ADR-0034; P-75, #639, #642).
 //! The bus is a real private `dbus-daemon`. A test cannot run under the window's AppArmor profile, so
 //! most tests put their own check of the caller in; one uses the real one, which must refuse them.
 //! Needs the `dbus-daemon` binary.
 
 mod common;
 
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,8 +22,9 @@ use linuxhello_agent::audit::{Audit, AuditSink, Event};
 use linuxhello_agent::bus::ctap::Cancel;
 use linuxhello_agent::bus::systemd::{window_check, SystemdWindow};
 use linuxhello_agent::bus::{serve_with_extras, Extras, PromptWindow, WindowCheck};
-use linuxhello_agent::passkey::window::{Desk, WindowPresence, WindowUnit};
+use linuxhello_agent::passkey::window::{pin_target, Desk, WindowPresence, WindowUnit};
 use linuxhello_agent::passkey::{Gesture, NoGesture, Presence};
+use linuxhello_agent::pinsocket::{PinSocket, PinTarget, REPLY_ACCEPTED, REPLY_REFUSED};
 use linuxhello_agent::promptpeer::PromptPeer;
 use linuxhello_agent::state::Config;
 use zbus::connection::Builder;
@@ -60,10 +67,20 @@ fn check(own: &Connection, peer: PromptPeer) -> WindowCheck {
 
 /// An Agent with this window check, and its audit trail.
 async fn agent(daemon: &Daemon, window: Option<PromptWindow>) -> (Connection, Recorder) {
+    agent_with(daemon, window, None).await
+}
+
+/// The same Agent with a PIN socket.
+async fn agent_with(
+    daemon: &Daemon,
+    window: Option<PromptWindow>,
+    pin_socket: Option<Arc<PinSocket>>,
+) -> (Connection, Recorder) {
     let recorder = Recorder::default();
     let extras = Extras {
         audit: Some(Audit::new(Box::new(recorder.clone()))),
         prompt_window: window,
+        pin_socket,
         ..Extras::default()
     };
     let builder = Builder::address(daemon.address.as_str());
@@ -227,7 +244,7 @@ fn a_refusal_for_an_ended_request_is_denied() {
 }
 
 #[test]
-fn an_agent_without_a_window_check_denies_both_calls() {
+fn an_agent_without_a_window_check_denies_every_call() {
     let daemon = Daemon::start();
     run(async {
         let client = connect(&daemon).await;
@@ -240,6 +257,166 @@ fn an_agent_without_a_window_check_denies_both_calls() {
             &call(&client, "RefusePasskeyRequest", &(0_u64,)).await,
             DENIED
         ));
+        assert!(is_error(
+            &call(&client, "ExpectPasskeyPin", &(0_u64,)).await,
+            DENIED
+        ));
+    });
+}
+
+/// A PIN socket served in a private directory, and what it hands on.
+struct Pins {
+    socket: Arc<PinSocket>,
+    path: std::path::PathBuf,
+    got: Receiver<(u32, PinTarget, Vec<u8>)>,
+    _dir: tempfile::TempDir,
+}
+
+fn pins() -> Pins {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("pin.sock");
+    let socket = Arc::new(PinSocket::bind(&path, my_uid()).unwrap());
+    let (sent, got) = channel();
+    PinSocket::serve_forever(Arc::clone(&socket), move |s| {
+        let _ = sent.send((s.subject, s.target, s.pin.to_vec()));
+    });
+    Pins {
+        socket,
+        path,
+        got,
+        _dir: dir,
+    }
+}
+
+impl Pins {
+    /// The reply byte to one frame that carries `pin`.
+    fn send(&self, pin: &[u8]) -> u8 {
+        let mut stream = UnixStream::connect(&self.path).expect("connect");
+        let mut frame = u16::try_from(pin.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(pin);
+        // A refused client may be cut off before it has sent everything.
+        drop(stream.write_all(&frame));
+        drop(stream.shutdown(Shutdown::Write));
+        let mut reply = [9_u8; 1];
+        stream.read_exact(&mut reply).expect("one byte of reply");
+        reply[0]
+    }
+}
+
+#[test]
+fn a_pin_from_the_window_reaches_its_request() {
+    // A window that is not pinned may pass a PIN on too: the TPM checks the PIN (ADR-0034).
+    for peer in [PromptPeer::Pinned, PromptPeer::Unpinned] {
+        let (daemon, pins) = (Daemon::start(), pins());
+        run(async {
+            let window = connect(&daemon).await;
+            let desk = Arc::new(Desk::default());
+            let prompt_window = PromptWindow {
+                desk: Arc::clone(&desk),
+                check: check(&window, peer),
+            };
+            let socket = Some(Arc::clone(&pins.socket));
+            let (_agent, _) = agent_with(&daemon, Some(prompt_window), socket).await;
+            let cancel = Cancel::default();
+            let (request, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+            assert_eq!(pins.send(b"1234"), REPLY_REFUSED, "not announced yet");
+            call(&window, "ExpectPasskeyPin", &(request,))
+                .await
+                .expect("announced");
+            assert_eq!(pins.send(b"1234"), REPLY_ACCEPTED);
+            let (subject, target, pin) = pins
+                .got
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the PIN");
+            assert_eq!((subject, &*pin), (my_uid(), &b"1234"[..]));
+            assert!(target == pin_target(my_uid(), request), "for this request");
+            assert_eq!(pins.send(b"1234"), REPLY_REFUSED, "one PIN per call");
+            cancel.fire();
+            assert!(asked.join().unwrap().is_err());
+        });
+    }
+}
+
+#[test]
+fn only_the_agents_own_window_announces_a_pin() {
+    let (daemon, pins) = (Daemon::start(), pins());
+    run(async {
+        let window = connect(&daemon).await;
+        let other = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Pinned),
+        };
+        let socket = Some(Arc::clone(&pins.socket));
+        let (_agent, audited) = agent_with(&daemon, Some(prompt_window), socket).await;
+        let cancel = Cancel::default();
+        let (request, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&other, "ExpectPasskeyPin", &(request,)).await,
+            DENIED
+        ));
+        assert_eq!(*audited.0.lock().unwrap(), 1, "the refusal is audited");
+        // Both connections are this process, so an announcement would have let this PIN in.
+        assert_eq!(pins.send(b"1234"), REPLY_REFUSED);
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn a_pin_announced_for_an_ended_request_is_denied() {
+    let (daemon, pins) = (Daemon::start(), pins());
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Pinned),
+        };
+        let socket = Some(Arc::clone(&pins.socket));
+        let (_agent, _) = agent_with(&daemon, Some(prompt_window), socket).await;
+        let ended = Cancel::default();
+        let (old, asked) = wait_for(&desk, my_uid(), "example.org", &ended);
+        ended.fire();
+        assert!(asked.join().unwrap().is_err());
+        // With nothing waiting, and with the next request waiting.
+        assert!(is_error(
+            &call(&window, "ExpectPasskeyPin", &(old,)).await,
+            DENIED
+        ));
+        let cancel = Cancel::default();
+        let (_, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&window, "ExpectPasskeyPin", &(old,)).await,
+            DENIED
+        ));
+        assert_eq!(pins.send(b"1234"), REPLY_REFUSED);
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn a_pin_for_a_passkey_without_a_socket_is_unavailable() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Pinned),
+        };
+        let (_agent, _) = agent(&daemon, Some(prompt_window)).await;
+        let cancel = Cancel::default();
+        let (request, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&window, "ExpectPasskeyPin", &(request,)).await,
+            "io.github.LinuxHello.Error.Unavailable"
+        ));
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
     });
 }
 
