@@ -56,6 +56,14 @@ expect "a comment about unsafe holds" holds "$t"
 t="$(make_tree)"; sed -i 's/forbid/deny/' "$t/crates/app/src/main.rs"
 expect "a root that denies and does not forbid fails" fails "$t"
 
+t="$(make_tree)"; sed -i 's/forbid/deny/' "$t/plasma/linuxhello-greeter/src/main.rs"
+expect "a program under plasma/ that only denies unsafe code fails" fails "$t"
+
+for root in main lib; do
+  t="$(make_tree)"; mkdir -p "$t/plasma/new-program/src"; echo '//! No attribute.' > "$t/plasma/new-program/src/$root.rs"
+  expect "a new crate under plasma/ whose $root.rs does not forbid unsafe code fails" fails "$t"
+done
+
 t="$(make_tree)"; mkdir -p "$t/crates/pam-linuxhello/src"; printf '#![deny(unsafe_code)]\n' > "$t/crates/pam-linuxhello/src/lib.rs"
 printf '#![allow(unsafe_code)]\nunsafe fn f() {}\n' > "$t/crates/pam-linuxhello/src/entry.rs"
 echo "crates/pam-linuxhello/src/entry.rs" > "$t/scripts/ci/unsafe-allowlist.txt"

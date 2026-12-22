@@ -25,6 +25,7 @@ type Calls = Arc<Mutex<Vec<String>>>;
 struct FakeAgent {
     calls: Calls,
     waiting: Option<u64>,
+    methods: &'static [&'static str],
 }
 
 impl FakeAgent {
@@ -46,6 +47,10 @@ impl FakeAgent {
         self.answer("GetPasskeyRequest".into(), request)?;
         Ok((request, "bank.example".into()))
     }
+    async fn get_passkey_methods(&self, request: u64) -> Result<Vec<String>, FakeError> {
+        self.answer(format!("GetPasskeyMethods {request}"), request)?;
+        Ok(self.methods.iter().map(ToString::to_string).collect())
+    }
     async fn refuse_passkey_request(&self, request: u64) -> Result<(), FakeError> {
         self.answer(format!("RefusePasskeyRequest {request}"), request)
     }
@@ -56,6 +61,15 @@ impl FakeAgent {
 
 /// The fake Agent's connection, its record of calls, and a client connection.
 async fn setup(daemon: &Daemon, waiting: Option<u64>) -> (Connection, Calls, Connection) {
+    setup_with(daemon, waiting, &[]).await
+}
+
+/// As [`setup`], with the methods the Agent names.
+async fn setup_with(
+    daemon: &Daemon,
+    waiting: Option<u64>,
+    methods: &'static [&'static str],
+) -> (Connection, Calls, Connection) {
     let calls: Calls = Arc::default();
     let address = daemon.address.as_str();
     let agent = zbus::connection::Builder::address(address)
@@ -65,6 +79,7 @@ async fn setup(daemon: &Daemon, waiting: Option<u64>) -> (Connection, Calls, Con
             FakeAgent {
                 calls: Arc::clone(&calls),
                 waiting,
+                methods,
             },
         )
         .build()
@@ -190,5 +205,34 @@ fn without_a_waiting_request_nothing_is_shown_and_nothing_is_sent() {
     futures_lite::future::block_on(async {
         let (_agent, _calls, client) = setup(&daemon, None).await;
         assert_eq!(waiting(&client).await, Err("Denied".to_string()));
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn the_methods_are_the_ones_the_agent_names() {
+    let daemon = Daemon::start();
+    let cases: [(&'static [&'static str], (bool, bool)); 4] = [
+        (&["fingerprint", "pin"], (true, true)),
+        (&["pin"], (false, true)),
+        (&["face", "something-new"], (false, false)),
+        (&[], (false, false)),
+    ];
+    for (named, expected) in cases {
+        futures_lite::future::block_on(async {
+            let (_agent, calls, client) = setup_with(&daemon, Some(7), named).await;
+            assert_eq!(methods(&client, 7).await, expected, "{named:?}");
+            assert_eq!(*calls.lock().unwrap(), ["GetPasskeyMethods 7"]);
+        });
+    }
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn an_agent_that_refuses_the_question_offers_nothing() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup_with(&daemon, Some(7), &["fingerprint", "pin"]).await;
+        assert_eq!(methods(&client, 6).await, (false, false));
     });
 }

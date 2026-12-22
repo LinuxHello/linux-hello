@@ -13,8 +13,8 @@
 //! `the_prompt_refuses_to_run_unconfined`). It takes no argument: nobody can hand it another window
 //! (`the_prompt_refuses_every_argument`).
 //!
-//! The window's file is not written yet (#653), nor is the profile (#648), so nothing starts the
-//! program today.
+//! What the window shows is in `qml/` (#653). The AppArmor profile is not written yet (#648), so
+//! nothing starts the program today.
 //!
 //! C4 container: `plasma` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl)),
 //! component `promptUi`.

@@ -99,10 +99,15 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(QString, website)]
         #[qproperty(QString, phase)]
+        #[qproperty(bool, fingerprint)]
+        #[qproperty(bool, pin)]
         type PasskeyRequest = super::PasskeyRequestRust;
 
         #[qinvokable]
         fn load(self: Pin<&mut PasskeyRequest>);
+
+        #[qinvokable]
+        fn ask_methods(self: Pin<&mut PasskeyRequest>);
 
         #[qinvokable]
         fn refuse(self: Pin<&mut PasskeyRequest>);
