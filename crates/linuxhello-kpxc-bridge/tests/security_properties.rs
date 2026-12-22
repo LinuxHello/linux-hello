@@ -14,15 +14,15 @@ fn kpxc_credential_for_another_relying_party_is_never_returned() {
 
 /// P-10: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: the bridge's protocol client does not exist yet"]
-fn kpxc_bridge_never_receives_private_key_material() {
+#[ignore = "placeholder, blocked: the bridge's passkey database does not exist yet (ADR-0035)"]
+fn kpxc_bridge_never_gives_out_private_key_material() {
     unimplemented!("P-10: write this test when it is unblocked");
 }
 
 /// P-23: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: the bridge's protocol client does not exist yet"]
-fn malformed_kpxc_message_is_refused() {
+#[ignore = "placeholder, blocked: the bridge's passkey database does not exist yet (ADR-0035)"]
+fn malformed_passkey_database_is_refused() {
     unimplemented!("P-23: write this test when it is unblocked");
 }
 
