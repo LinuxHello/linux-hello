@@ -4,6 +4,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # Decided by the maintainer (LinuxHello/linux-hello#660, option A). chrono has no maintainer
+  # since September 2026; the notice names no fault in it. It comes in only through keepass, which
+  # the KeePassXC bridge reads the passkey database with (ADR-0035). Every other notice still
+  # blocks, a later one about a fault in chrono included. Remove this entry once keepass no longer
+  # depends on chrono.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; only keepass uses it (#660)" },
+]
 
 [licenses]
 version = 2

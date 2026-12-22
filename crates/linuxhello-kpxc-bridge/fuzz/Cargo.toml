@@ -1,0 +1,39 @@
+# Fuzz targets for the passkey database of `linuxhello-kpxc-bridge` (P-23, ADR-0035): any bytes as a
+# file, and any names in a passkey that is written and read back. A separate workspace on a pinned
+# nightly toolchain (rust-toolchain.toml here), because cargo-fuzz needs nightly sanitizer flags.
+# Run with `make fuzz` from the repository root.
+[package]
+name = "linuxhello-kpxc-bridge-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+getrandom = "0.4"
+keepass = { version = "0.18.9", default-features = false, features = ["save_kdbx4"] }
+libfuzzer-sys = "0.4"
+tempfile = "3.27.0"
+zeroize = "1.9"
+
+[dependencies.linuxhello-kpxc-bridge]
+path = ".."
+
+[[bin]]
+name = "open_file"
+path = "fuzz_targets/open_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "round_trip"
+path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
