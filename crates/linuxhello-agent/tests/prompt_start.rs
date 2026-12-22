@@ -100,9 +100,9 @@ fn the_agent_asks_systemd_nothing_for_a_uid_that_is_not_a_persons() {
         let agent = connect(&daemon).await;
         for uid in [0, 1, 999] {
             let started = start_prompt(&agent, uid).await;
-            assert!(matches!(started, Err(PromptUnitError::NotAPerson)), "{uid}");
+            assert!(matches!(started, Err(PromptUnitError::NotAPerson)));
             let stopped = stop_prompt(&agent, uid).await;
-            assert!(matches!(stopped, Err(PromptUnitError::NotAPerson)), "{uid}");
+            assert!(matches!(stopped, Err(PromptUnitError::NotAPerson)));
         }
         assert!(asked.lock().unwrap().is_empty());
     });
