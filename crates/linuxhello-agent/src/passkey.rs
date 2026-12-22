@@ -128,7 +128,8 @@ const ES256: i64 = -7;
 pub enum Gesture {
     /// The user entered the PIN: the stretched PIN, the root key's authorisation.
     Pin(Auth),
-    /// A fingerprint or face match, within the user's open unlock window (ADR-0029).
+    /// A fingerprint match, within the user's open unlock window (ADR-0029). A face match is no
+    /// gesture: a face can match without the person doing anything (ADR-0020, point 1).
     Match,
 }
 
@@ -249,6 +250,26 @@ impl TpmKeys {
         let unlock = record.unlock.as_ref()?;
         let agent = self.agent.as_deref()?;
         (agent.blobs.public == unlock.agent_public).then_some((&unlock.unlock, agent))
+    }
+
+    /// Whether a match would open the root key of `uid` now, which only the TPM knows (ADR-0029).
+    /// It makes and uses no passkey key. `false` when the window is closed and for every failure
+    /// (`the_agent_asks_the_tpm_whether_a_match_would_open_the_root_key`). The window can close
+    /// right after a `true`, so a match can still be refused.
+    pub fn match_opens(&self, uid: u32) -> bool {
+        let Ok(record) = self.record(uid) else {
+            return false;
+        };
+        self.openable(&record).is_some_and(|(unlock, agent)| {
+            self.client
+                .open_by_match(
+                    record.blobs.clone(),
+                    unlock.clone(),
+                    agent.blobs.clone(),
+                    agent.password(),
+                )
+                .unwrap_or(false)
+        })
     }
 }
 

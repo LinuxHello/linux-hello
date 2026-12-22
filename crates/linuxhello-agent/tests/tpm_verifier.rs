@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc};
 use linuxhello_agent::methods::pin::tpm::{EnrolError, TpmVerifier};
 use linuxhello_agent::methods::pin::{KeyProbe, PinInbox, PinMethod, PinVerifier, VerifyError};
 use linuxhello_agent::orchestrator::{Cancel, Method, MethodEnd};
+use linuxhello_agent::passkey::TpmKeys;
 use linuxhello_agent::pinkdf::Params;
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
@@ -947,6 +948,27 @@ fn a_passkey_pin_does_not_open_the_unlock_window() {
     // A wrong PIN gives nothing, and a user without a PIN gets no answer.
     assert!(matches!(verifier.authorise(1000, b"9999"), Ok(None)));
     assert!(verifier.authorise(1001, b"1234").is_err());
+}
+
+#[test]
+fn the_agent_asks_the_tpm_whether_a_match_would_open_the_root_key() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    let keys = || TpmKeys::new(PinRecordStore::new(&s.records, me()), &s.socket);
+    let with_key = keys().with_agent_key(Arc::clone(&agent));
+    assert!(!with_key.match_opens(1000), "a user without a PIN");
+    verifier.enrol(1000, b"1234").unwrap();
+    close(&s, &agent);
+    assert!(!with_key.match_opens(1000), "the window is closed");
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert!(with_key.match_opens(1000));
+    assert!(!keys().match_opens(1000), "no Agent key");
+    // An index that was made with another key of the Agent opens nothing.
+    let other = agent_key(&s, "other-key.toml");
+    assert!(!keys().with_agent_key(other).match_opens(1000));
+    close(&s, &agent);
+    assert!(!with_key.match_opens(1000), "closed again");
 }
 
 #[test]
