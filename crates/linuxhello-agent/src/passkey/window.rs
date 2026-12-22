@@ -17,18 +17,25 @@
 //! The PIN comes over the PIN socket, as for a sign-in, for the prompt that [`pin_target`] names. It
 //! is counted in the PIN lock before the TPM is asked, and one try is all a request gets
 //! (`a_right_pin_answers_the_request_with_the_stretched_pin`,
-//! `a_wrong_pin_is_counted_and_ends_the_request`). The sensor comes later (#643).
+//! `a_wrong_pin_is_counted_and_ends_the_request`).
+//!
+//! The fingerprint reader runs while the request waits, on a thread of its own, and a match answers
+//! that request (`a_fingerprint_match_answers_the_waiting_request`). It stays off when the policy
+//! forbids it and when a match would open nothing, because the unlock window of ADR-0029 is closed:
+//! the person is then left with the PIN (`the_reader_stays_off_while_a_match_would_open_nothing`).
+//! A reader that another program holds is not taken from it (`a_reader_in_use_leaves_the_pin`). A
+//! face match never counts here (ADR-0020, point 1).
 //!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
-//! window reads its request and refuses it over the bus (`GetPasskeyRequest`,
-//! `RefusePasskeyRequest`). The Agent's `main` uses none of this until the window exists (#175); until
-//! then it keeps `NoPrompt`.
+//! window reads its request, refuses it and announces a PIN over the bus (`GetPasskeyRequest`,
+//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` uses none of this until the
+//! window exists (#175); until then it keeps `NoPrompt`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 use linuxhello_dbus::PromptId;
@@ -38,6 +45,7 @@ use super::{Gesture, NoGesture, Presence};
 use crate::api::ApiError;
 use crate::bus::ctap::Cancel;
 use crate::methods::pin::{PinInbox, PinVerifier};
+use crate::orchestrator::{Cancel as Stop, Method, MethodEnd};
 use crate::pinlock::service::PinLockService;
 use crate::pinsocket::PinTarget;
 
@@ -46,6 +54,12 @@ mod tests;
 
 /// How often a waiting request looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// How many touches that do not match a request allows; after them only the PIN is left.
+const MAX_SCANS: u32 = 3;
+
+/// How long the end of a request waits for the reader to be given back.
+const READER_GRACE: Duration = Duration::from_secs(1);
 
 /// Starts and stops the prompt window of one user.
 pub trait WindowUnit: Send + Sync {
@@ -221,6 +235,109 @@ impl PinCheck {
     }
 }
 
+/// Answers a question about a user.
+pub type Ask = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// Makes the fingerprint method of a user; `None` for a user without an account name.
+pub type Scanner = Arc<dyn Fn(u32) -> Option<Box<dyn Method>> + Send + Sync>;
+
+/// What runs the fingerprint reader for a passkey request.
+#[derive(Clone)]
+pub struct SensorCheck {
+    /// Whether the user's merged policy allows a fingerprint in the context `session`.
+    allowed: Ask,
+    /// Whether a match would open the user's root key now (`TpmKeys::match_opens`).
+    opens: Ask,
+    /// Makes the method that scans.
+    scanner: Scanner,
+    /// Held while a scan runs, so that a newer request starts its scan only when the older one has
+    /// given the reader back (`a_newer_request_waits_until_the_reader_is_free`).
+    reader: Arc<Mutex<()>>,
+}
+
+impl SensorCheck {
+    /// A check that scans with `scanner` for the users that `allowed` and `opens` say yes to.
+    pub fn new(allowed: Ask, opens: Ask, scanner: Scanner) -> Self {
+        Self {
+            allowed,
+            opens,
+            scanner,
+            reader: Arc::default(),
+        }
+    }
+
+    /// Runs the reader for request `request` of `uid` on a thread of its own. The scan ends with
+    /// the returned guard.
+    fn start(&self, desk: &Arc<Desk>, uid: u32, request: u64) -> Scanning {
+        let stop = Stop::default();
+        let (over, ended) = channel();
+        let (check, desk, flag) = (self.clone(), Arc::clone(desk), stop.clone());
+        std::thread::spawn(move || {
+            // Dropped when the thread ends, also by a panic.
+            let _over = over;
+            if check.scan(uid, &flag) {
+                // Refused when the request has ended meanwhile.
+                let _ = desk.answer(uid, request, Ok(Gesture::Match));
+            }
+        });
+        Scanning { stop, ended }
+    }
+
+    /// Whether a finger of `uid` matched before `stop` was set. The reader is free again when this
+    /// returns.
+    fn scan(&self, uid: u32, stop: &Stop) -> bool {
+        if !(self.allowed)(uid) {
+            return false;
+        }
+        let _reader = loop {
+            if stop.is_cancelled() {
+                return false;
+            }
+            match self.reader.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(CANCEL_POLL),
+            }
+        };
+        // Asked last, so that the answer is as fresh as it can be.
+        if !(self.opens)(uid) {
+            return false;
+        }
+        let Some(mut method) = (self.scanner)(uid) else {
+            return false;
+        };
+        for _ in 0..MAX_SCANS {
+            if stop.is_cancelled() {
+                return false;
+            }
+            match method.run(stop) {
+                MethodEnd::Success => return true,
+                MethodEnd::Failure(_) => {}
+                MethodEnd::Unavailable | MethodEnd::Cancelled | MethodEnd::LockedOut(_) => {
+                    return false
+                }
+            }
+        }
+        false
+    }
+}
+
+/// A running scan. Dropping it stops the scan and waits at most [`READER_GRACE`] for the reader
+/// (`the_reader_is_given_back_when_the_request_ends`).
+struct Scanning {
+    /// Tells the scan to stop.
+    stop: Stop,
+    /// Closed when the scan's thread has ended.
+    ended: Receiver<()>,
+}
+
+impl Drop for Scanning {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        let _ = self.ended.recv_timeout(READER_GRACE);
+    }
+}
+
 /// Whether a user has a PIN, so that a gesture can verify them.
 pub type HasPin = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
@@ -234,6 +351,8 @@ pub struct WindowPresence {
     has_pin: HasPin,
     /// What checks a PIN; without it a request takes none.
     pin: Option<PinCheck>,
+    /// What runs the fingerprint reader; without it a request takes no match.
+    sensor: Option<SensorCheck>,
 }
 
 impl WindowPresence {
@@ -244,6 +363,7 @@ impl WindowPresence {
             unit,
             has_pin,
             pin: None,
+            sensor: None,
         }
     }
 
@@ -252,6 +372,15 @@ impl WindowPresence {
     pub fn with_pin(self, pin: PinCheck) -> Self {
         Self {
             pin: Some(pin),
+            ..self
+        }
+    }
+
+    /// The same check, also taking a fingerprint match.
+    #[must_use]
+    pub fn with_sensor(self, sensor: SensorCheck) -> Self {
+        Self {
+            sensor: Some(sensor),
             ..self
         }
     }
@@ -295,6 +424,11 @@ impl Presence for WindowPresence {
         if !started {
             return Err(NoGesture::Refused);
         }
+        // Dropped before the seat, so the reader is free before the window goes.
+        let _scanning = self
+            .sensor
+            .as_ref()
+            .map(|sensor| sensor.start(&self.desk, uid, request));
         loop {
             let answer = receiver.recv_timeout(CANCEL_POLL);
             // First, so that a gesture that comes together with the cancel is not used.

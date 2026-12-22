@@ -47,10 +47,10 @@ use crate::methods::fingerprint::{Fprintd, FINGERS};
 use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
 use crate::methods::pin::{KeyProbe, PinInbox, PinVerifier};
 use crate::orchestrator::{Method, Orchestrator, Reporter};
-use crate::passkey::window::{Desk, Waiting};
+use crate::passkey::window::{pin_target, Desk, Waiting};
 use crate::passkey::NoGesture;
 use crate::pinlock::service::{wall_clock_seconds, PinLockService};
-use crate::pinsocket::{PinSocket, PinTarget};
+use crate::pinsocket::{PinSocket, PinTarget, Process};
 use crate::policy::schema::parse_layer;
 use crate::policy::user_store::{UserPolicyStore, MAX_POLICY_BYTES};
 use crate::promptpeer::PromptPeer;
@@ -265,7 +265,8 @@ impl AgentService {
         let peer = (window.check)(connection.clone(), sender, window.desk.waiting_uids()).await;
         let found = match peer {
             PromptPeer::Refused => None,
-            // Neither call is presence, so a window that is not pinned may make both.
+            // None of the calls is presence, so a window that is not pinned may make them all: the
+            // TPM checks the PIN it sends.
             PromptPeer::Unpinned | PromptPeer::Pinned => window.desk.waiting(uid),
         };
         let found = found.map(|waiting| (window.desk, uid, waiting));
@@ -1815,6 +1816,31 @@ impl AgentService {
         let refused =
             found.and_then(|(desk, uid, _)| desk.answer(uid, request, Err(NoGesture::Refused)));
         self.api().audited(&caller, refused).map_err(to_bus)
+    }
+
+    /// Announces that the prompt window is about to send one PIN on the PIN socket, for request
+    /// `request`. Only the window the Agent started for that request may say so, and the PIN
+    /// reaches that request alone (`a_pin_from_the_window_reaches_its_request`). The call carries
+    /// the request's number and nothing secret (ADR-0021).
+    async fn expect_passkey_pin(
+        &self,
+        request: u64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let (_, process) = caller_and_process(connection, header.sender(), &self.callers).await;
+        let announced = found.and_then(|(_, uid, waiting)| {
+            if waiting.request != request {
+                return Err(ApiError::Denied);
+            }
+            let pid = process.ok_or(ApiError::Denied)?;
+            let socket = self.pin_socket.as_deref().ok_or(ApiError::Unavailable)?;
+            socket
+                .expect(Process { uid, pid }, uid, pin_target(uid, request))
+                .map_err(|_| ApiError::LimitReached)
+        });
+        self.api().audited(&caller, announced).map_err(to_bus)
     }
 
     /// Returns the conditions that affect the caller, each as code, severity and sentence.

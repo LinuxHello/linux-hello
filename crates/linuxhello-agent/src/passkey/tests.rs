@@ -108,6 +108,12 @@ impl AuditSink for Kept {
     }
 }
 
+/// The route of a passkey in the TPM that needs one method.
+const TPM: Route = Route {
+    provider: RpProvider::Tpm,
+    methods: 1,
+};
+
 fn blobs(n: u8) -> Blobs {
     Blobs {
         public: vec![n; 20],
@@ -163,7 +169,12 @@ struct Setup {
     kept: Kept,
 }
 
-fn setup(presence: FakePresence, keys: FakeKeys, route: RpProvider) -> Setup {
+fn setup(presence: FakePresence, keys: FakeKeys, provider: RpProvider) -> Setup {
+    let methods = 1;
+    setup_routed(presence, keys, Route { provider, methods })
+}
+
+fn setup_routed(presence: FakePresence, keys: FakeKeys, route: Route) -> Setup {
     let keys = Arc::new(keys);
     let presence = Arc::new(presence);
     let kept = Kept::default();
@@ -244,7 +255,7 @@ fn no_prompt_advertises_no_uv_and_refuses_every_ceremony() {
     let backend = PasskeyBackend::new(
         Arc::clone(&keys) as Arc<dyn PasskeyKeys>,
         Arc::new(NoPrompt),
-        Arc::new(|_, _| RpProvider::Tpm),
+        Arc::new(|_, _| TPM),
         Arc::new(Audit::none()),
     );
     let info = backend.get_info(1000);
@@ -274,6 +285,62 @@ fn no_prompt_advertises_no_uv_and_refuses_every_ceremony() {
     }
     assert_eq!(*keys.makes.lock().unwrap(), 0);
     assert!(keys.signs_tried.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call() {
+    for provider in [RpProvider::Tpm, RpProvider::Any] {
+        let keys = FakeKeys {
+            signs: vec![blobs(2).public],
+            ..FakeKeys::default()
+        };
+        let route = Route {
+            provider,
+            methods: 2,
+        };
+        let s = setup_routed(FakePresence::new(Ok(())), keys, route);
+        for (command, params) in [
+            (Command::MakeCredential, creation(true)),
+            (Command::GetAssertion, assertion(vec![id(2)], true)),
+        ] {
+            let waited = Mutex::new(false);
+            let (status, fields) = s
+                .backend
+                .answer(command, 1000, &params, &Cancel::default(), &|| {
+                    *waited.lock().unwrap() = true;
+                })
+                .unwrap();
+            assert_eq!(status, OPERATION_DENIED);
+            assert!(fields.is_empty());
+            assert!(!*waited.lock().unwrap());
+        }
+        assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+        assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+        assert!(s.keys.signs_tried.lock().unwrap().is_empty());
+        assert_eq!(s.kept.0.lock().unwrap().len(), 2, "each refusal is audited");
+    }
+}
+
+#[test]
+fn the_stricter_of_session_and_website_decides_how_many_methods_a_passkey_needs() {
+    let session = "[context.session]\nmethods = [\"pin\", \"fingerprint\"]\nfactors = 2\n";
+    let website = "[rp_class.bank]\nmatch = [\"bank.example\"]\nfactors = 2\n";
+    let dir = tempfile::tempdir().unwrap();
+    let methods = |admin: &str, user: &str| {
+        let (admin_dir, user_file) = (dir.path().join("policy.d"), dir.path().join("user.toml"));
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::write(admin_dir.join("10-admin.toml"), admin).unwrap();
+        std::fs::write(&user_file, user).unwrap();
+        let me = rustix::process::getuid().as_raw();
+        let policy = crate::policy::load::load(&admin_dir, &user_file, me);
+        ["bank.example", "github.com"].map(|rp_id| Route::of(&policy, rp_id).methods)
+    };
+    assert_eq!(methods("", ""), [1, 1]);
+    assert_eq!(methods(website, ""), [2, 1]);
+    assert_eq!(methods(session, ""), [2, 2]);
+    // A user's file that does not parse leaves only the PIN, and the administrator's rules.
+    assert_eq!(methods(website, "not a policy"), [2, 1]);
+    assert_eq!(methods(session, "not a policy"), [2, 2]);
 }
 
 #[test]
@@ -528,7 +595,7 @@ impl SoftKeys {
         PasskeyBackend::new(
             Arc::new(self.keys()),
             Arc::new(EntersPin(self.auth(pin))),
-            Arc::new(|_, _| RpProvider::Tpm),
+            Arc::new(|_, _| TPM),
             Arc::new(Audit::none()),
         )
         .answer(command, 1000, params, &Cancel::default(), &|| {})
