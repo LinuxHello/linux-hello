@@ -139,9 +139,10 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
 
   # The prompt window (ADR-0034, point 2): the Agent asks systemd to start and stop its unit. A
   # profile cannot name the unit; the polkit rule 51-linuxhello-prompt.rules allows this account
-  # linuxhello-prompt@<uid>.service of a person's uid and nothing else.
+  # linuxhello-prompt@<uid>.service of a person's uid and nothing else. The Agent also asks which
+  # unit a caller's process is in, because its sandbox hides that process (amendment of 2026-12-22).
   dbus send bus=system path=/org/freedesktop/systemd1
-       interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit}
+       interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD}
        peer=(name=org.freedesktop.systemd1),
 
   # State: root-key blobs and prompt data.
