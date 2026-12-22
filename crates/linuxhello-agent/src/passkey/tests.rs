@@ -703,3 +703,188 @@ fn an_untrusted_index_fails_closed_with_0x2e() {
     assert_eq!(*s.keys.makes.lock().unwrap(), 0);
     assert!(s.keys.signs_tried.lock().unwrap().is_empty());
 }
+
+/// A sign-in request as Firefox's silent probe sends it: `up` is false.
+fn probe(allow: Vec<Vec<u8>>) -> Fields {
+    let mut params = assertion(allow, false);
+    params.insert("up".into(), variant(false));
+    params
+}
+
+/// The DER signature of `r = 0, s = 0`. ECDSA verification refuses it for every key and message,
+/// because both numbers must be at least 1.
+const NEVER_VERIFIES: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00];
+
+#[test]
+fn repeated_assertion_for_one_ceremony_prompts_once() {
+    let keys = FakeKeys {
+        signs: vec![blobs(2).public],
+        ..FakeKeys::default()
+    };
+    let s = setup(FakePresence::new(Ok(())), keys, RpProvider::Tpm);
+    let waited = Mutex::new(0);
+    let mut real = assertion(vec![id(2)], true);
+    real.insert("up".into(), variant(true));
+    // Firefox: a silent probe, then the real request.
+    for params in [probe(vec![id(2)]), real] {
+        let (status, fields) = s
+            .backend
+            .answer(
+                Command::GetAssertion,
+                1000,
+                &params,
+                &Cancel::default(),
+                &|| *waited.lock().unwrap() += 1,
+            )
+            .unwrap();
+        assert_eq!(status, ctap_status::OK);
+        assert_eq!(bytes(&fields, "credential_id"), id(2));
+    }
+    assert_eq!(*waited.lock().unwrap(), 1, "one prompt");
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1, "one gesture");
+    assert_eq!(s.keys.signs_tried.lock().unwrap().len(), 1, "one signature");
+    assert_eq!(s.kept.0.lock().unwrap().len(), 1, "one audit record");
+}
+
+#[test]
+fn a_silent_probe_is_answered_without_the_key_and_never_verifies() {
+    let keys = FakeKeys {
+        signs: vec![blobs(2).public],
+        ..FakeKeys::default()
+    };
+    let s = setup(FakePresence::new(Ok(())), keys, RpProvider::Tpm);
+    let mut params = probe(vec![id(2)]);
+    // Asking for verification does not make the probe a verification.
+    params.insert("uv".into(), variant(true));
+    let (status, fields) = run(&s, Command::GetAssertion, &params);
+    assert_eq!(status, ctap_status::OK);
+    let auth_data = bytes(&fields, "auth_data");
+    assert_eq!(auth_data[..32], rp_id_hash("github.com"));
+    assert_eq!(auth_data[32..], [0; 5], "no flag, no count");
+    assert_eq!(bytes(&fields, "signature"), NEVER_VERIFIES);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert!(s.keys.signs_tried.lock().unwrap().is_empty());
+    assert!(s.kept.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_silent_probe_names_no_user_and_tells_nothing_without_an_allow_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    let handle = resident_id(&[5; 16]);
+    let (status, fields) = run(&s, Command::GetAssertion, &probe(vec![handle.clone()]));
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(bytes(&fields, "credential_id"), handle);
+    assert!(fields.keys().all(|name| !name.starts_with("user_")));
+    // The site has a passkey, but the answer is the one of a site without any.
+    let (status, fields) = run(&s, Command::GetAssertion, &probe(vec![]));
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    assert!(fields.is_empty());
+}
+
+#[test]
+fn a_silent_probe_with_no_known_credential_is_0x2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("example.com", 1, 7, 10)).unwrap();
+    // An ID that does not decode, and a resident passkey of another website.
+    for unknown in [vec![9; 32], resident_id(&[7; 16])] {
+        let (status, _) = run(&s, Command::GetAssertion, &probe(vec![unknown]));
+        assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    }
+    let s = setup(
+        FakePresence::new(Ok(())),
+        FakeKeys::default(),
+        RpProvider::Keepassxc,
+    );
+    let (status, _) = run(&s, Command::GetAssertion, &probe(vec![id(2)]));
+    assert_eq!(status, ctap_status::NO_CREDENTIALS, "routed to KeePassXC");
+}
+
+#[test]
+fn selection_probes_are_refused_without_a_prompt_or_a_key_call() {
+    for route in [RpProvider::Tpm, RpProvider::Keepassxc] {
+        for rp_id in [".dummy", "make.me.blink"] {
+            let s = setup(FakePresence::new(Ok(())), FakeKeys::default(), route);
+            let mut params = creation(false);
+            params.insert("rp_id".into(), variant(rp_id));
+            let waited = Mutex::new(false);
+            let (status, fields) = s
+                .backend
+                .answer(
+                    Command::MakeCredential,
+                    1000,
+                    &params,
+                    &Cancel::default(),
+                    &|| *waited.lock().unwrap() = true,
+                )
+                .unwrap();
+            assert_eq!(status, OPERATION_DENIED, "{rp_id}");
+            assert!(fields.is_empty());
+            assert!(!*waited.lock().unwrap());
+            assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+            assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+            assert_eq!(s.kept.0.lock().unwrap().len(), 1, "a refusal is recorded");
+        }
+    }
+}
+
+/// A creation whose website lists `exclude` as passkeys the user already has.
+fn creation_excluding(exclude: Vec<Vec<u8>>) -> Fields {
+    let mut params = creation(true);
+    params.insert("exclude_list".into(), variant(exclude));
+    params
+}
+
+#[test]
+fn an_excluded_resident_passkey_is_refused_only_after_the_gesture() {
+    let dir = tempfile::tempdir().unwrap();
+    let known = creation_excluding(vec![vec![9; 32], resident_id(&[5; 16])]);
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    let (status, fields) = run(&s, Command::MakeCredential, &known);
+    assert_eq!(status, CREDENTIAL_EXCLUDED);
+    assert!(fields.is_empty());
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1, "after the gesture");
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0, "no key is made");
+
+    // Without a gesture a known ID and an unknown one get the same answer.
+    let (s, _) = setup_with_index(
+        FakePresence::new(Err(NoGesture::Refused)),
+        FakeKeys::default(),
+        &dir,
+    );
+    let unknown = creation_excluding(vec![resident_id(&[6; 16])]);
+    for params in [known, unknown] {
+        let (status, _) = run(&s, Command::MakeCredential, &params);
+        assert_eq!(status, OPERATION_DENIED);
+    }
+}
+
+#[test]
+fn an_excluded_id_of_another_rp_does_not_stop_a_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("example.com", 1, 7, 10)).unwrap();
+    // A resident passkey of another website, an unknown handle, and a self-contained ID, which may
+    // belong to another computer of the user.
+    let params = creation_excluding(vec![resident_id(&[7; 16]), resident_id(&[8; 16]), id(2)]);
+    let (status, _) = run(&s, Command::MakeCredential, &params);
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 1);
+}
+
+#[test]
+fn an_exclude_list_with_an_untrusted_index_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    std::fs::set_permissions(index.path(1000), std::fs::Permissions::from_mode(0o620)).unwrap();
+    let params = creation_excluding(vec![resident_id(&[5; 16])]);
+    let (status, _) = run(&s, Command::MakeCredential, &params);
+    assert_eq!(status, ERR_OTHER);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+}
