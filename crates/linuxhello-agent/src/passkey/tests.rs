@@ -511,6 +511,9 @@ fn my_gid() -> u32 {
 struct SoftKeys {
     /// Dropped to stop the provider's thread.
     _stop: mpsc::Sender<()>,
+    /// Kept here and not in the provider's thread, which may still wait for a caller when the tests
+    /// end: nothing would stop the TPM then, and it would run on after the tests.
+    _soft: linuxhello_tpm_provider::testing::SoftTpm,
     dir: tempfile::TempDir,
     /// The Agent's TPM key; with it an enrolment makes an unlock window too.
     agent: Option<Arc<AgentKey>>,
@@ -533,8 +536,6 @@ impl SoftKeys {
         let mut server = Server::bind(&socket, me(), me(), my_gid(), soft.open()).unwrap();
         let (stop, stopped) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            // Kept here, so the TPM lives as long as the provider.
-            let _soft = soft;
             while stopped.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
                 let _ = server.serve_one();
             }
@@ -549,6 +550,7 @@ impl SoftKeys {
         });
         let started = Self {
             _stop: stop,
+            _soft: soft,
             dir,
             agent,
         };

@@ -12,6 +12,7 @@ use crate::pinlock::store::PinLockFile;
 /// A unit that records its calls.
 struct FakeUnit {
     starts: bool,
+    ended: AtomicBool,
     calls: Mutex<Vec<(&'static str, u32)>>,
 }
 
@@ -23,6 +24,10 @@ impl WindowUnit for FakeUnit {
 
     fn stop(&self, uid: u32) {
         self.calls.lock().unwrap().push(("stop", uid));
+    }
+
+    fn ended(&self, _uid: u32) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 }
 
@@ -40,6 +45,7 @@ impl Rig {
         let desk = Arc::new(Desk::default());
         let unit = Arc::new(FakeUnit {
             starts,
+            ended: AtomicBool::new(false),
             calls: Mutex::default(),
         });
         let presence = Arc::new(WindowPresence::new(
@@ -100,6 +106,32 @@ fn the_persons_refusal_ends_the_request_without_a_gesture() {
         .unwrap();
     assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
     assert_eq!(rig.calls(), [("start", 1000), ("stop", 1000)]);
+}
+
+#[test]
+fn a_window_that_ends_without_an_answer_refuses_the_request() {
+    let rig = Rig::new(true);
+    let (_, asked) = rig.ask(1000, "example.org", &Cancel::default());
+    rig.unit.ended.store(true, Ordering::SeqCst);
+    // Far below the 120 seconds that a request without an answer may take.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !asked.is_finished() {
+        assert!(Instant::now() < until, "the request still waits");
+        std::thread::sleep(CANCEL_POLL);
+    }
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert!(rig.desk.waiting_uids().is_empty());
+}
+
+#[test]
+fn an_answer_that_came_before_the_window_ended_counts() {
+    let rig = Rig::new(true);
+    let (waiting, asked) = rig.ask(1000, "example.org", &Cancel::default());
+    rig.desk
+        .answer(1000, waiting.request, Ok(Gesture::Match))
+        .unwrap();
+    rig.unit.ended.store(true, Ordering::SeqCst);
+    assert!(matches!(asked.join().unwrap(), Ok(Gesture::Match)));
 }
 
 #[test]
