@@ -1,0 +1,94 @@
+# AppArmor profile of the Linux Hello prompt, the window that asks one person to confirm a passkey
+# (ADR-0020, point 3; ADR-0034, point 1; #648). Install as /etc/apparmor.d/linuxhello-prompt and load
+# in enforce mode; the unit linuxhello-prompt@.service refuses to start otherwise, and the program
+# checks it again (AGENTS.md invariant 3).
+#
+# The window runs as the person it asks, beside programs of that person that may be hostile. The
+# profile gives it what it needs to draw a window and to talk to the Agent, and nothing else: no
+# network, no capability, no ptrace, no home directory, no TPM, nothing of the Agent's state, and no
+# program to start. What a Qt window needs was found by running it in the test VM. The unit hides
+# every device, so Mesa, the graphics library, draws with the processor, and no device is granted.
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile linuxhello-prompt /usr/libexec/linuxhello/linuxhello-prompt flags=(attach_disconnected) {
+  # The C library, the shared libraries under /usr/lib, locales and time zones.
+  include <abstractions/base>
+
+  # The binary itself and the directory it is in, which Qt lists for its settings file.
+  /usr/libexec/linuxhello/linuxhello-prompt mr,
+  /usr/libexec/linuxhello/ r,
+
+  # Its own confinement, which it checks when it starts.
+  @{PROC}/@{pid}/attr/{,apparmor/}current r,
+
+  # The window's QML files and Linux Hello's QML modules.
+  /usr/share/linuxhello/prompt/{,*.qml} r,
+  /usr/lib/linuxhello/qml/ r,
+  /usr/lib/linuxhello/qml/** mr,
+
+  # Qt 6: its plugins (the Wayland platform) and its QML modules.
+  /usr/lib/@{multiarch}/qt6/{plugins,qml}/ r,
+  /usr/lib/@{multiarch}/qt6/{plugins,qml}/** mr,
+  # Qt reads which system it runs on.
+  /{etc,usr/lib}/os-release r,
+  # The fonts of the system, and fontconfig's settings and cache.
+  include <abstractions/fonts>
+
+  # Mesa, which draws the window with the processor: which EGL library to load, and its settings. It
+  # also looks for a graphics card and for Vulkan; there is none in the unit, and it does without.
+  # Denied without a log line, so that a denial in the log matters.
+  /{etc,usr/share}/glvnd/egl_vendor.d/{,*.json} r,
+  /usr/share/drirc.d/{,*.conf} r,
+  /etc/drirc r,
+  # It counts the processor's cores before it starts its threads.
+  /sys/devices/system/cpu/cpu[0-9]*/cpu_capacity r,
+  deny /dev/dri/{,**} rwklx,
+  deny /{etc,usr/share}/vulkan/{,**} r,
+
+  # The person's compositor, over its socket. Qt shares the picture with it in memory.
+  network unix stream,
+  owner @{run}/user/@{uid}/wayland-[0-9]* rw,
+  # Unix sockets in the abstract namespace have no file and so no file rule, and any program can
+  # listen on any such name.
+  deny unix (connect, send) peer=(addr=@**),
+  deny unix (listen) addr=@**,
+
+  # The person's session bus, which Qt tries by itself. The window has no use for it, and any program
+  # of the person answers there. Denied without a log line, so that a denial in the log matters.
+  deny @{run}/user/*/bus rw,
+
+  # The system bus: the four members of the Agent that the window uses, answered only by the Agent's
+  # profile. The window owns no name and receives no call. Ubuntu 26.04 starts a unit under a stack
+  # of its profile and `unconfined` (kernel.apparmor_restrict_unprivileged_unconfined), and a rule
+  # that names the profile alone does not match that.
+  /run/dbus/system_bus_socket rw,
+  dbus send bus=system path=/org/freedesktop/DBus interface=org.freedesktop.DBus
+       member=Hello
+       peer=(name=org.freedesktop.DBus),
+  dbus send bus=system path=/io/github/LinuxHello/Agent1
+       interface=io.github.LinuxHello.Agent1
+       member={GetPasskeyRequest,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin}
+       peer=(name=io.github.LinuxHello.Agent1 label="linuxhello-agent{,//&unconfined}"),
+
+  # The Agent's PIN socket (ADR-0021).
+  /run/linuxhello/pin.sock rw,
+
+  # No tracing of or by the window, and no reading of other processes' memory.
+  deny ptrace,
+  deny @{PROC}/*/mem rw,
+  deny @{PROC}/kcore r,
+
+  # No network and no capability.
+  deny network inet,
+  deny network inet6,
+  deny capability,
+
+  # No home directories, no TPM, and nothing of the Agent's state.
+  deny /home/** rwklx,
+  deny /root/** rwklx,
+  deny /dev/tpm* rwklx,
+  deny /var/lib/linuxhello/** rwklx,
+  deny /run/linuxhello-tpm/** rwklx,
+}
