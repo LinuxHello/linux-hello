@@ -69,7 +69,7 @@ mod tests {
         }
 
         let user_slice = r"0::/user.slice/user-1000.slice/user@1000.service/app.slice/linuxhello-prompt@1000.service";
-        for cgroup in [
+        for (case, cgroup) in [
             String::new(),
             "\n".to_string(),
             user_slice.to_string(),
@@ -80,10 +80,13 @@ mod tests {
             own.replacen("0::", "1:name=systemd:", 1),
             format!(" {own}"),
             unit_of(1001),
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
-                !is_the_agents_prompt(label, &cgroup, 1000, &waiting),
-                "control group {cgroup:?}"
+                !is_the_agents_prompt(label, cgroup, 1000, &waiting),
+                "control group case {case}"
             );
         }
 
