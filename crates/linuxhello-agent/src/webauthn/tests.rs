@@ -41,26 +41,70 @@ fn rp_id_hash_is_sha256_of_the_id() {
     );
 }
 
+/// The public part of a root key.
+const ROOT: &[u8] = &[0x77; 60];
+
+/// The relying party of the IDs below.
+const RP: [u8; 32] = [0x55; 32];
+
+/// The credential ID of `site_key` and `key` made under [`ROOT`] for [`RP`].
+fn encode(site_key: &Blobs, key: &Blobs) -> Option<Vec<u8>> {
+    encode_credential_id(ROOT, &RP, site_key, key)
+}
+
 #[test]
 fn a_credential_id_round_trips_and_has_one_encoding() {
-    let id = encode_credential_id(&site_key(), &key()).expect("fits");
+    let id = encode(&site_key(), &key()).expect("fits");
     assert_eq!(id[0], 1);
-    assert_eq!(id.len(), 1 + 4 * 2 + 50 + 160 + 90 + 128);
-    let (site, k) = decode_credential_id(&id).expect("decodes");
-    assert_eq!((site, k), (site_key(), key()));
+    assert_eq!(id.len(), 1 + 16 + 4 * 2 + 50 + 160 + 90 + 128);
+    assert_eq!(decode_credential_id(&id), Some((site_key(), key())));
+    assert_eq!(own_credential_id(ROOT, &RP, &id), Some((site_key(), key())));
+    // Every other tag is refused, so an ID the Agent recognises has one encoding.
+    for bit in 0..16 * 8 {
+        let mut other = id.clone();
+        other[1 + bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(own_credential_id(ROOT, &RP, &other), None, "bit {bit}");
+    }
     // Empty parts are a valid encoding too, and still only one.
-    let empty = Blobs {
-        public: Vec::new(),
-        private: Vec::new(),
+    let empty = b(0, 0, 0);
+    let id = encode(&empty, &empty).unwrap();
+    assert_eq!(id.len(), 1 + 16 + 4 * 2);
+    assert_eq!(id[17..], [0; 8]);
+    assert_eq!(
+        own_credential_id(ROOT, &RP, &id),
+        Some((empty.clone(), empty))
+    );
+}
+
+#[test]
+fn the_tag_differs_for_each_credential_and_relying_party() {
+    let tag = |root: &[u8], rp: &[u8; 32], site_key: &Blobs, key: &Blobs| {
+        encode_credential_id(root, rp, site_key, key).unwrap()[1..17].to_vec()
     };
-    let id = encode_credential_id(&empty, &empty).unwrap();
-    assert_eq!(id, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(decode_credential_id(&id), Some((empty.clone(), empty)));
+    let one = tag(ROOT, &RP, &site_key(), &key());
+    let others = [
+        tag(ROOT, &RP, &site_key(), &b(90, 128, 0x41)),
+        tag(ROOT, &RP, &b(50, 160, 0x31), &key()),
+        tag(ROOT, &[0x56; 32], &site_key(), &key()),
+        tag(&[0x78; 60], &RP, &site_key(), &key()),
+        // The same bytes in a row, cut elsewhere.
+        tag(&ROOT[..59], &RP, &site_key(), &key()),
+    ];
+    for (n, other) in others.iter().enumerate() {
+        assert_ne!(&one, other, "{n}");
+    }
+    // The tag names neither the root key nor the relying party.
+    let id = encode(&site_key(), &key()).unwrap();
+    assert!(!id.windows(8).any(|w| w == &ROOT[..8] || w == &RP[..8]));
+    // An ID is recognised only with the root key and the relying party it was made with.
+    assert!(own_credential_id(ROOT, &RP, &id).is_some());
+    assert_eq!(own_credential_id(&[0x78; 60], &RP, &id), None);
+    assert_eq!(own_credential_id(ROOT, &[0x56; 32], &id), None);
 }
 
 #[test]
 fn a_credential_id_that_is_not_exactly_one_is_refused() {
-    let good = encode_credential_id(&site_key(), &key()).unwrap();
+    let good = encode(&site_key(), &key()).unwrap();
     for version in [0_u8, 2, 0xff] {
         let mut bad = good.clone();
         bad[0] = version;
@@ -85,19 +129,20 @@ fn a_credential_id_that_is_not_exactly_one_is_refused() {
 
 #[test]
 fn a_credential_id_over_the_limit_is_refused() {
-    // 1 + 8 + 1015 = 1024 bytes: one over.
-    let big = b(500, 515, 1);
-    assert_eq!(encode_credential_id(&big, &b(0, 0, 0)), None);
-    let just = b(500, 514, 1);
-    let id = encode_credential_id(&just, &b(0, 0, 0)).expect("1023 bytes fit");
+    // 1 + 16 + 8 + 999 = 1024 bytes: one over.
+    let big = b(500, 499, 1);
+    assert_eq!(encode(&big, &b(0, 0, 0)), None);
+    let just = b(500, 498, 1);
+    let id = encode(&just, &b(0, 0, 0)).expect("1023 bytes fit");
     assert_eq!(id.len(), MAX_CREDENTIAL_ID);
-    assert!(decode_credential_id(&id).is_some());
+    assert!(own_credential_id(ROOT, &RP, &id).is_some());
     // Hand-built: the right shape, one byte over.
     let mut over = vec![1];
-    over.extend_from_slice(&501_u16.to_be_bytes());
-    over.extend_from_slice(&[1; 501]);
-    over.extend_from_slice(&514_u16.to_be_bytes());
-    over.extend_from_slice(&[2; 514]);
+    over.extend_from_slice(&[0; 16]);
+    over.extend_from_slice(&500_u16.to_be_bytes());
+    over.extend_from_slice(&[1; 500]);
+    over.extend_from_slice(&499_u16.to_be_bytes());
+    over.extend_from_slice(&[2; 499]);
     over.extend_from_slice(&[0; 4]);
     assert_eq!(over.len(), MAX_CREDENTIAL_ID + 1);
     assert_eq!(decode_credential_id(&over), None);
@@ -134,7 +179,7 @@ fn assertion_auth_data_is_hash_flags_and_a_zero_count() {
 #[test]
 fn creation_auth_data_carries_the_credential() {
     let hash = rp_id_hash("example.com");
-    let id = encode_credential_id(&site_key(), &key()).unwrap();
+    let id = encode(&site_key(), &key()).unwrap();
     let p = point();
     let data = creation_auth_data(&hash, FLAG_UP, &id, &p).expect("fits");
     assert_eq!(data.len(), 37 + 16 + 2 + id.len() + 77);
