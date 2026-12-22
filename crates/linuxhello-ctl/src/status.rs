@@ -26,8 +26,8 @@
 //! `doctor` every locked user (`doctor_names_each_locked_user`), and a file that cannot be trusted
 //! is `pin-lock-damaged`, never a clean result (#215).
 //!
-//! `doctor --before-firmware-update` names the users whose PIN key a cleared TPM would take away,
-//! and what to do before a firmware update (see `firmware`).
+//! `doctor --before-firmware-update` names the users whose PIN key a cleared TPM would take away and
+//! the websites whose passkeys go with it, and what to do before a firmware update (see `firmware`).
 
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -306,8 +306,8 @@ fn conditions_of(policy: &Policy) -> Vec<Condition> {
 /// the state directory `user_root`, resolving user names in `passwd` (the text of `/etc/passwd`).
 ///
 /// Everything printed goes through `out` and `err`. The result is the exit code: 0 done, 1 `doctor`
-/// found a failure (or, before a firmware update, could not read the state directory), 2 usage
-/// error. `status` exits 0 also when it prints conditions: it informs, it
+/// found a failure (or, before a firmware update, could not read the state directory or a user's
+/// list of passkeys), 2 usage error. `status` exits 0 also when it prints conditions: it informs, it
 /// does not judge.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
