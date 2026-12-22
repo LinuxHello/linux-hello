@@ -13,7 +13,8 @@
 // user, such as a helper in a unit of its own or a program run outside the unit, gets no answer
 // here, and polkit's default (no) applies (review finding R-30, #372;
 // the_polkit_rule_answers_only_the_agents_own_service). polkit reports the unit from version 125;
-// with an older polkit the rule answers nobody and fingerprints are unavailable, never wider.
+// with an older polkit the rule answers nobody and fingerprints are unavailable, never wider. Ubuntu
+// 24.04 has such a polkit and installs ubuntu-24.04/50-linuxhello-agent.rules instead (#666).
 // Install as /etc/polkit-1/rules.d/50-linuxhello-agent.rules.
 polkit.addRule(function(action, subject) {
     if (subject.user == "linuxhello" &&

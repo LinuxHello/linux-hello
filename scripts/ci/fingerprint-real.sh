@@ -54,7 +54,10 @@ sudo install -D -m755 "$agent" /usr/libexec/linuxhello/linuxhello-agent
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Agent1.conf
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.service" /usr/share/dbus-1/system-services/io.github.LinuxHello.Agent1.service
 sudo install -m644 "$sec/apparmor/linuxhello-agent" /etc/apparmor.d/linuxhello-agent
-sudo install -D -m644 "$sec/polkit/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
+# Ubuntu 24.04 has polkit 124, which cannot name the caller's unit: it has rules of its own (#666).
+rules=$sec/polkit
+if [[ "$(. /etc/os-release && echo "$ID $VERSION_ID")" == "ubuntu 24.04" ]]; then rules=$rules/ubuntu-24.04; fi
+sudo install -D -m644 "$rules/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
 sudo install -D -m644 "$sec/polkit/io.github.LinuxHello.policy" /usr/share/polkit-1/actions/io.github.LinuxHello.policy
 sudo systemctl restart polkit; sleep 1
 sudo install -m644 "$sec/systemd/linuxhello-agent.service" /usr/lib/systemd/system/linuxhello-agent.service
@@ -184,8 +187,10 @@ for action in net.reactivated.fprint.device.verify net.reactivated.fprint.device
   check "polkit_lets_the_agent_use_$action" 'sudo python3 /tmp/pkbus.py '$N' '$action
 done
 check "polkit_does_not_let_another_user_pick_whose_finger_is_checked" '! sudo -u lh pkcheck --action-id net.reactivated.fprint.device.setusername --process $$'
-# The Agent's user outside the Agent's unit, as a helper of its own would be (R-30, #372).
-check "polkit_does_not_let_the_agents_user_outside_its_unit_pick_a_finger" "! sudo -u linuxhello sh -c 'pkcheck --action-id net.reactivated.fprint.device.setusername --process \$\$'"
+# The Agent's user outside the Agent's unit, as a helper of its own would be (R-30, #372). On Ubuntu
+# 24.04 polkit cannot tell the two apart, and the account alone is enough by decision (#666).
+[[ "$rules" == */ubuntu-24.04 ]] ||
+  check "polkit_does_not_let_the_agents_user_outside_its_unit_pick_a_finger" "! sudo -u linuxhello sh -c 'pkcheck --action-id net.reactivated.fprint.device.setusername --process \$\$'"
 
 # Budget (#211, arc42 section 10.2): with fprintd and the face helper absent neither the fingerprint nor
 # the face is offered, and the attempt does not wait for them. fprintd is stopped and masked, so that D-Bus
