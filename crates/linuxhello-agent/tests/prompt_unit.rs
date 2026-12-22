@@ -142,3 +142,19 @@ fn the_prompt_unit_runs_as_its_user_confined_and_without_privileges() {
         "inactive-or-failed"
     );
 }
+
+#[test]
+fn the_prompt_unit_reaches_the_wayland_session_and_ends_with_it() {
+    let service = settings_of("Service");
+    let environment = service.get("Environment").cloned().unwrap_or_default();
+    assert_eq!(
+        environment,
+        ["XDG_RUNTIME_DIR=/run/user/%i", "QT_QPA_PLATFORM=wayland"]
+    );
+    let unit = settings_of("Unit");
+    for key in ["Requisite", "PartOf", "After"] {
+        assert_eq!(only(&unit, key), "user-runtime-dir@%i.service", "{key}");
+    }
+    // BindsTo= would create a runtime directory for a user who has no session (spike 0616).
+    assert!(!unit.contains_key("BindsTo"), "BindsTo must not be set");
+}
