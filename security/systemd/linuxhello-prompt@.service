@@ -4,7 +4,8 @@
 # linuxhello-prompt and its AppArmor profile are not built yet (#175), so nothing starts it today.
 #
 # It is a system unit, although it runs as the person it asks, so that no program of that person can
-# move into its control group; the Agent tells its own window apart by that group (spike 0177).
+# move into it; the Agent asks systemd which unit a caller is in, and so tells its own window apart
+# (ADR-0034, amendment of 2026-12-22).
 # Fails closed: the unit does not start unless the AppArmor profile is loaded in enforce mode
 # (AGENTS.md invariant 3).
 [Unit]
