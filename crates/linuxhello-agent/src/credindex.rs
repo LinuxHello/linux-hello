@@ -199,6 +199,25 @@ impl CredentialIndex {
         Ok(ids)
     }
 
+    /// Deletes the index of `uid`, and with it the only copy of the wrapped keys of the user's
+    /// resident passkeys (step 1 of the reset of ADR-0027, point 5). The file is not read, so an
+    /// index that cannot be trusted is deleted too; a link is removed, not followed. An index that
+    /// is not there is not an error, so a second reset finishes one that stopped half way.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error that stopped the deletion.
+    pub fn delete(&self, uid: u32) -> io::Result<()> {
+        let _one = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match fs::remove_file(self.path(uid)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Every record of `uid`, in the order written; none when there is no file.
     fn load(&self, uid: u32) -> Result<Vec<Record>, IndexError> {
         let path = self.path(uid);
@@ -462,6 +481,21 @@ mod tests {
         assert!(index.tpm_rp_ids(1001).unwrap().is_empty());
         fs::write(index.path(1000), "not an index").unwrap();
         assert_eq!(index.tpm_rp_ids(1000), Err(IndexError::Untrusted));
+    }
+
+    #[test]
+    fn delete_removes_only_that_users_index_even_a_damaged_one_and_is_safe_to_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = index(&dir);
+        index.put(1000, record("github.com", 1, 1, 10)).unwrap();
+        index.put(1001, record("github.com", 1, 2, 10)).unwrap();
+        fs::write(index.path(1000), "not an index").unwrap();
+        index.delete(1000).unwrap();
+        assert!(!index.path(1000).exists());
+        index.delete(1000).unwrap();
+        index.delete(1002).unwrap();
+        let hash = rp_id_hash("github.com");
+        assert_eq!(index.for_rp(1001, &hash).unwrap().len(), 1);
     }
 
     #[test]

@@ -38,6 +38,7 @@ use zbus::{connection, interface, Connection};
 
 use crate::api::{Api, ApiError, Caller, KeyAnswer, Notification, PeerName};
 use crate::audit::{Action, Audit, Event};
+use crate::credindex::CredentialIndex;
 use crate::methods::face::FaceHelper;
 use crate::methods::fingerprint::{Fprintd, FINGERS};
 use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
@@ -135,6 +136,8 @@ pub struct AgentService {
     /// What `Reset` asks before it resets a user's own enrolment; without it `Reset` is
     /// `Unavailable` for anyone but root.
     polkit: Option<Polkit>,
+    /// The users' lists of passkeys, which `Reset` deletes from; `None` when the Agent keeps none.
+    credential_index: Option<Arc<CredentialIndex>>,
     /// What says where the caller of a `sudo` or `session` prompt is, before a sensor starts
     /// (ADR-0023, amendment of 2026-11-23). Without it nothing is asked and nothing is refused:
     /// that is for a service that is embedded in a test; the Agent's own `main` always sets it.
@@ -196,6 +199,7 @@ impl AgentService {
             fingerprints: None,
             faces: None,
             polkit: None,
+            credential_index: None,
             session_probe: None,
             callers: CallerCache::new(),
             ctap_account: None,
@@ -384,6 +388,7 @@ impl AgentService {
             fingerprints: None,
             faces: None,
             polkit: None,
+            credential_index: None,
             session_probe: None,
             callers: CallerCache::new(),
             ctap_account: None,
@@ -605,6 +610,9 @@ pub struct Extras {
     pub faces: Option<Faces>,
     /// What `Reset` asks before a user resets their own enrolment.
     pub polkit: Option<Polkit>,
+    /// The users' lists of passkeys, which `Reset` deletes from. Without it `Reset` deletes no
+    /// passkey, which only a test leaves so.
+    pub credential_index: Option<Arc<CredentialIndex>>,
     /// How long an authentication may take; a minute by default.
     pub auth_deadline: Option<Duration>,
     /// What tells where the caller of a `sudo` or `session` prompt is; without it no caller is
@@ -647,6 +655,7 @@ pub async fn serve_with_extras(
     service.fingerprints = extras.fingerprints;
     service.faces = extras.faces;
     service.polkit = extras.polkit;
+    service.credential_index = extras.credential_index;
     service.session_probe = extras.session_probe;
     service.pin_verifier = extras.pin_verifier;
     service.ctap_account = extras.ctap_account;
@@ -1458,8 +1467,8 @@ impl AgentService {
 
     /// Starts the destructive reset after a forgotten PIN (ADR-0003, ADR-0027 point 5) on a prompt
     /// the caller opened: polkit asks the person for the account password (action
-    /// `io.github.LinuxHello.reset`), root needs no polkit. Then the PIN record and the wrapped
-    /// root key in it are deleted and the count of wrong PINs is cleared; the policy layer, the
+    /// `io.github.LinuxHello.reset`), root needs no polkit. Then the user's list of passkeys, and
+    /// the PIN record with the wrapped root key in it, are deleted and the count of wrong PINs is cleared; the policy layer, the
     /// fingers and the face stay. Returns at once; the end is the `Result` signal.
     async fn reset(
         &self,
@@ -1483,6 +1492,7 @@ impl AgentService {
             .to_string();
         let start = self.api().begin_reset(caller, prompt_id).map_err(to_bus)?;
         let polkit = self.polkit.clone();
+        let index = self.credential_index.clone();
         std::thread::spawn(move || {
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 let fail = |reason| Outcome {
@@ -1506,8 +1516,12 @@ impl AgentService {
                 if start.stop.is_cancelled() {
                     return Outcome::new(PromptResult::Cancelled);
                 }
-                // Device-bound passkeys are deleted first once they exist (ADR-0027, point 5,
-                // step 1); none can be made yet, so there is nothing to delete.
+                // The passkeys first (ADR-0027, point 5, step 1): the index holds the only copy
+                // of their wrapped keys. The PIN is kept when that fails, so that a second reset
+                // starts from the same place.
+                if index.is_some_and(|index| index.delete(start.subject).is_err()) {
+                    return fail(PromptReason::None);
+                }
                 if pin_change.enrolment.forget(start.subject).is_err() {
                     return fail(PromptReason::None);
                 }

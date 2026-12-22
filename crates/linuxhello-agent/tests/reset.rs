@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::{call, connect, my_uid, next_within, pid, run, signals, Daemon};
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{serve_with_extras, Extras, PinChange};
+use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::pin::enrol::PinEnrolment;
 use linuxhello_agent::methods::pin::tpm::EnrolError;
 use linuxhello_agent::methods::pin::PinInbox;
@@ -90,6 +91,16 @@ impl Authority {
     }
 }
 
+/// Another user, whose passkeys a reset must leave alone.
+const OTHER_UID: u32 = 4_000_000;
+
+/// Gives `uid` a list of passkeys; what is in it does not matter to a reset.
+fn store_index(index: &CredentialIndex, uid: u32) {
+    let path = index.path(uid);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "version = 1\n").unwrap();
+}
+
 /// The Agent with a reset path, a fake polkit that `says` (or none), and a user with a PIN.
 struct World {
     daemon: Daemon,
@@ -97,6 +108,7 @@ struct World {
     _polkit: Option<zbus::Connection>,
     records: Arc<Records>,
     asked: Asked,
+    index: Arc<CredentialIndex>,
     _dir: tempfile::TempDir,
 }
 
@@ -134,6 +146,10 @@ async fn agent_with(says: Option<Says>) -> World {
     ));
     let records = Arc::new(Records::default());
     records.0.lock().unwrap().insert(my_uid());
+    let index = Arc::new(CredentialIndex::new(dir.path().join("users"), my_uid()));
+    for uid in [my_uid(), OTHER_UID] {
+        store_index(&index, uid);
+    }
     let service = serve_with_extras(
         Builder::address(daemon.address.as_str()),
         Config::new(vec![]),
@@ -145,6 +161,7 @@ async fn agent_with(says: Option<Says>) -> World {
                 enrolment: Arc::clone(&records) as Arc<dyn PinEnrolment>,
             }),
             polkit: Some(Polkit::on_bus(daemon.address.clone())),
+            credential_index: Some(Arc::clone(&index)),
             ..Extras::default()
         },
     )
@@ -156,6 +173,7 @@ async fn agent_with(says: Option<Says>) -> World {
         _polkit: polkit,
         records,
         asked,
+        index,
         _dir: dir,
     }
 }
@@ -190,6 +208,7 @@ fn reset_needs_polkit_or_root() {
             ("failure".to_string(), "not-recognised".to_string())
         );
         assert!(world.records.has_pin(my_uid()));
+        assert!(world.index.path(my_uid()).exists());
         // polkit was asked about this connection, for the reset action, with the dialog allowed.
         let asked = world.asked.lock().unwrap().clone();
         let me = client.unique_name().unwrap().to_string();
@@ -208,12 +227,14 @@ fn reset_needs_polkit_or_root() {
         let client = connect(&world.daemon).await;
         assert_eq!(reset(&client).await.0, "cancelled");
         assert!(world.records.has_pin(my_uid()));
+        assert!(world.index.path(my_uid()).exists());
 
         // No polkit on the bus: a failure, nothing deleted.
         let world = agent_with(None).await;
         let client = connect(&world.daemon).await;
         assert_eq!(reset(&client).await.0, "failure");
         assert!(world.records.has_pin(my_uid()));
+        assert!(world.index.path(my_uid()).exists());
     });
 }
 
@@ -229,11 +250,33 @@ fn reset_deletes_what_adr_0003_says_and_nothing_else() {
             .set(my_uid(), policy)
             .expect("store the layer");
         assert_eq!(reset(&client).await.0, "success");
-        // The PIN record and its key are gone.
+        // The PIN record and its key are gone, and so is the list of passkeys.
         assert!(!world.records.has_pin(my_uid()));
+        assert!(!world.index.path(my_uid()).exists());
+        // Another user's list stays.
+        assert!(world.index.path(OTHER_UID).exists());
         // The person's own policy layer stays.
         let kept = call(&client, "GetUserPolicy", &()).await.expect("policy");
         let text: String = kept.body().deserialize().unwrap();
         assert!(text.contains("biometrics_allowed = false"), "{text}");
+    });
+}
+
+#[test]
+fn a_reset_that_cannot_delete_the_passkeys_fails_and_keeps_the_pin() {
+    run(async {
+        let world = agent_with(Some(Says::Yes)).await;
+        // A directory in place of the list cannot be removed as a file.
+        let path = world.index.path(my_uid());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let client = connect(&world.daemon).await;
+        assert_eq!(reset(&client).await.0, "failure");
+        assert!(world.records.has_pin(my_uid()));
+        // Once it can be deleted, a second reset finishes the work.
+        std::fs::remove_dir(&path).unwrap();
+        store_index(&world.index, my_uid());
+        assert_eq!(reset(&client).await.0, "success");
+        assert!(!path.exists() && !world.records.has_pin(my_uid()));
     });
 }
