@@ -132,6 +132,13 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
   # The TPM device is not here: the Agent reaches the TPM only through the provider's socket
   # (below) and never opens the device (R-09, #351).
 
+  # The prompt window (ADR-0034, point 2): the Agent asks systemd to start and stop its unit. A
+  # profile cannot name the unit; the polkit rule 51-linuxhello-prompt.rules allows this account
+  # linuxhello-prompt@<uid>.service of a person's uid and nothing else.
+  dbus send bus=system path=/org/freedesktop/systemd1
+       interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit}
+       peer=(name=org.freedesktop.systemd1),
+
   # State: root-key blobs and prompt data.
   /var/lib/linuxhello/ rw,
   /var/lib/linuxhello/** rwk,
