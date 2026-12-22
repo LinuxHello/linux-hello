@@ -521,7 +521,7 @@ async fn methods_become(client: &Connection, request: u64, expected: &[&str]) {
             return;
         }
         assert!(Instant::now() < until, "still {now:?}, not {expected:?}");
-        std::thread::sleep(Duration::from_millis(1));
+        async_io::Timer::after(Duration::from_millis(1)).await;
     }
 }
 
@@ -540,16 +540,11 @@ fn the_window_learns_whether_the_reader_runs() {
         let (touch, touches) = channel();
         let touches = Arc::new(Mutex::new(touches));
         // The TPM's answer, which the test holds back at first.
-        let opens = Arc::new(AtomicBool::new(false));
-        let asked_tpm = Arc::clone(&opens);
+        let (tpm_says, tpm_answer) = channel();
+        let tpm_answer = Mutex::new(tpm_answer);
         let sensor = SensorCheck::new(
             Arc::new(|_| true),
-            Arc::new(move |_| {
-                while !asked_tpm.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                true
-            }),
+            Arc::new(move |_| tpm_answer.lock().unwrap().recv().unwrap_or(false)),
             Arc::new(move |_| Some(Box::new(Touches(Arc::clone(&touches))) as Box<dyn Method>)),
         );
         let pin = PinCheck {
@@ -575,7 +570,7 @@ fn the_window_learns_whether_the_reader_runs() {
             ["pin"],
             "the TPM has not answered yet"
         );
-        opens.store(true, Ordering::SeqCst);
+        tpm_says.send(true).unwrap();
         methods_become(&window, request, &["fingerprint", "pin"]).await;
         for _ in 0..3 {
             touch

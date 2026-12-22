@@ -3,12 +3,11 @@
 //! that program is not installed (run them with `cargo test -- --ignored`; the Plasma job of the
 //! pipeline does not have it, see the pull request that added them).
 
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::testbus::Daemon;
 
 #[test]
 fn the_wait_between_tries_doubles_and_stops_at_the_limit() {
@@ -41,38 +40,6 @@ fn a_ping_that_is_not_answered_says_no_within_its_limit() {
 fn a_ping_that_is_answered_says_what_the_answer_was() {
     assert!(answers_within(Duration::from_secs(2), || true));
     assert!(!answers_within(Duration::from_secs(2), || false));
-}
-
-/// A private bus daemon that is stopped when the value is dropped.
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    /// Starts `dbus-daemon` with the default session configuration and reads its address.
-    fn start() -> Self {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon must be installed to run this test");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        Self {
-            child,
-            address: line.trim().to_string(),
-        }
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// An Agent that answers `WatchPrompts` and nothing else.

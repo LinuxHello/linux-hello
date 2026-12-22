@@ -1,45 +1,14 @@
 //! Tests of the prompt window's calls against a fake Agent on a private bus and a fake PIN socket.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use linuxhello_dbus::{AGENT_BUS_NAME, AGENT_OBJECT_PATH};
 
 use super::*;
-
-/// A private bus daemon that is stopped when the value is dropped.
-struct Daemon {
-    child: Child,
-    address: String,
-}
-
-impl Daemon {
-    fn start() -> Self {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon must be installed to run this test");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        Self {
-            child,
-            address: line.trim().to_string(),
-        }
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use crate::testbus::Daemon;
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "io.github.LinuxHello.Error")]

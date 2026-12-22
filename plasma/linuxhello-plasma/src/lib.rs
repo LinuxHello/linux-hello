@@ -22,3 +22,5 @@ mod link;
 mod passkey;
 mod sessions;
 mod settings;
+#[cfg(test)]
+mod testbus;
