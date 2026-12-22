@@ -187,20 +187,25 @@ check "polkit_does_not_let_another_user_pick_whose_finger_is_checked" '! sudo -u
 # The Agent's user outside the Agent's unit, as a helper of its own would be (R-30, #372).
 check "polkit_does_not_let_the_agents_user_outside_its_unit_pick_a_finger" "! sudo -u linuxhello sh -c 'pkcheck --action-id net.reactivated.fprint.device.setusername --process \$\$'"
 
-# Budget (#211, arc42 section 10.2): with fprintd absent the fingerprint is not offered, and the attempt
-# does not wait for it. fprintd is stopped and masked, so that D-Bus cannot start it; the bus then answers
-# at once that the service cannot be started, as on a machine without fprintd. No PIN is set here, so with
-# the fingerprint gone no method can run and the Agent ends the attempt; the figure is how long it took.
+# Budget (#211, arc42 section 10.2): with fprintd and the face helper absent neither the fingerprint nor
+# the face is offered, and the attempt does not wait for them. fprintd is stopped and masked, so that D-Bus
+# cannot start it; the bus then answers at once that the service cannot be started, as on a machine without
+# fprintd. The face helper's socket, if an earlier face test left one in this VM, is stopped and removed,
+# as on a machine installed without the face method. No PIN is set here, so with both gone no method can
+# run and the Agent ends the attempt; the figure is how long it took.
 sudo systemctl mask --runtime --now fprintd >/dev/null 2>&1
-budget_without_fprintd() {
+sudo systemctl stop linuxhello-face.socket >/dev/null 2>&1
+sudo rm -f /run/linuxhello-face/face.sock
+budget_without_daemons() {
   local out elapsed
   out=$(sudo -u lh python3 /tmp/auth_flow.py "$LHUID" -)
   grep -q "^RESULT " <<<"$out" || { echo "no result: $out"; return 1; }
   grep -q "^METHODS .*fingerprint" <<<"$out" && { echo "fingerprint offered: $out"; return 1; }
+  grep -q "^METHODS .*face" <<<"$out" && { echo "face offered: $out"; return 1; }
   elapsed=$(sed -n 's/^ELAPSED //p' <<<"$out")
-  python3 -c "import sys; print('Authenticate to result without fprintd %.3f s (budget 0.2 s)' % $elapsed); sys.exit(0 if $elapsed <= 0.2 else 1)" > /tmp/budget.figure; local rc=$?; cat /tmp/budget.figure; return $rc
+  python3 -c "import sys; print('Authenticate to result without fprintd and the face helper %.3f s (budget 0.2 s)' % $elapsed); sys.exit(0 if $elapsed <= 0.2 else 1)" > /tmp/budget.figure; local rc=$?; cat /tmp/budget.figure; return $rc
 }
-check "without_fprintd_the_fingerprint_is_not_offered_and_nothing_waits_for_it" 'budget_without_fprintd'
+check "without_fprintd_and_the_face_helper_neither_is_offered_and_nothing_waits" 'budget_without_daemons'
 sed 's/^/     /' /tmp/budget.figure 2>/dev/null
 sudo systemctl unmask --runtime fprintd >/dev/null 2>&1
 
