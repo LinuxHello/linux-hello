@@ -346,6 +346,11 @@ async fn run() -> zbus::Result<()> {
     let tpm = Arc::new(tpm);
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
     let ctap_pending = Pending::default();
+    // One index for the passkey requests and for `Reset`, so that both take turns writing it.
+    let credential_index = Arc::new(CredentialIndex::new(
+        USER_POLICY_ROOT,
+        rustix::process::getuid().as_raw(),
+    ));
     let key_holders = follow_virtual_keys(ctap_pending.clone());
     // One probe for the status (`tpm-cleared`) and for whether an attempt offers the PIN, so that
     // both say the same and the TPM is asked once per window (#336).
@@ -415,12 +420,10 @@ async fn run() -> zbus::Result<()> {
                 }),
                 Arc::new(Audit::journal()),
             )
-            .with_index(Arc::new(CredentialIndex::new(
-                USER_POLICY_ROOT,
-                rustix::process::getuid().as_raw(),
-            ))),
+            .with_index(Arc::clone(&credential_index)),
         )),
         ctap_pending: Some(ctap_pending),
+        credential_index: Some(credential_index),
     };
     let connection = serve_with_extras(
         Builder::system(),

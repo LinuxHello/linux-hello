@@ -2,9 +2,10 @@
 //! `purge --user <name|uid>`.
 //!
 //! A uid can be given to a new account after the old one is deleted. The new account would then
-//! find the old one's policy layer and PIN record in the Agent's state directory. `purge` removes
-//! both, `<state root>/<uid>/policy.toml` and `<state root>/<uid>/pin-root.toml`, and then the
-//! directory when nothing else is left in it. It touches nothing of any other uid, never follows a
+//! find the old one's policy layer, PIN record and list of passkeys in the Agent's state directory.
+//! `purge` removes `policy.toml`, `pin-root.toml` and `credentials.toml` (the Credential Index,
+//! with websites and account names) in `<state root>/<uid>`, and then the directory when nothing
+//! else is left in it. It touches nothing of any other uid, never follows a
 //! link, never claims success it did not have and is safe to repeat
 //! (`purge_removes_policy_and_key_blobs_of_one_user`, `purge_does_not_follow_a_link_in_place_of_a_file`,
 //! `purge_reports_a_failure_instead_of_claiming_success`, `purge_is_safe_to_repeat`).
@@ -30,14 +31,19 @@ use crate::policy::{fail_with, open_state_root, open_user_directory_in, resolve_
 /// which is private there).
 const PIN_RECORD_FILE: &str = "pin-root.toml";
 
+/// The name of the Credential Index, the list of the user's passkeys (`FILE_NAME` in the Agent's
+/// `credindex.rs`, which is private there; `the_index_name_is_the_agents` compares them).
+const INDEX_FILE: &str = "credentials.toml";
+
 /// The usage line printed on every usage error.
 const USAGE: &str = "usage: linuxhello-ctl purge --user <name|uid>";
 
 /// Runs `purge` with `args` (the words after the program name) on the state directory `root`,
 /// resolving user names in `passwd` (the text of `/etc/passwd`).
 ///
-/// Removes the user's layer and PIN record, each by name in the user's directory opened without
-/// following a link, so a link in place of a file is removed and its target is not touched; then
+/// Removes the user's layer, PIN record and list of passkeys, each by name in the user's directory
+/// opened without following a link, so a link in place of a file is removed and its target is not
+/// touched; then
 /// removes the directory if it is empty. Stops at the first removal that fails and names its path.
 ///
 /// The result is the exit code: 0 done (also when nothing was stored), 1 failed, 2 usage error.
@@ -73,7 +79,7 @@ pub fn run(
         Err(e) => return fail_with(&user_path, err, &e),
     };
     let mut removed_any = false;
-    for name in [LAYER_FILE, PIN_RECORD_FILE] {
+    for name in [LAYER_FILE, PIN_RECORD_FILE, INDEX_FILE] {
         match rustix::fs::unlinkat(&directory, name, AtFlags::empty()).map_err(io::Error::from) {
             Ok(()) => {
                 removed_any = true;
@@ -133,12 +139,20 @@ mod tests {
         )
     }
 
-    /// Stores a layer and a PIN record for `uid` under `root`, each holding text naming the uid.
+    #[test]
+    fn the_index_name_is_the_agents() {
+        let index = linuxhello_agent::credindex::CredentialIndex::new("/x", 0);
+        assert_eq!(index.path(1000), Path::new("/x/1000").join(INDEX_FILE));
+    }
+
+    /// Stores a layer, a PIN record and a list of passkeys for `uid` under `root`, each holding
+    /// text naming the uid.
     fn store(root: &Path, uid: u32) {
         let dir = root.join(uid.to_string());
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(LAYER_FILE), format!("layer of {uid}")).unwrap();
         fs::write(dir.join(PIN_RECORD_FILE), format!("record of {uid}")).unwrap();
+        fs::write(dir.join(INDEX_FILE), format!("passkeys of {uid}")).unwrap();
     }
 
     #[test]
@@ -161,6 +175,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(other.join(PIN_RECORD_FILE)).unwrap(),
             "record of 1001"
+        );
+        assert_eq!(
+            fs::read_to_string(other.join(INDEX_FILE)).unwrap(),
+            "passkeys of 1001"
         );
     }
 

@@ -7,8 +7,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use super::firmware::{ADVICE, AT_STAKE, NOTHING_AT_STAKE, PIN_RECORD_FILE};
+use super::firmware::{
+    ADVICE, AT_STAKE, LIST_DAMAGED, NOTHING_AT_STAKE, PASSKEYS_AT_STAKE, PASSKEY_ADVICE,
+    PIN_RECORD_FILE, UNLISTED,
+};
 use crate::ask::Reported;
+use linuxhello_agent::credindex::CredentialIndex;
 use tempfile::TempDir;
 
 /// The strict admin text of the loader tests: `sudo` needs two factors and has two methods.
@@ -643,7 +647,13 @@ fn before_a_firmware_update_doctor_names_each_user_whose_pin_key_the_tpm_holds()
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
         lines,
-        vec![AT_STAKE, "  uid 1000 (anna)", "  uid 1001 (ben)", ADVICE]
+        vec![
+            AT_STAKE,
+            "  uid 1000 (anna)",
+            "  uid 1001 (ben)",
+            ADVICE,
+            UNLISTED
+        ]
     );
     assert!(!out.contains("1002"), "a policy layer alone is no PIN key");
 }
@@ -700,4 +710,77 @@ fn before_a_firmware_update_doctor_takes_no_other_word() {
         assert_eq!(code, 2, "{words:?}");
         assert!(out.is_empty() && err.contains("--before-firmware-update"));
     }
+}
+
+/// Adds a resident passkey of `uid` for `rp_id` to its Credential Index, as text in the Agent's
+/// format: a drift from it makes the index untrusted, and the tests below fail.
+fn put_passkey(tree: &Tree, uid: u32, rp_id: &str, n: u8) {
+    let path = CredentialIndex::new(&tree.users, tree.uid).path(uid);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = fs::read_to_string(&path).unwrap_or_else(|_| "version = 1\n".into());
+    text += &format!(
+        "[[credential]]\nhandle = \"{}\"\nrp_id = \"{rp_id}\"\nrp_id_hash = \"{}\"\n\
+         user_id = \"{n:02x}\"\nuser_name = \"secret-account-name\"\nprovider = \"tpm\"\n\
+         created_at = 1\nsite_key_public = \"01\"\nsite_key_private = \"02\"\n\
+         key_public = \"03\"\nkey_private = \"04\"\n",
+        format!("{n:02x}").repeat(16),
+        "00".repeat(32),
+    );
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn before_a_firmware_update_doctor_names_the_websites_whose_passkeys_the_tpm_holds() {
+    let t = tree();
+    put_file(&t, 1000, PIN_RECORD_FILE);
+    put_passkey(&t, 1000, "github.com", 1);
+    put_passkey(&t, 1000, "github.com", 2);
+    put_passkey(&t, 1000, "bank.example", 3);
+    // A user whose PIN record is gone still has a list of passkeys.
+    put_passkey(&t, 1001, "example.com", 4);
+    let (code, out, err) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            AT_STAKE,
+            "  uid 1000 (anna)",
+            ADVICE,
+            PASSKEYS_AT_STAKE,
+            "  uid 1000 (anna): bank.example, github.com",
+            "  uid 1001 (ben): example.com",
+            PASSKEY_ADVICE,
+            UNLISTED
+        ]
+    );
+    assert!(!out.contains("secret-account-name"));
+}
+
+#[test]
+fn before_a_firmware_update_doctor_reports_a_passkey_list_it_cannot_trust() {
+    let t = tree();
+    put_passkey(&t, 1000, "github.com", 1);
+    put_passkey(&t, 1001, "example.com", 2);
+    let damaged = CredentialIndex::new(&t.users, t.uid).path(1000);
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o666)).unwrap();
+    let (code, out, err) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    assert_eq!(code, 1);
+    assert!(out.contains(&format!("  uid 1000 (anna): {LIST_DAMAGED}\n")));
+    assert!(out.contains("  uid 1001 (ben): example.com\n"));
+    assert!(!out.contains("github.com") && !out.contains(NOTHING_AT_STAKE));
+    assert!(err.contains(&damaged.display().to_string()), "{err}");
+}
+
+#[test]
+fn before_a_firmware_update_doctor_prints_no_control_characters_from_a_website_name() {
+    let t = tree();
+    put_passkey(&t, 1000, r"a\u001b[2J\n\u202e.example", 1);
+    let (_, out, _) = go_firmware(&FakeHost::all_ok(), &t, &t.users, CHECK);
+    assert!(out.is_ascii() && !out.contains('\u{1b}'), "{out:?}");
+    assert!(
+        out.contains("  uid 1000 (anna): a\\u{1b}[2J\\n\\u{202e}.example\n"),
+        "{out:?}"
+    );
 }
