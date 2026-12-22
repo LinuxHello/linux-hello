@@ -1,4 +1,5 @@
-//! linuxhello-kpxc-bridge: skeleton. Implementation starts after Milestone 0.
+//! linuxhello-kpxc-bridge: skeleton of the daemon. The library beside it reads and writes the passkey
+//! database; nothing serves it to the Agent yet (#659).
 //!
 //! C4 container: `kpxcBridge` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
