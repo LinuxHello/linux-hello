@@ -143,7 +143,10 @@ sudo install -m644 "$sec/apparmor/linuxhello-agent" /etc/apparmor.d/linuxhello-a
 sudo install -m644 "$sec/apparmor/linuxhello-tpm-provider" /etc/apparmor.d/linuxhello-tpm-provider
 sudo install -m644 "$sec/apparmor/linuxhello-face-helper" /etc/apparmor.d/linuxhello-face-helper
 sudo install -m644 "$sec/apparmor/linuxhello-face-enrol" /etc/apparmor.d/linuxhello-face-enrol
-sudo install -D -m644 "$sec/polkit/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
+# Ubuntu 24.04 has polkit 124, which cannot name the caller's unit: it has rules of its own (#666).
+rules=$sec/polkit
+if [[ "$(. /etc/os-release && echo "$ID $VERSION_ID")" == "ubuntu 24.04" ]]; then rules=$rules/ubuntu-24.04; fi
+sudo install -D -m644 "$rules/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
 sudo install -D -m644 "$sec/polkit/io.github.LinuxHello.policy" /usr/share/polkit-1/actions/io.github.LinuxHello.policy
 sudo install -m644 "$sec/systemd/linuxhello-agent.service" /usr/lib/systemd/system/linuxhello-agent.service
 sudo install -m644 "$sec/systemd/linuxhello-tpm-provider.service" /usr/lib/systemd/system/linuxhello-tpm-provider.service

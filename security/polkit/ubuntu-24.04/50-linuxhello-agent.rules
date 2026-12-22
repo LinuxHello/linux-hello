@@ -1,0 +1,23 @@
+// Lets the Linux Hello Agent use the fingerprint service, on Ubuntu 24.04 only.
+//
+// It allows the same actions as ../50-linuxhello-agent.rules, which every other release installs and
+// which explains them. What differs is who gets them. The polkit of Ubuntu 24.04 (124) does not tell a
+// rule in which system unit a process runs: system_unit is always null there, and no_new_privileges
+// does not exist (seen in the test VM). So the strict rule answers nobody. This one recognises the Agent by its account alone. The Agent is the only
+// program that runs under the account linuxhello; whoever gets into that account has this right too
+// (ADR-0034, second amendment of 2026-12-22; decided on LinuxHello/linux-hello#666).
+//
+// On a polkit that has no_new_privileges, which also names the unit, for example after an upgrade to a newer Ubuntu, the unit must
+// be the Agent's, so a rule left behind allows no other unit
+// (the_rules_for_ubuntu_24_04_allow_what_the_strict_rules_allow_to_the_account_alone).
+// Install on Ubuntu 24.04, in place of the strict rule, as /etc/polkit-1/rules.d/50-linuxhello-agent.rules.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "linuxhello" &&
+        ((subject.no_new_privileges === undefined && !subject.system_unit) ||
+         subject.system_unit == "linuxhello-agent.service") &&
+        (action.id == "net.reactivated.fprint.device.verify" ||
+         action.id == "net.reactivated.fprint.device.setusername" ||
+         action.id == "net.reactivated.fprint.device.enroll")) {
+        return polkit.Result.YES;
+    }
+});

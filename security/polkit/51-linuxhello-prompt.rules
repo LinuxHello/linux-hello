@@ -8,7 +8,8 @@
 // As in 50-linuxhello-agent.rules, the rule answers only the Agent's own service: a process of user
 // linuxhello that runs in the system unit linuxhello-agent.service, which cannot gain privileges.
 // Every other case gets no answer here, and polkit's default applies. polkit reports the unit from
-// version 125; with an older polkit the rule answers nobody and no window can be started
+// version 125; with an older polkit the rule answers nobody and no window can be started. Ubuntu 24.04
+// has such a polkit and installs ubuntu-24.04/51-linuxhello-prompt.rules instead (#666)
 // (the_prompt_rule_lets_only_the_agents_service_start_and_stop_only_prompt_units).
 // Install as /etc/polkit-1/rules.d/51-linuxhello-prompt.rules.
 polkit.addRule(function(action, subject) {

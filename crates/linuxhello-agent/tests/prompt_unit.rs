@@ -292,3 +292,94 @@ fn the_prompt_profile_starts_no_program() {
         assert!(mode.chars().all(|c| "rwmk".contains(c)), "{rule}");
     }
 }
+
+/// Decision #666 (ADR-0034, second amendment of 2026-12-22): polkit 124 of Ubuntu 24.04 names no
+/// system unit, so the rules for that release recognise the Agent by its account alone. They allow
+/// what the strict rules allow to the Agent's service and nothing more, and no other account. Where
+/// polkit does say something about the unit, only the Agent's own is accepted.
+#[test]
+fn the_rules_for_ubuntu_24_04_allow_what_the_strict_rules_allow_to_the_account_alone() {
+    let polkit = Path::new(SECURITY).join("polkit");
+    let script = format!(
+        r#"
+        const load = (name) => {{
+          let rule;
+          const polkit = {{ Result: {{ YES: "yes" }}, addRule: (f) => {{ rule = f; }} }};
+          eval(require("fs").readFileSync({dir:?} + "/" + name, "utf8"));
+          return (action, subject) => rule(action, subject) ?? "none";
+        }};
+        const agent = {{ user: "linuxhello", system_unit: "linuxhello-agent.service", no_new_privileges: true }};
+        // What polkit 124 says, seen in the test VM: the unit is null, no_new_privileges is missing.
+        const on2404 = {{ user: "linuxhello", system_unit: null }};
+        const newer = {{ user: "linuxhello", system_unit: null, no_new_privileges: true }};
+        const actions = [];
+        for (const id of ["net.reactivated.fprint.device.verify",
+                          "net.reactivated.fprint.device.setusername",
+                          "net.reactivated.fprint.device.enroll",
+                          "net.reactivated.fprint.device.other",
+                          "org.freedesktop.login1.reboot",
+                          "org.freedesktop.systemd1.manage-unit-files",
+                          "org.freedesktop.systemd1.manage-units"]) {{
+          for (const verb of ["start", "stop", "restart", "enable", "kill", undefined]) {{
+            for (const unit of ["linuxhello-prompt@1000.service", "linuxhello-prompt@60001.service",
+                                "linuxhello-prompt@999.service", "linuxhello-prompt@0.service",
+                                "linuxhello-prompt@01000.service", "linuxhello-prompt@x.service",
+                                "linuxhello-prompt@1000.service\n", "xlinuxhello-prompt@1000.service",
+                                "linuxhello-face@1000.service", "ssh.service", undefined]) {{
+              actions.push({{ id: id, lookup: (key) => ({{ unit: unit, verb: verb }})[key] }});
+            }}
+          }}
+        }}
+        const fail = (what) => {{ console.log(what); process.exitCode = 1; }};
+        for (const name of ["50-linuxhello-agent.rules", "51-linuxhello-prompt.rules"]) {{
+          const strict = load(name);
+          const wide = load("ubuntu-24.04/" + name);
+          let allowed = 0;
+          for (const action of actions) {{
+            const what = name + " " + action.id + " " + action.lookup("verb") + " " + action.lookup("unit");
+            const want = strict(action, agent);
+            if (want === "yes") allowed += 1;
+            if (wide(action, on2404) !== want) fail(what + ": not what the strict rule says");
+            for (const subject of [{{ ...on2404, user: "anna" }}, {{ ...on2404, user: "linuxhello-ctap" }},
+                                   {{ ...on2404, user: "root" }},
+                                   {{ ...on2404, system_unit: "linuxhello-ctap.service" }},
+                                   newer, {{ ...newer, no_new_privileges: false }},
+                                   {{ ...newer, system_unit: "linuxhello-ctap.service" }}]) {{
+              if (wide(action, subject) !== "none") fail(what + ": allowed to " + JSON.stringify(subject));
+            }}
+          }}
+          if (allowed === 0) fail(name + ": the strict rule allowed nothing, so nothing was compared");
+        }}
+        "#,
+        dir = polkit.to_str().expect("a path")
+    );
+    for name in ["50-linuxhello-agent.rules", "51-linuxhello-prompt.rules"] {
+        let rule = polkit.join("ubuntu-24.04").join(name);
+        assert!(rule.is_file(), "{} is missing", rule.display());
+    }
+    let Ok(out) = Command::new("node").args(["-e", &script]).output() else {
+        eprintln!("SKIPPED: node is not installed, so the rules were not run");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Only the account `linuxhello` is recognised on Ubuntu 24.04, so no other unit may run under it.
+#[test]
+fn only_the_agents_unit_runs_under_the_agents_account() {
+    let dir = Path::new(SECURITY).join("systemd");
+    let mut units = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("security/systemd") {
+        let path = entry.expect("an entry").path();
+        let text = std::fs::read_to_string(&path).expect("a unit");
+        if text.lines().any(|l| l.trim() == "User=linuxhello") {
+            units.push(path.file_name().expect("a name").to_owned());
+        }
+    }
+    assert_eq!(units, ["linuxhello-agent.service"]);
+}
