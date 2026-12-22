@@ -1,5 +1,5 @@
 //! The calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest`,
-//! `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
+//! `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
 //! (ADR-0034; P-75, #639, #642).
 //! The bus is a real private `dbus-daemon`. A test cannot run under the window's AppArmor profile, so
 //! most tests put their own check of the caller in; one uses the real one, which must refuse them.
@@ -22,11 +22,18 @@ use linuxhello_agent::audit::{Audit, AuditSink, Event};
 use linuxhello_agent::bus::ctap::Cancel;
 use linuxhello_agent::bus::systemd::{window_check, SystemdWindow};
 use linuxhello_agent::bus::{serve_with_extras, Extras, PromptWindow, WindowCheck};
-use linuxhello_agent::passkey::window::{pin_target, Desk, WindowPresence, WindowUnit};
+use linuxhello_agent::methods::pin::{PinVerifier, VerifyError};
+use linuxhello_agent::orchestrator::{Cancel as Stop, Method, MethodEnd};
+use linuxhello_agent::passkey::window::{
+    pin_target, Desk, PinCheck, SensorCheck, WindowPresence, WindowUnit,
+};
 use linuxhello_agent::passkey::{Gesture, NoGesture, Presence};
+use linuxhello_agent::pinlock::service::{Limits, PinLockService};
+use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinsocket::{PinSocket, PinTarget, REPLY_ACCEPTED, REPLY_REFUSED};
 use linuxhello_agent::promptpeer::PromptPeer;
 use linuxhello_agent::state::Config;
+use linuxhello_dbus::{AuthMethod, PromptReason};
 use zbus::connection::Builder;
 use zbus::{fdo, Connection, OwnedObjectPath};
 
@@ -95,6 +102,17 @@ type Asked = JoinHandle<Result<Gesture, NoGesture>>;
 /// Lets a request of `uid` for `rp_id` wait, and returns its number.
 fn wait_for(desk: &Arc<Desk>, uid: u32, rp_id: &'static str, cancel: &Cancel) -> (u64, Asked) {
     let presence = WindowPresence::new(Arc::clone(desk), Arc::new(NoUnit), Arc::new(|_| true));
+    wait_with(presence, desk, uid, rp_id, cancel)
+}
+
+/// The same with a presence check of the test's own.
+fn wait_with(
+    presence: WindowPresence,
+    desk: &Arc<Desk>,
+    uid: u32,
+    rp_id: &'static str,
+    cancel: &Cancel,
+) -> (u64, Asked) {
     let cancel = cancel.clone();
     let asked = std::thread::spawn(move || presence.ask(uid, rp_id, &cancel));
     let until = Instant::now() + Duration::from_secs(10);
@@ -259,6 +277,10 @@ fn an_agent_without_a_window_check_denies_every_call() {
         ));
         assert!(is_error(
             &call(&client, "ExpectPasskeyPin", &(0_u64,)).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&client, "GetPasskeyMethods", &(0_u64,)).await,
             DENIED
         ));
     });
@@ -438,6 +460,175 @@ fn the_real_check_refuses_a_program_outside_the_prompts_profile() {
         let (_, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
         assert!(is_error(
             &call(&client, "GetPasskeyRequest", &()).await,
+            DENIED
+        ));
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+/// A reader whose scans end when the test says so.
+struct Touches(Arc<Mutex<Receiver<MethodEnd>>>);
+
+impl Method for Touches {
+    fn kind(&self) -> AuthMethod {
+        AuthMethod::Fingerprint
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn run(&mut self, cancel: &Stop) -> MethodEnd {
+        while !cancel.is_cancelled() {
+            let touch = self.0.lock().unwrap().try_recv();
+            if let Ok(end) = touch {
+                return end;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        MethodEnd::Cancelled
+    }
+}
+
+/// No PIN is typed in these tests.
+struct NoPin;
+
+impl PinVerifier for NoPin {
+    fn available(&self, _uid: u32) -> bool {
+        true
+    }
+
+    fn verify(&self, _uid: u32, _pin: &[u8]) -> Result<bool, VerifyError> {
+        Err(VerifyError)
+    }
+}
+
+/// What `GetPasskeyMethods` tells `client` about `request`.
+async fn methods(client: &Connection, request: u64) -> zbus::Result<Vec<String>> {
+    call(client, "GetPasskeyMethods", &(request,))
+        .await?
+        .body()
+        .deserialize()
+}
+
+/// Asks until the answer is `expected`.
+async fn methods_become(client: &Connection, request: u64, expected: &[&str]) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = methods(client, request).await.expect("the methods");
+        if now == expected {
+            return;
+        }
+        assert!(Instant::now() < until, "still {now:?}, not {expected:?}");
+        async_io::Timer::after(Duration::from_millis(1)).await;
+    }
+}
+
+#[test]
+fn the_window_learns_whether_the_reader_runs() {
+    let daemon = Daemon::start();
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Unpinned),
+        };
+        let (_agent, _) = agent(&daemon, Some(prompt_window)).await;
+        let (touch, touches) = channel();
+        let touches = Arc::new(Mutex::new(touches));
+        // The TPM's answer, which the test holds back at first.
+        let (tpm_says, tpm_answer) = channel();
+        let tpm_answer = Mutex::new(tpm_answer);
+        let sensor = SensorCheck::new(
+            Arc::new(|_| true),
+            Arc::new(move |_| tpm_answer.lock().unwrap().recv().unwrap_or(false)),
+            Arc::new(move |_| Some(Box::new(Touches(Arc::clone(&touches))) as Box<dyn Method>)),
+        );
+        let pin = PinCheck {
+            inbox: Arc::default(),
+            lock: Arc::new(PinLockService::start(
+                PinLockFile::new(dir.path().join("pinlock.toml"), my_uid()),
+                Limits {
+                    max_attempts: 5,
+                    lockout_secs: 600,
+                    max_lockout_secs: 86_400,
+                },
+            )),
+            verifier: Arc::new(NoPin),
+            clock: || 1_000,
+        };
+        let presence = WindowPresence::new(Arc::clone(&desk), Arc::new(NoUnit), Arc::new(|_| true))
+            .with_pin(pin)
+            .with_sensor(sensor);
+        let cancel = Cancel::default();
+        let (request, asked) = wait_with(presence, &desk, my_uid(), "example.org", &cancel);
+        assert_eq!(
+            methods(&window, request).await.expect("the methods"),
+            ["pin"],
+            "the TPM has not answered yet"
+        );
+        tpm_says.send(true).unwrap();
+        methods_become(&window, request, &["fingerprint", "pin"]).await;
+        for _ in 0..3 {
+            touch
+                .send(MethodEnd::Failure(PromptReason::NotRecognised))
+                .unwrap();
+        }
+        methods_become(&window, request, &["pin"]).await;
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn only_the_agents_own_window_learns_the_methods() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let other = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Pinned),
+        };
+        let (_agent, audited) = agent(&daemon, Some(prompt_window)).await;
+        let cancel = Cancel::default();
+        let (request, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&other, "GetPasskeyMethods", &(request,)).await,
+            DENIED
+        ));
+        assert_eq!(*audited.0.lock().unwrap(), 1, "the refusal is audited");
+        // This request takes neither a PIN nor a match.
+        let none: [&str; 0] = [];
+        assert_eq!(methods(&window, request).await.expect("the methods"), none);
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn the_methods_of_an_ended_request_are_denied() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Pinned),
+        };
+        let (_agent, _) = agent(&daemon, Some(prompt_window)).await;
+        let ended = Cancel::default();
+        let (old, asked) = wait_for(&desk, my_uid(), "example.org", &ended);
+        ended.fire();
+        assert!(asked.join().unwrap().is_err());
+        let cancel = Cancel::default();
+        let (_, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&window, "GetPasskeyMethods", &(old,)).await,
             DENIED
         ));
         cancel.fire();

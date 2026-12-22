@@ -1,0 +1,194 @@
+//! Tests of the prompt window's calls against a fake Agent on a private bus and a fake PIN socket.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use linuxhello_dbus::{AGENT_BUS_NAME, AGENT_OBJECT_PATH};
+
+use super::*;
+use crate::testbus::Daemon;
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "io.github.LinuxHello.Error")]
+enum FakeError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Denied(String),
+}
+
+/// Every call the fake Agent got, as "Member args".
+type Calls = Arc<Mutex<Vec<String>>>;
+
+/// An Agent with at most one waiting request, for `bank.example`.
+struct FakeAgent {
+    calls: Calls,
+    waiting: Option<u64>,
+}
+
+impl FakeAgent {
+    /// Records `call`, and refuses it unless `request` waits.
+    fn answer(&self, call: String, request: u64) -> Result<(), FakeError> {
+        self.calls.lock().unwrap().push(call);
+        if self.waiting == Some(request) {
+            Ok(())
+        } else {
+            Err(FakeError::Denied("no".into()))
+        }
+    }
+}
+
+#[zbus::interface(name = "io.github.LinuxHello.Agent1")]
+impl FakeAgent {
+    async fn get_passkey_request(&self) -> Result<(u64, String), FakeError> {
+        let request = self.waiting.unwrap_or_default();
+        self.answer("GetPasskeyRequest".into(), request)?;
+        Ok((request, "bank.example".into()))
+    }
+    async fn refuse_passkey_request(&self, request: u64) -> Result<(), FakeError> {
+        self.answer(format!("RefusePasskeyRequest {request}"), request)
+    }
+    async fn expect_passkey_pin(&self, request: u64) -> Result<(), FakeError> {
+        self.answer(format!("ExpectPasskeyPin {request}"), request)
+    }
+}
+
+/// The fake Agent's connection, its record of calls, and a client connection.
+async fn setup(daemon: &Daemon, waiting: Option<u64>) -> (Connection, Calls, Connection) {
+    let calls: Calls = Arc::default();
+    let address = daemon.address.as_str();
+    let agent = zbus::connection::Builder::address(address)
+        .name(AGENT_BUS_NAME)
+        .serve_at(
+            AGENT_OBJECT_PATH,
+            FakeAgent {
+                calls: Arc::clone(&calls),
+                waiting,
+            },
+        )
+        .build()
+        .await
+        .unwrap();
+    let client = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .unwrap();
+    (agent, calls, client)
+}
+
+/// A PIN socket in a directory of its own, removed when the value is dropped.
+struct PinSocket {
+    dir: PathBuf,
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl PinSocket {
+    fn bind(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lh-passkey-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pin.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        Self {
+            dir,
+            path,
+            listener,
+        }
+    }
+
+    /// Takes one frame on a thread, answers it with `reply`, and returns it.
+    fn take_one(&self, reply: u8) -> std::thread::JoinHandle<Vec<u8>> {
+        let listener = self.listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut frame = Vec::new();
+            stream.read_to_end(&mut frame).unwrap();
+            stream.write_all(&[reply]).unwrap();
+            frame
+        })
+    }
+}
+
+impl Drop for PinSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn pin() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(b"246810".to_vec())
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn the_window_shows_the_website_the_agent_names() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, calls, client) = setup(&daemon, Some(7)).await;
+        let shown = waiting(&client).await;
+        assert_eq!(shown, Ok((7, "bank.example".to_string())));
+        assert_eq!(*calls.lock().unwrap(), ["GetPasskeyRequest"]);
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn a_refusal_names_the_request_that_was_shown() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, calls, client) = setup(&daemon, Some(7)).await;
+        assert_eq!(refuse_request(&client, 7).await, Ok(()));
+        // A request that has ended: the one that waits now is not refused in its place.
+        assert_eq!(refuse_request(&client, 6).await, Err("Denied".to_string()));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["RefusePasskeyRequest 7", "RefusePasskeyRequest 6"]
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn the_pin_is_announced_for_the_shown_request_and_sent_only_over_the_pin_socket() {
+    let daemon = Daemon::start();
+    let socket = PinSocket::bind("sent");
+    futures_lite::future::block_on(async {
+        let (_agent, calls, client) = setup(&daemon, Some(7)).await;
+        let taken = socket.take_one(0);
+        let sent = answer_with_pin(&client, &socket.path, 7, &pin()).await;
+        assert_eq!(sent, Ok(()));
+        assert_eq!(taken.join().unwrap(), b"\0\x06246810");
+        assert_eq!(*calls.lock().unwrap(), ["ExpectPasskeyPin 7"]);
+        // A PIN the socket refuses is not reported as sent.
+        let taken = socket.take_one(1);
+        let sent = answer_with_pin(&client, &socket.path, 7, &pin()).await;
+        assert_eq!(sent, Err("Refused".to_string()));
+        taken.join().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn no_pin_is_sent_when_the_agent_refuses_the_announcement() {
+    let daemon = Daemon::start();
+    let socket = PinSocket::bind("refused");
+    socket.listener.set_nonblocking(true).unwrap();
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup(&daemon, Some(7)).await;
+        let sent = answer_with_pin(&client, &socket.path, 6, &pin()).await;
+        assert_eq!(sent, Err("Denied".to_string()));
+        assert!(socket.listener.accept().is_err(), "nobody connected");
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn without_a_waiting_request_nothing_is_shown_and_nothing_is_sent() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup(&daemon, None).await;
+        assert_eq!(waiting(&client).await, Err("Denied".to_string()));
+    });
+}

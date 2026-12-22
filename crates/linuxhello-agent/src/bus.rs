@@ -1804,6 +1804,33 @@ impl AgentService {
         Ok((waiting.request, waiting.rp_id))
     }
 
+    /// Tells the prompt window which methods can answer request `request` now, by their names on the
+    /// bus: `fingerprint` only while the reader runs for it, and `pin` when it takes a PIN. Only the
+    /// window the Agent started for that request gets an answer
+    /// (`the_window_learns_whether_the_reader_runs`).
+    async fn get_passkey_methods(
+        &self,
+        request: u64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Vec<String>, AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let methods = found.and_then(|(_, _, waiting)| {
+            if waiting.request != request {
+                return Err(ApiError::Denied);
+            }
+            Ok([
+                (waiting.scanning, AuthMethod::Fingerprint),
+                (waiting.takes_pin, AuthMethod::Pin),
+            ]
+            .into_iter()
+            .filter(|(usable, _)| *usable)
+            .map(|(_, method)| method.as_wire().to_string())
+            .collect())
+        });
+        self.api().audited(&caller, methods).map_err(to_bus)
+    }
+
     /// The person refused request `request` in the prompt window. Only the window the Agent started
     /// for that request may say so.
     async fn refuse_passkey_request(

@@ -28,7 +28,8 @@
 //!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
-//! window reads its request, refuses it and announces a PIN over the bus (`GetPasskeyRequest`,
+//! window reads its request and the methods that can answer it, refuses it and announces a PIN over
+//! the bus (`GetPasskeyRequest`, `GetPasskeyMethods`,
 //! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` uses none of this until the
 //! window exists (#175); until then it keeps `NoPrompt`.
 
@@ -78,6 +79,10 @@ pub struct Waiting {
     pub request: u64,
     /// The website, as the request names it.
     pub rp_id: String,
+    /// Whether the request takes a PIN.
+    pub takes_pin: bool,
+    /// Whether the fingerprint reader runs for the request now.
+    pub scanning: bool,
 }
 
 /// One waiting request and the way to its answer.
@@ -145,13 +150,30 @@ impl Desk {
             .map_err(|_| ApiError::Denied)
     }
 
+    /// Notes whether the reader runs for request `request` of `uid`; nothing when that request does
+    /// not wait any more.
+    fn set_scanning(&self, uid: u32, request: u64, scanning: bool) {
+        if let Some(entry) = self.lock().get_mut(&uid) {
+            if entry.waiting.request == request {
+                entry.waiting.scanning = scanning;
+            }
+        }
+    }
+
     /// Puts a request of `uid` for `rp_id` on the desk, in place of an older one, whose wait ends.
-    fn put(&self, uid: u32, rp_id: &str) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
+    fn put(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        takes_pin: bool,
+    ) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
         let request = self.next.fetch_add(1, Ordering::SeqCst);
         let (answer, receiver) = channel();
         let waiting = Waiting {
             request,
             rp_id: rp_id.to_string(),
+            takes_pin,
+            scanning: false,
         };
         self.lock().insert(uid, Entry { waiting, answer });
         (request, receiver)
@@ -275,7 +297,8 @@ impl SensorCheck {
         std::thread::spawn(move || {
             // Dropped when the thread ends, also by a panic.
             let _over = over;
-            if check.scan(uid, &flag) {
+            let running = |running| desk.set_scanning(uid, request, running);
+            if check.scan(uid, &flag, &running) {
                 // Refused when the request has ended meanwhile.
                 let _ = desk.answer(uid, request, Ok(Gesture::Match));
             }
@@ -284,8 +307,8 @@ impl SensorCheck {
     }
 
     /// Whether a finger of `uid` matched before `stop` was set. The reader is free again when this
-    /// returns.
-    fn scan(&self, uid: u32, stop: &Stop) -> bool {
+    /// returns. `running` hears when the reader starts and when it has stopped.
+    fn scan(&self, uid: u32, stop: &Stop, running: &dyn Fn(bool)) -> bool {
         if !(self.allowed)(uid) {
             return false;
         }
@@ -306,6 +329,14 @@ impl SensorCheck {
         let Some(mut method) = (self.scanner)(uid) else {
             return false;
         };
+        running(true);
+        let _stopped = Stopped(running);
+        Self::touches(&mut *method, stop)
+    }
+
+    /// Scans until a finger matches, for at most [`MAX_SCANS`] touches that do not. A reader that
+    /// cannot be used ends it.
+    fn touches(method: &mut dyn Method, stop: &Stop) -> bool {
         for _ in 0..MAX_SCANS {
             if stop.is_cancelled() {
                 return false;
@@ -319,6 +350,15 @@ impl SensorCheck {
             }
         }
         false
+    }
+}
+
+/// Says that the reader has stopped when it is dropped, also when the scan panics.
+struct Stopped<'a>(&'a dyn Fn(bool));
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        (self.0)(false);
     }
 }
 
@@ -412,7 +452,7 @@ impl Presence for WindowPresence {
             if cancel.is_fired() {
                 return Err(NoGesture::Cancelled);
             }
-            let (request, receiver) = self.desk.put(uid, rp_id);
+            let (request, receiver) = self.desk.put(uid, rp_id, self.pin.is_some());
             seat.request = Some(request);
             // Before the window starts, so that no PIN it sends can come too early.
             let pins = self

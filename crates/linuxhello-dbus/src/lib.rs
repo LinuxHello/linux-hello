@@ -72,6 +72,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ExpectPin",
     "GetCapabilities",
     "GetEffectivePolicy",
+    "GetPasskeyMethods",
     "GetPasskeyRequest",
     "GetPinRules",
     "GetPinState",
