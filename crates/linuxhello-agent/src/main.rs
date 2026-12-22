@@ -33,7 +33,7 @@ use linuxhello_agent::methods::pin::{
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
-use linuxhello_agent::passkey::{NoPrompt, PasskeyBackend, TpmKeys};
+use linuxhello_agent::passkey::{NoPrompt, PasskeyBackend, Route, TpmKeys};
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::PinRecordStore;
@@ -412,18 +412,13 @@ async fn run() -> zbus::Result<()> {
             PasskeyBackend::new(
                 Arc::new(passkey_keys),
                 Arc::new(NoPrompt),
-                Arc::new(move |uid, rp_id| {
-                    policies_for_passkeys
-                        .policy_of(uid)
-                        .decision_for(rp_id)
-                        .provider
-                }),
+                Arc::new(move |uid, rp_id| Route::of(&policies_for_passkeys.policy_of(uid), rp_id)),
                 Arc::new(Audit::journal()),
             )
             .with_index(Arc::clone(&credential_index)),
         )),
         ctap_pending: Some(ctap_pending),
-        // No passkey request waits for a window until the window exists, so both of its calls are
+        // No passkey request waits for a window until the window exists, so all of its calls are
         // refused (#175).
         prompt_window: None,
         credential_index: Some(credential_index),

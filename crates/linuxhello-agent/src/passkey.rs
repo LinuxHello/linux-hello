@@ -7,7 +7,9 @@
 //!
 //! 1. **Routing** (ADR-0018). The merged policy says which provider serves the relying party. A
 //!    relying party routed to KeePassXC is refused for now, without a prompt and without a key
-//!    call (`a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call`).
+//!    call (`a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call`). So is a request for
+//!    which the policy asks for two methods, because a request takes one gesture
+//!    (`a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call`).
 //! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent
 //!    made for this relying party under the user's present root key, which the tag in the ID tells
 //!    without the key (`webauthn.rs`), and resident IDs the Credential Index holds for this relying
@@ -83,6 +85,7 @@ use crate::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields};
 use crate::credindex::{self, CredentialIndex, IndexError, Record};
 use crate::pinrecord::{now_unix, PinRecord, PinRecordStore};
 use crate::policy::schema::RpProvider;
+use crate::policy::Policy;
 use crate::webauthn::{
     assertion_auth_data, creation_auth_data, der_signature, encode_credential_id,
     own_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
@@ -348,8 +351,31 @@ impl PasskeyKeys for TpmKeys {
     }
 }
 
-/// Which provider the merged policy routes `rp_id` to for `uid` (ADR-0018).
-pub type Routing = Arc<dyn Fn(u32, &str) -> RpProvider + Send + Sync>;
+/// What the merged policy says about a user's passkeys for one relying party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// Which provider serves them (ADR-0018).
+    pub provider: RpProvider,
+    /// How many methods must succeed for one use.
+    pub methods: u32,
+}
+
+impl Route {
+    /// The route of `rp_id` under `policy`. The number of methods is the larger one of the context
+    /// `session` and of the relying party
+    /// (`the_stricter_of_session_and_website_decides_how_many_methods_a_passkey_needs`).
+    #[must_use]
+    pub fn of(policy: &Policy, rp_id: &str) -> Self {
+        let decision = policy.decision_for(rp_id);
+        Self {
+            provider: decision.provider,
+            methods: decision.factors.max(policy.methods_for("session").factors),
+        }
+    }
+}
+
+/// The route of a relying party for a uid, from the user's merged policy.
+pub type Routing = Arc<dyn Fn(u32, &str) -> Route + Send + Sync>;
 
 /// The back end that serves TPM passkeys.
 pub struct PasskeyBackend {
@@ -792,7 +818,8 @@ impl CtapBackend for PasskeyBackend {
             return Ok(answer);
         }
         // 1. Routing, before any prompt or key call.
-        let answer = match (self.routing)(uid, &request.rp_id) {
+        let route = (self.routing)(uid, &request.rp_id);
+        let answer = match route.provider {
             RpProvider::Keepassxc => {
                 let answer = match command {
                     Command::MakeCredential => status(NOT_ALLOWED),
@@ -812,6 +839,8 @@ impl CtapBackend for PasskeyBackend {
                 }
                 answer
             }
+            // A request takes one gesture. It never stands for the two the policy asks for.
+            RpProvider::Tpm | RpProvider::Any if route.methods > 1 => status(OPERATION_DENIED),
             RpProvider::Tpm | RpProvider::Any => {
                 self.ceremony(command, uid, &request, rp_hash, cancel, waiting)
             }
