@@ -13,13 +13,15 @@
 //! question is about that very process. Where it gives only a process number, which can be reused,
 //! the caller is at most [`PromptPeer::Unpinned`].
 //!
-//! A successful answer means that systemd accepted the job, not that the window is up. Nothing
-//! calls this module yet: the calls the window makes come with the Prompt UI (#175).
+//! A successful answer means that systemd accepted the job, not that the window is up.
+//! [`SystemdWindow`] and [`window_check`] join this to the waiting requests and to the window's calls
+//! (#639). The Agent's `main` uses neither until the Prompt UI exists (#175).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zbus::fdo::{self, ConnectionCredentials};
@@ -27,12 +29,15 @@ use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::DynamicType;
 use zbus::{Connection, Fd, Message, OwnedObjectPath};
 
+use super::WindowCheck;
+use crate::passkey::window::WindowUnit;
 use crate::promptpeer::{is_the_agents_prompt, PromptPeer};
 
 /// The lowest uid of a person's account, the same bound as in `51-linuxhello-prompt.rules`.
 const FIRST_PERSON_UID: u32 = 1000;
 
-/// How long the bus and systemd may take to say who a caller is, before it is refused.
+/// How long the bus and systemd may take to say who a caller is, before it is refused, and to accept
+/// the start or the stop of a window.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Why the unit was not started or stopped.
@@ -76,6 +81,45 @@ async fn ask(connection: &Connection, member: &str, uid: u32) -> Result<(), Prom
         .deserialize::<OwnedObjectPath>()
         .map(|_job| ())
         .map_err(PromptUnitError::Systemd)
+}
+
+/// The prompt window as systemd's unit. Its calls block the thread they are made on, the one of the
+/// request that needs the window, for at most five seconds
+/// (`the_adapter_starts_and_stops_the_unit_and_reports_a_refusal`).
+pub struct SystemdWindow {
+    /// The Agent's connection to the system bus.
+    connection: Connection,
+}
+
+impl SystemdWindow {
+    /// The windows that systemd starts, asked over `connection`.
+    #[must_use]
+    pub fn new(connection: Connection) -> Self {
+        Self { connection }
+    }
+}
+
+impl WindowUnit for SystemdWindow {
+    fn start(&self, uid: u32) -> bool {
+        let asked = async { start_prompt(&self.connection, uid).await.ok() };
+        futures_lite::future::block_on(within_limit(asked)).is_some()
+    }
+
+    fn stop(&self, uid: u32) {
+        let asked = async { stop_prompt(&self.connection, uid).await.ok() };
+        if futures_lite::future::block_on(within_limit(asked)).is_none() {
+            // The request has ended, so the window gets no answer any more, but it may still show.
+            eprintln!("linuxhello-agent: systemd did not accept the stop of a prompt window");
+        }
+    }
+}
+
+/// The check of the prompt window's calls that asks the bus and systemd ([`prompt_peer`]).
+#[must_use]
+pub fn window_check() -> WindowCheck {
+    Arc::new(|connection, caller, waiting| {
+        Box::pin(async move { prompt_peer(&connection, &caller, &waiting).await })
+    })
 }
 
 /// What the Agent may take the connection `caller` for. The bus is asked anew: the answer rests on

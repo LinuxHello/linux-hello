@@ -367,7 +367,11 @@ impl Api {
     /// Records the refusal in `result`, if it is one, and returns the result unchanged. A
     /// refusal is recorded with the caller's uid and its reason only; an unavailable service is
     /// not a refusal of the caller.
-    fn audited<T>(&self, caller: &Caller, result: Result<T, ApiError>) -> Result<T, ApiError> {
+    pub(crate) fn audited<T>(
+        &self,
+        caller: &Caller,
+        result: Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
         let peer = caller.peer;
         match result {
             Err(ApiError::Denied) => self.audit.record(Event::denied(caller.uid).with_peer(peer)),

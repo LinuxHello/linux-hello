@@ -1,0 +1,332 @@
+//! The two calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest` and
+//! `RefusePasskeyRequest`, and the adapter that starts and stops the window (ADR-0034; P-75, #639).
+//! The bus is a real private `dbus-daemon`. A test cannot run under the window's AppArmor profile, so
+//! most tests put their own check of the caller in; one uses the real one, which must refuse them.
+//! Needs the `dbus-daemon` binary.
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use common::{call, connect, is_error, my_uid, run, Daemon};
+use linuxhello_agent::audit::{Audit, AuditSink, Event};
+use linuxhello_agent::bus::ctap::Cancel;
+use linuxhello_agent::bus::systemd::{window_check, SystemdWindow};
+use linuxhello_agent::bus::{serve_with_extras, Extras, PromptWindow, WindowCheck};
+use linuxhello_agent::passkey::window::{Desk, WindowPresence, WindowUnit};
+use linuxhello_agent::passkey::{Gesture, NoGesture, Presence};
+use linuxhello_agent::promptpeer::PromptPeer;
+use linuxhello_agent::state::Config;
+use zbus::connection::Builder;
+use zbus::{fdo, Connection, OwnedObjectPath};
+
+const DENIED: &str = "io.github.LinuxHello.Error.Denied";
+
+/// A window that starts and stops without a word.
+struct NoUnit;
+
+impl WindowUnit for NoUnit {
+    fn start(&self, _uid: u32) -> bool {
+        true
+    }
+    fn stop(&self, _uid: u32) {}
+}
+
+/// Counts what the Agent audits.
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<usize>>);
+
+impl AuditSink for Recorder {
+    fn record(&self, _event: &Event) {
+        *self.0.lock().unwrap() += 1;
+    }
+}
+
+/// A check that answers `peer` for the connection named `own` and refuses every other one.
+fn check(own: &Connection, peer: PromptPeer) -> WindowCheck {
+    let own = own.unique_name().expect("a unique name").to_string();
+    Arc::new(move |_, caller, _| {
+        let peer = if caller.as_str() == own {
+            peer
+        } else {
+            PromptPeer::Refused
+        };
+        Box::pin(async move { peer })
+    })
+}
+
+/// An Agent with this window check, and its audit trail.
+async fn agent(daemon: &Daemon, window: Option<PromptWindow>) -> (Connection, Recorder) {
+    let recorder = Recorder::default();
+    let extras = Extras {
+        audit: Some(Audit::new(Box::new(recorder.clone()))),
+        prompt_window: window,
+        ..Extras::default()
+    };
+    let builder = Builder::address(daemon.address.as_str());
+    let connection = serve_with_extras(builder, Config::new(vec![]), None, extras)
+        .await
+        .expect("the Agent");
+    (connection, recorder)
+}
+
+type Asked = JoinHandle<Result<Gesture, NoGesture>>;
+
+/// Lets a request of `uid` for `rp_id` wait, and returns its number.
+fn wait_for(desk: &Arc<Desk>, uid: u32, rp_id: &'static str, cancel: &Cancel) -> (u64, Asked) {
+    let presence = WindowPresence::new(Arc::clone(desk), Arc::new(NoUnit), Arc::new(|_| true));
+    let cancel = cancel.clone();
+    let asked = std::thread::spawn(move || presence.ask(uid, rp_id, &cancel));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(waiting) = desk.waiting(uid) {
+            return (waiting.request, asked);
+        }
+        assert!(Instant::now() < until, "the request never waited");
+        std::thread::yield_now();
+    }
+}
+
+/// What `GetPasskeyRequest` tells `client`.
+async fn shown(client: &Connection) -> zbus::Result<(u64, String)> {
+    call(client, "GetPasskeyRequest", &())
+        .await?
+        .body()
+        .deserialize()
+}
+
+#[test]
+fn only_the_agents_own_window_reads_the_waiting_request() {
+    for peer in [PromptPeer::Pinned, PromptPeer::Unpinned] {
+        let daemon = Daemon::start();
+        run(async {
+            let window = connect(&daemon).await;
+            let other = connect(&daemon).await;
+            let desk = Arc::new(Desk::default());
+            let (_agent, audited) = agent(
+                &daemon,
+                Some(PromptWindow {
+                    desk: Arc::clone(&desk),
+                    check: check(&window, peer),
+                }),
+            )
+            .await;
+            // Nothing waits: the window and the other program get the same refusal.
+            for client in [&window, &other] {
+                assert!(is_error(
+                    &call(client, "GetPasskeyRequest", &()).await,
+                    DENIED
+                ));
+            }
+            let cancel = Cancel::default();
+            let (request, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+            assert_eq!(
+                shown(&window).await.expect("the request"),
+                (request, "example.org".to_string())
+            );
+            assert!(is_error(
+                &call(&other, "GetPasskeyRequest", &()).await,
+                DENIED
+            ));
+            assert_eq!(*audited.0.lock().unwrap(), 3, "each refusal is audited");
+            cancel.fire();
+            assert!(asked.join().unwrap().is_err());
+        });
+    }
+}
+
+#[test]
+fn only_the_agents_own_window_refuses_a_request() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let other = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let (_agent, _) = agent(
+            &daemon,
+            Some(PromptWindow {
+                desk: Arc::clone(&desk),
+                check: check(&window, PromptPeer::Unpinned),
+            }),
+        )
+        .await;
+        let (request, asked) = wait_for(&desk, my_uid(), "example.org", &Cancel::default());
+        assert!(is_error(
+            &call(&other, "RefusePasskeyRequest", &(request,)).await,
+            DENIED
+        ));
+        assert!(desk.waiting(my_uid()).is_some(), "the request still waits");
+        call(&window, "RefusePasskeyRequest", &(request,))
+            .await
+            .expect("refused");
+        assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    });
+}
+
+#[test]
+fn a_window_is_told_only_its_own_users_request() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let (_agent, _) = agent(
+            &daemon,
+            Some(PromptWindow {
+                desk: Arc::clone(&desk),
+                check: check(&window, PromptPeer::Pinned),
+            }),
+        )
+        .await;
+        let cancel = Cancel::default();
+        let (request, asked) = wait_for(&desk, my_uid() + 1, "other.example", &cancel);
+        assert!(is_error(
+            &call(&window, "GetPasskeyRequest", &()).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&window, "RefusePasskeyRequest", &(request,)).await,
+            DENIED
+        ));
+        assert!(desk.waiting(my_uid() + 1).is_some());
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn a_refusal_for_an_ended_request_is_denied() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let (_agent, _) = agent(
+            &daemon,
+            Some(PromptWindow {
+                desk: Arc::clone(&desk),
+                check: check(&window, PromptPeer::Pinned),
+            }),
+        )
+        .await;
+        let ended = Cancel::default();
+        let (old, asked) = wait_for(&desk, my_uid(), "example.org", &ended);
+        ended.fire();
+        assert!(asked.join().unwrap().is_err());
+        let cancel = Cancel::default();
+        let (new, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&window, "RefusePasskeyRequest", &(old,)).await,
+            DENIED
+        ));
+        assert_eq!(desk.waiting(my_uid()).expect("still waits").request, new);
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn an_agent_without_a_window_check_denies_both_calls() {
+    let daemon = Daemon::start();
+    run(async {
+        let client = connect(&daemon).await;
+        let (_agent, _) = agent(&daemon, None).await;
+        assert!(is_error(
+            &call(&client, "GetPasskeyRequest", &()).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&client, "RefusePasskeyRequest", &(0_u64,)).await,
+            DENIED
+        ));
+    });
+}
+
+#[test]
+fn the_real_check_refuses_a_program_outside_the_prompts_profile() {
+    let daemon = Daemon::start();
+    run(async {
+        let client = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let (_agent, _) = agent(
+            &daemon,
+            Some(PromptWindow {
+                desk: Arc::clone(&desk),
+                check: window_check(),
+            }),
+        )
+        .await;
+        let cancel = Cancel::default();
+        let (_, asked) = wait_for(&desk, my_uid(), "example.org", &cancel);
+        assert!(is_error(
+            &call(&client, "GetPasskeyRequest", &()).await,
+            DENIED
+        ));
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+/// A systemd that records the jobs, and refuses them when told to.
+struct Manager {
+    jobs: Arc<Mutex<Vec<String>>>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl Manager {
+    fn job(&self, member: &str, unit: &str) -> fdo::Result<OwnedObjectPath> {
+        self.jobs.lock().unwrap().push(format!("{member} {unit}"));
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(fdo::Error::AccessDenied("no".into()));
+        }
+        Ok(OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1").expect("a path"))
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+impl Manager {
+    async fn start_unit(&self, name: String, _mode: String) -> fdo::Result<OwnedObjectPath> {
+        self.job("start", &name)
+    }
+
+    async fn stop_unit(&self, name: String, _mode: String) -> fdo::Result<OwnedObjectPath> {
+        self.job("stop", &name)
+    }
+}
+
+#[test]
+fn the_adapter_starts_and_stops_the_unit_and_reports_a_refusal() {
+    let daemon = Daemon::start();
+    let (jobs, refuse) = (Arc::default(), Arc::new(AtomicBool::new(false)));
+    let manager = Manager {
+        jobs: Arc::clone(&jobs),
+        refuse: Arc::clone(&refuse),
+    };
+    let (_systemd, connection) = run(async {
+        let systemd = Builder::address(daemon.address.as_str())
+            .serve_at("/org/freedesktop/systemd1", manager)
+            .name("org.freedesktop.systemd1")
+            .build()
+            .await
+            .expect("the fake systemd");
+        (systemd, connect(&daemon).await)
+    });
+    let window = SystemdWindow::new(connection);
+    assert!(window.start(1000));
+    window.stop(1000);
+    refuse.store(true, Ordering::SeqCst);
+    assert!(!window.start(1000));
+    window.stop(1000);
+    assert!(!window.start(999), "not a person's uid");
+    let unit = "linuxhello-prompt@1000.service";
+    assert_eq!(
+        *jobs.lock().unwrap(),
+        [
+            format!("start {unit}"),
+            format!("stop {unit}"),
+            format!("start {unit}"),
+            format!("stop {unit}")
+        ]
+    );
+}

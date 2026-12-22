@@ -1,0 +1,236 @@
+//! The presence check that asks through the prompt window (#638, a part of #175; ADR-0020, point 4;
+//! ADR-0034, points 2 and 3).
+//!
+//! In plain words: when a website asks for a passkey, a small window must ask the person to
+//! confirm. This module keeps the one request of each user that waits for that window (the
+//! [`Desk`]), and the presence check [`WindowPresence`] ties the two together: the window is started
+//! for the request, the request takes one gesture, and the window is stopped when the request ends,
+//! however it ends (`one_request_starts_the_window_takes_one_gesture_and_stops_it`,
+//! `a_cancelled_request_stops_the_window_and_takes_no_gesture`).
+//!
+//! Every request gets a number of its own, and a gesture names that number. A gesture that comes
+//! twice, late, or for another user is refused (`a_second_gesture_for_one_request_is_refused`,
+//! `a_gesture_for_an_ended_request_is_refused`, `a_gesture_for_another_users_request_is_refused`).
+//! The gesture is the result of the Agent's own check of the sensor or the PIN, never the window's
+//! word, and there is none for a click.
+//!
+//! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
+//! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
+//! window reads its request and refuses it over the bus (`GetPasskeyRequest`,
+//! `RefusePasskeyRequest`). The Agent's `main` uses none of this until the window exists (#175); until
+//! then it keeps `NoPrompt`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use super::{Gesture, NoGesture, Presence};
+use crate::api::ApiError;
+use crate::bus::ctap::Cancel;
+
+#[cfg(test)]
+mod tests;
+
+/// How often a waiting request looks at its cancel token.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Starts and stops the prompt window of one user.
+pub trait WindowUnit: Send + Sync {
+    /// Asks for the window of `uid`; `false` when it was refused. A window that already runs is not
+    /// started again, and that is a success.
+    fn start(&self, uid: u32) -> bool;
+
+    /// Asks to end the window of `uid`. A window that is not there is not an error.
+    fn stop(&self, uid: u32);
+}
+
+/// What the window of a waiting request shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// The number a gesture for this request must name.
+    pub request: u64,
+    /// The website, as the request names it.
+    pub rp_id: String,
+}
+
+/// One waiting request and the way to its answer.
+struct Entry {
+    /// What the window shows.
+    waiting: Waiting,
+    /// Where the answer goes; dropped with the entry.
+    answer: Sender<Result<Gesture, NoGesture>>,
+}
+
+/// The requests that wait for a window, at most one per user.
+#[derive(Default)]
+pub struct Desk {
+    /// The request of each uid that has one.
+    entries: Mutex<HashMap<u32, Entry>>,
+    /// The number of the next request; never used twice while the Agent runs.
+    next: AtomicU64,
+    /// Held while a window is started or stopped together with its entry, so that the end of one
+    /// request cannot stop the window of the next (`a_newer_request_takes_over_and_keeps_its_window`).
+    turn: Mutex<()>,
+}
+
+impl Desk {
+    /// The map of requests.
+    fn lock(&self) -> MutexGuard<'_, HashMap<u32, Entry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The users whose request waits: the only ones whose window the Agent listens to
+    /// (`crate::promptpeer`).
+    #[must_use]
+    pub fn waiting_uids(&self) -> BTreeSet<u32> {
+        self.lock().keys().copied().collect()
+    }
+
+    /// What the window of `uid` must show, or `None` when no request waits.
+    #[must_use]
+    pub fn waiting(&self, uid: u32) -> Option<Waiting> {
+        self.lock().get(&uid).map(|entry| entry.waiting.clone())
+    }
+
+    /// Ends the wait of request `request` of `uid` with `answer`: a gesture the Agent has checked,
+    /// or the refusal of the person.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Denied`] when that request does not wait (any more).
+    pub fn answer(
+        &self,
+        uid: u32,
+        request: u64,
+        answer: Result<Gesture, NoGesture>,
+    ) -> Result<(), ApiError> {
+        let entry = {
+            let mut entries = self.lock();
+            match entries.get(&uid) {
+                Some(entry) if entry.waiting.request == request => entries.remove(&uid),
+                _ => None,
+            }
+        };
+        entry
+            .ok_or(ApiError::Denied)?
+            .answer
+            .send(answer)
+            .map_err(|_| ApiError::Denied)
+    }
+
+    /// Puts a request of `uid` for `rp_id` on the desk, in place of an older one, whose wait ends.
+    fn put(&self, uid: u32, rp_id: &str) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
+        let request = self.next.fetch_add(1, Ordering::SeqCst);
+        let (answer, receiver) = channel();
+        let waiting = Waiting {
+            request,
+            rp_id: rp_id.to_string(),
+        };
+        self.lock().insert(uid, Entry { waiting, answer });
+        (request, receiver)
+    }
+}
+
+/// Ends a request's stay on the desk and its window, also when its thread panics.
+struct Seat<'a> {
+    /// The presence check it belongs to.
+    presence: &'a WindowPresence,
+    /// Its user.
+    uid: u32,
+    /// Its number, once it is on the desk.
+    request: Option<u64>,
+}
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        let Some(request) = self.request else {
+            return;
+        };
+        let desk = &self.presence.desk;
+        let _turn = desk.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let mut entries = desk.lock();
+            match entries.get(&self.uid) {
+                // A newer request has the window now.
+                Some(entry) if entry.waiting.request != request => return,
+                _ => entries.remove(&self.uid),
+            };
+        }
+        self.presence.unit.stop(self.uid);
+    }
+}
+
+/// Whether a user has a PIN, so that a gesture can verify them.
+pub type HasPin = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+
+/// The presence check that asks through the prompt window.
+pub struct WindowPresence {
+    /// The waiting requests.
+    desk: Arc<Desk>,
+    /// Starts and stops the window.
+    unit: Arc<dyn WindowUnit>,
+    /// Who has a PIN.
+    has_pin: HasPin,
+}
+
+impl WindowPresence {
+    /// A presence check that keeps its requests on `desk` and shows them through `unit`.
+    pub fn new(desk: Arc<Desk>, unit: Arc<dyn WindowUnit>, has_pin: HasPin) -> Self {
+        Self {
+            desk,
+            unit,
+            has_pin,
+        }
+    }
+}
+
+impl Presence for WindowPresence {
+    /// Only for a user with a PIN: it is the one gesture every machine can take
+    /// (`the_key_offers_verification_only_to_a_user_with_a_pin`).
+    fn can_verify(&self, uid: u32) -> bool {
+        (self.has_pin)(uid)
+    }
+
+    fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture> {
+        // Declared before the turn is taken, so that it is dropped after the turn is given back, also
+        // when starting the window panics (`a_unit_that_panics_leaves_no_request_waiting`).
+        let mut seat = Seat {
+            presence: self,
+            uid,
+            request: None,
+        };
+        let (receiver, started) = {
+            let _turn = self
+                .desk
+                .turn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Looked at within the turn: a request cancelled while it waited for its turn must not
+            // take the place of the one that came after it.
+            if cancel.is_fired() {
+                return Err(NoGesture::Cancelled);
+            }
+            let (request, receiver) = self.desk.put(uid, rp_id);
+            seat.request = Some(request);
+            (receiver, self.unit.start(uid))
+        };
+        if !started {
+            return Err(NoGesture::Refused);
+        }
+        loop {
+            let answer = receiver.recv_timeout(CANCEL_POLL);
+            // First, so that a gesture that comes together with the cancel is not used.
+            if cancel.is_fired() {
+                return Err(NoGesture::Cancelled);
+            }
+            match answer {
+                Ok(answer) => return answer,
+                Err(RecvTimeoutError::Timeout) => {}
+                // A newer request took the place.
+                Err(RecvTimeoutError::Disconnected) => return Err(NoGesture::Cancelled),
+            }
+        }
+    }
+}

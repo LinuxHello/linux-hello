@@ -423,6 +423,9 @@ async fn run() -> zbus::Result<()> {
             .with_index(Arc::clone(&credential_index)),
         )),
         ctap_pending: Some(ctap_pending),
+        // No passkey request waits for a window until the window exists, so both of its calls are
+        // refused (#175).
+        prompt_window: None,
         credential_index: Some(credential_index),
     };
     let connection = serve_with_extras(

@@ -25,6 +25,9 @@ use linuxhello_dbus::{
     ctap_status, AuthMethod, PromptId, PromptReason, PromptResult, AGENT_BUS_NAME, AGENT_INTERFACE,
     AGENT_OBJECT_PATH, CAPABILITIES, INTERFACE_VERSION, SIGNAL_CTAP_STATUS,
 };
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Instant;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -44,10 +47,13 @@ use crate::methods::fingerprint::{Fprintd, FINGERS};
 use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
 use crate::methods::pin::{KeyProbe, PinInbox, PinVerifier};
 use crate::orchestrator::{Method, Orchestrator, Reporter};
+use crate::passkey::window::{Desk, Waiting};
+use crate::passkey::NoGesture;
 use crate::pinlock::service::{wall_clock_seconds, PinLockService};
 use crate::pinsocket::{PinSocket, PinTarget};
 use crate::policy::schema::parse_layer;
 use crate::policy::user_store::{UserPolicyStore, MAX_POLICY_BYTES};
+use crate::promptpeer::PromptPeer;
 use crate::state::{Config, Outcome, Update};
 use crate::vkey::KeyHolders;
 use ctap::{admit, check_params, Command, CtapBackend, Fields, NoProvider, Pending};
@@ -155,6 +161,25 @@ pub struct AgentService {
     ctap_backend: Arc<dyn CtapBackend>,
     /// The CTAP2 requests in flight, one per key.
     ctap_pending: Pending,
+    /// What the prompt window's calls use; without it every such call is `Denied`.
+    prompt_window: Option<PromptWindow>,
+}
+
+/// What a [`WindowCheck`] answers, once the bus and systemd have.
+pub type Checked = Pin<Box<dyn Future<Output = PromptPeer> + Send>>;
+
+/// Asks what a live caller is, given the users whose request waits; production asks systemd
+/// ([`systemd::window_check`]).
+pub type WindowCheck =
+    Arc<dyn Fn(Connection, UniqueName<'static>, BTreeSet<u32>) -> Checked + Send + Sync>;
+
+/// What the calls of the prompt window need (ADR-0034, point 3; #639).
+#[derive(Clone)]
+pub struct PromptWindow {
+    /// The requests that wait for a window, shared with the presence check that puts them there.
+    pub desk: Arc<Desk>,
+    /// What tells the Agent's own window from any other caller, asked at every call.
+    pub check: WindowCheck,
 }
 
 /// The management of enrolled fingers for the settings page (ADR-0027, point 2).
@@ -206,6 +231,7 @@ impl AgentService {
             key_holders: None,
             ctap_backend: Arc::new(NoProvider),
             ctap_pending: Pending::default(),
+            prompt_window: None,
         }
     }
 
@@ -219,6 +245,31 @@ impl AgentService {
             self.key_holders.as_deref(),
         )
         .map_err(to_bus)
+    }
+
+    /// The waiting request of the caller, when the caller is the prompt window the Agent started
+    /// for it. Everyone else gets the one refusal `Denied`, whether a request waits or not
+    /// (`only_the_agents_own_window_reads_the_waiting_request`).
+    async fn window_request(
+        &self,
+        header: &Header<'_>,
+        connection: &Connection,
+    ) -> (Caller, Result<(Arc<Desk>, u32, Waiting), ApiError>) {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (Some(uid), Some(sender), Some(window)) =
+            (caller.uid, header.sender(), self.prompt_window.clone())
+        else {
+            return (caller, Err(ApiError::Denied));
+        };
+        let sender = sender.to_owned();
+        let peer = (window.check)(connection.clone(), sender, window.desk.waiting_uids()).await;
+        let found = match peer {
+            PromptPeer::Refused => None,
+            // Neither call is presence, so a window that is not pinned may make both.
+            PromptPeer::Unpinned | PromptPeer::Pinned => window.desk.waiting(uid),
+        };
+        let found = found.map(|waiting| (window.desk, uid, waiting));
+        (caller, found.ok_or(ApiError::Denied))
     }
 
     /// Serves one CTAP2 request that waits for the user: admits it, checks its fields, and runs it
@@ -395,6 +446,7 @@ impl AgentService {
             key_holders: None,
             ctap_backend: Arc::new(NoProvider),
             ctap_pending: Pending::default(),
+            prompt_window: None,
         }
     }
 
@@ -604,6 +656,8 @@ pub struct Extras {
     /// The CTAP2 requests in flight, shared with the virtual key manager so that it ends a key's
     /// request before it removes the key (ADR-0033, decision 6); a fresh set by default.
     pub ctap_pending: Option<Pending>,
+    /// What the prompt window's calls use; without it every such call is `Denied`.
+    pub prompt_window: Option<PromptWindow>,
     /// What `ListFingerprints` and `DeleteFingerprint` use; without it they are `Unavailable`.
     pub fingerprints: Option<Fingerprints>,
     /// What the face calls use; without it they are `Unavailable`.
@@ -660,6 +714,7 @@ pub async fn serve_with_extras(
     service.pin_verifier = extras.pin_verifier;
     service.ctap_account = extras.ctap_account;
     service.key_holders = extras.key_holders;
+    service.prompt_window = extras.prompt_window;
     if let Some(pending) = extras.ctap_pending {
         service.ctap_pending = pending;
     }
@@ -1733,6 +1788,33 @@ impl AgentService {
         self.api()
             .list_passkey_websites(caller, self.credential_index.as_deref())
             .map_err(to_bus)
+    }
+
+    /// Tells the prompt window which request it must show: the request's number and the website, as
+    /// the request names it. Only the window the Agent started for the caller's waiting request
+    /// gets an answer (ADR-0034, point 3).
+    async fn get_passkey_request(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(u64, String), AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let (_, _, waiting) = self.api().audited(&caller, found).map_err(to_bus)?;
+        Ok((waiting.request, waiting.rp_id))
+    }
+
+    /// The person refused request `request` in the prompt window. Only the window the Agent started
+    /// for that request may say so.
+    async fn refuse_passkey_request(
+        &self,
+        request: u64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let refused =
+            found.and_then(|(desk, uid, _)| desk.answer(uid, request, Err(NoGesture::Refused)));
+        self.api().audited(&caller, refused).map_err(to_bus)
     }
 
     /// Returns the conditions that affect the caller, each as code, severity and sentence.
