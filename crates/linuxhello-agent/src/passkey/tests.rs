@@ -49,9 +49,18 @@ struct FakeKeys {
     makes: Mutex<u32>,
     signs_tried: Mutex<Vec<Vec<u8>>>,
     signs: Vec<Vec<u8>>,
+    /// The user has no PIN record, so there is no root key.
+    no_record: bool,
 }
 
+/// The public part of the root key of `FakeKeys`.
+const ROOT: [u8; 40] = [0x77; 40];
+
 impl PasskeyKeys for FakeKeys {
+    fn root_public(&self, _uid: u32) -> Option<Vec<u8>> {
+        (!self.no_record).then(|| ROOT.to_vec())
+    }
+
     fn make(
         &self,
         _uid: u32,
@@ -106,9 +115,19 @@ fn blobs(n: u8) -> Blobs {
     }
 }
 
-/// A credential ID this back end decodes, with the passkey key's public blob `n`.
+/// A credential ID this back end made for `github.com`, with the passkey key's public blob `n`.
 fn id(n: u8) -> Vec<u8> {
-    encode_credential_id(&blobs(1), &blobs(n)).unwrap()
+    id_of(&ROOT, "github.com", n)
+}
+
+/// A credential ID of another TPM, or from before a reset: the same key, under another root key.
+fn foreign_id(n: u8) -> Vec<u8> {
+    id_of(&[0x78; 40], "github.com", n)
+}
+
+/// A credential ID made under the root key `root` for `rp`.
+fn id_of(root: &[u8], rp: &str, n: u8) -> Vec<u8> {
+    encode_credential_id(root, &rp_id_hash(rp), &blobs(1), &blobs(n)).unwrap()
 }
 
 fn variant<T>(value: T) -> OwnedVariant
@@ -421,42 +440,122 @@ fn my_gid() -> u32 {
     std::fs::metadata("/proc/self").unwrap().gid()
 }
 
+/// A provider over a software TPM, and one user's PIN record.
+struct SoftKeys {
+    /// Dropped to stop the provider's thread.
+    _stop: mpsc::Sender<()>,
+    dir: tempfile::TempDir,
+    /// The Agent's TPM key; with it an enrolment makes an unlock window too.
+    agent: Option<Arc<AgentKey>>,
+}
+
+impl SoftKeys {
+    /// Starts the provider and enrols user 1000 with `pin`, with an unlock window if `window` says
+    /// so. `None` without `swtpm`.
+    fn start(pin: &[u8], window: bool) -> Option<Self> {
+        use linuxhello_tpm_provider::server::Server;
+        use linuxhello_tpm_provider::testing::SoftTpm;
+        use std::os::unix::fs::PermissionsExt;
+
+        let soft = SoftTpm::start()?;
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let socket = dir.path().join("tpm.sock");
+        let mut server = Server::bind(&socket, me(), me(), my_gid(), soft.open()).unwrap();
+        let (stop, stopped) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // Kept here, so the TPM lives as long as the provider.
+            let _soft = soft;
+            while stopped.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
+                let _ = server.serve_one();
+            }
+        });
+        let agent = window.then(|| {
+            let store = crate::agentkey::AgentKeyStore::new(dir.path().join("agent.toml"), me());
+            let client = TpmClient::new(&socket);
+            let (key, _) = store
+                .load_or_make(|auth| client.make_agent_key(auth))
+                .unwrap();
+            Arc::new(key)
+        });
+        let started = Self {
+            _stop: stop,
+            dir,
+            agent,
+        };
+        started.verifier().enrol(1000, pin).unwrap();
+        Some(started)
+    }
+
+    fn store(&self) -> PinRecordStore {
+        PinRecordStore::new(self.dir.path().join("users"), me())
+    }
+
+    fn verifier(&self) -> crate::methods::pin::tpm::TpmVerifier {
+        let verifier = crate::methods::pin::tpm::TpmVerifier::new(
+            self.store(),
+            self.dir.path().join("tpm.sock"),
+        )
+        .with_params(crate::pinkdf::Params::MINIMUM);
+        match &self.agent {
+            Some(agent) => verifier.with_agent_key(Arc::clone(agent)),
+            None => verifier,
+        }
+    }
+
+    fn keys(&self) -> TpmKeys {
+        let keys = TpmKeys::new(self.store(), self.dir.path().join("tpm.sock"));
+        match &self.agent {
+            Some(agent) => keys.with_agent_key(Arc::clone(agent)),
+            None => keys,
+        }
+    }
+
+    /// The root key's authorisation from `pin`, stretched as the record says.
+    fn auth(&self, pin: &[u8]) -> Auth {
+        let record = self.store().load(1000).unwrap().unwrap();
+        Zeroizing::new(
+            *crate::pinkdf::stretch(pin, &record.salt, &record.params, 1000)
+                .unwrap()
+                .as_bytes(),
+        )
+    }
+
+    /// Answers a request with a back end over these keys, whose user enters `pin`.
+    fn answer(&self, pin: &[u8], command: Command, params: &Fields) -> (u8, Fields) {
+        PasskeyBackend::new(
+            Arc::new(self.keys()),
+            Arc::new(EntersPin(self.auth(pin))),
+            Arc::new(|_, _| RpProvider::Tpm),
+            Arc::new(Audit::none()),
+        )
+        .answer(command, 1000, params, &Cancel::default(), &|| {})
+        .unwrap()
+    }
+}
+
+/// A user who enters the PIN with this authorisation at every prompt.
+struct EntersPin(Auth);
+
+impl Presence for EntersPin {
+    fn can_verify(&self, _uid: u32) -> bool {
+        true
+    }
+
+    fn ask(&self, _uid: u32, _rp_id: &str, _cancel: &Cancel) -> Result<Gesture, NoGesture> {
+        Ok(Gesture::Pin(self.0.clone()))
+    }
+}
+
 #[test]
 fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
-    use crate::methods::pin::tpm::TpmVerifier;
-    use crate::pinkdf::{stretch, Params};
-    use crate::pinrecord::PinRecordStore;
-    use linuxhello_tpm_provider::server::Server;
-    use linuxhello_tpm_provider::testing::SoftTpm;
-    use std::os::unix::fs::PermissionsExt;
-
-    let Some(soft) = SoftTpm::start() else { return };
-    let dir = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
-    let socket = dir.path().join("tpm.sock");
-    let records = dir.path().join("users");
-    let mut server = Server::bind(&socket, me(), me(), my_gid(), soft.open()).unwrap();
-    let (stop, stopped) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        while stopped.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
-            let _ = server.serve_one();
-        }
-    });
-    TpmVerifier::new(PinRecordStore::new(&records, me()), &socket)
-        .with_params(Params::MINIMUM)
-        .enrol(1000, b"1234")
-        .unwrap();
-    let store = PinRecordStore::new(&records, me());
-    let record = store.load(1000).unwrap().unwrap();
-    let auth: Auth = Zeroizing::new(
-        *stretch(b"1234", &record.salt, &record.params, 1000)
-            .unwrap()
-            .as_bytes(),
-    );
-    let keys = TpmKeys::new(store, &socket);
-    let pin = Gesture::Pin(auth);
+    let Some(soft) = SoftKeys::start(b"1234", false) else {
+        return;
+    };
+    let keys = soft.keys();
+    let pin = Gesture::Pin(soft.auth(b"1234"));
 
     let here = rp_id_hash("github.com");
     let made = keys.make(1000, &pin, here).unwrap().unwrap();
@@ -481,7 +580,54 @@ fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
     assert!(!matches!(elsewhere, Ok(Some(_))), "{elsewhere:?}");
     // Without an unlock index a match gesture opens nothing.
     assert!(matches!(keys.make(1000, &Gesture::Match, here), Ok(None)));
-    drop(stop);
+}
+
+#[test]
+fn an_id_is_still_recognised_after_a_pin_change_and_not_after_a_reset() {
+    // Enrolled with the PIN only, and with an unlock window, whose PIN change is another request to
+    // the provider.
+    std::thread::scope(|scope| {
+        for window in [false, true] {
+            scope.spawn(move || an_id_after_a_pin_change_and_a_reset(window));
+        }
+    });
+}
+
+/// The body of the test above, for one way of enrolling.
+fn an_id_after_a_pin_change_and_a_reset(window: bool) {
+    let Some(soft) = SoftKeys::start(b"1234", window) else {
+        return;
+    };
+    let record = soft.store().load(1000).unwrap().unwrap();
+    assert_eq!(record.unlock.is_some(), window);
+    let (status, fields) = soft.answer(b"1234", Command::MakeCredential, &creation(true));
+    assert_eq!(status, ctap_status::OK);
+    let id = created_id(&bytes(&fields, "auth_data"));
+    assert!(id.len() <= crate::webauthn::MAX_CREDENTIAL_ID);
+    let sign_in = assertion(vec![id.clone()], true);
+    let silent = probe(vec![id.clone()]);
+
+    let known = |pin: &[u8]| {
+        let (status, fields) = soft.answer(pin, Command::GetAssertion, &silent);
+        assert_eq!(status, ctap_status::OK);
+        assert_eq!(bytes(&fields, "credential_id"), id);
+        let (status, fields) = soft.answer(pin, Command::GetAssertion, &sign_in);
+        assert_eq!(status, ctap_status::OK);
+        assert_eq!(bytes(&fields, "credential_id"), id);
+    };
+    known(b"1234");
+    soft.verifier()
+        .change_pin(1000, b"1234", b"86420", 0)
+        .unwrap();
+    known(b"86420");
+
+    // A reset, then a new enrolment: another root key.
+    soft.store().delete(1000).unwrap();
+    soft.verifier().enrol(1000, b"1234").unwrap();
+    for params in [&silent, &sign_in] {
+        let (status, _) = soft.answer(b"1234", Command::GetAssertion, params);
+        assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    }
 }
 
 // Resident passkeys and the Credential Index (#588).
@@ -867,9 +1013,13 @@ fn an_excluded_id_of_another_rp_does_not_stop_a_creation() {
     let dir = tempfile::tempdir().unwrap();
     let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
     index.put(1000, stored("example.com", 1, 7, 10)).unwrap();
-    // A resident passkey of another website, an unknown handle, and a self-contained ID, which may
-    // belong to another computer of the user.
-    let params = creation_excluding(vec![resident_id(&[7; 16]), resident_id(&[8; 16]), id(2)]);
+    // A resident passkey of another website, an unknown handle, and a self-contained ID this Agent
+    // made for another website.
+    let params = creation_excluding(vec![
+        resident_id(&[7; 16]),
+        resident_id(&[8; 16]),
+        id_of(&ROOT, "example.com", 2),
+    ]);
     let (status, _) = run(&s, Command::MakeCredential, &params);
     assert_eq!(status, ctap_status::OK);
     assert_eq!(*s.keys.makes.lock().unwrap(), 1);
@@ -887,4 +1037,94 @@ fn an_exclude_list_with_an_untrusted_index_fails_closed() {
     assert_eq!(status, ERR_OTHER);
     assert_eq!(*s.presence.asked.lock().unwrap(), 0);
     assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+}
+
+#[test]
+fn a_silent_probe_for_an_id_of_another_tpm_is_0x2e() {
+    let keys = FakeKeys {
+        signs: vec![blobs(2).public],
+        ..FakeKeys::default()
+    };
+    let s = setup(FakePresence::new(Ok(())), keys, RpProvider::Tpm);
+    // An ID of another TPM, and one this Agent made for another website.
+    for unknown in [foreign_id(3), id_of(&ROOT, "example.com", 2)] {
+        for params in [
+            probe(vec![unknown.clone()]),
+            assertion(vec![unknown.clone()], true),
+        ] {
+            let (status, fields) = run(&s, Command::GetAssertion, &params);
+            assert_eq!(status, ctap_status::NO_CREDENTIALS);
+            assert!(fields.is_empty());
+        }
+    }
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    // Listed first, it no longer hides the right one: the probe names the ID of this TPM.
+    let (status, fields) = run(
+        &s,
+        Command::GetAssertion,
+        &probe(vec![foreign_id(3), id(2)]),
+    );
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(bytes(&fields, "credential_id"), id(2));
+}
+
+#[test]
+fn an_excluded_self_contained_passkey_is_refused_only_after_the_gesture() {
+    // Without a Credential Index too: the ID itself is enough.
+    let known = creation_excluding(vec![foreign_id(3), id(2)]);
+    let s = setup(
+        FakePresence::new(Ok(())),
+        FakeKeys::default(),
+        RpProvider::Tpm,
+    );
+    let (status, fields) = run(&s, Command::MakeCredential, &known);
+    assert_eq!(status, CREDENTIAL_EXCLUDED);
+    assert!(fields.is_empty());
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1, "after the gesture");
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0, "no key is made");
+
+    // Without a gesture a known ID and an unknown one get the same answer.
+    let s = setup(
+        FakePresence::new(Err(NoGesture::Refused)),
+        FakeKeys::default(),
+        RpProvider::Tpm,
+    );
+    for params in [known, creation_excluding(vec![foreign_id(3)])] {
+        let (status, _) = run(&s, Command::MakeCredential, &params);
+        assert_eq!(status, OPERATION_DENIED);
+    }
+}
+
+#[test]
+fn an_id_of_another_tpm_in_the_exclude_list_does_not_stop_a_creation() {
+    let s = setup(
+        FakePresence::new(Ok(())),
+        FakeKeys::default(),
+        RpProvider::Tpm,
+    );
+    let params = creation_excluding(vec![foreign_id(2)]);
+    let (status, _) = run(&s, Command::MakeCredential, &params);
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 1);
+}
+
+#[test]
+fn without_a_pin_record_no_self_contained_id_is_recognised_or_made() {
+    let keys = FakeKeys {
+        signs: vec![blobs(2).public],
+        no_record: true,
+        ..FakeKeys::default()
+    };
+    let s = setup(FakePresence::new(Ok(())), keys, RpProvider::Tpm);
+    for params in [probe(vec![id(2)]), assertion(vec![id(2)], true)] {
+        let (status, _) = run(&s, Command::GetAssertion, &params);
+        assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    }
+    let (status, _) = run(&s, Command::MakeCredential, &creation(true));
+    assert_eq!(status, OPERATION_DENIED);
+    assert_eq!(
+        *s.keys.makes.lock().unwrap(),
+        0,
+        "no key is made for nothing"
+    );
 }

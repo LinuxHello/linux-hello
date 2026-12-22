@@ -8,18 +8,21 @@
 //! 1. **Routing** (ADR-0018). The merged policy says which provider serves the relying party. A
 //!    relying party routed to KeePassXC is refused for now, without a prompt and without a key
 //!    call (`a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call`).
-//! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent can
-//!    decode, and resident IDs the Credential Index holds for this relying party, go further;
-//!    with none left the answer is "no credentials", without a prompt
+//! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent
+//!    made for this relying party under the user's present root key, which the tag in the ID tells
+//!    without the key (`webauthn.rs`), and resident IDs the Credential Index holds for this relying
+//!    party, go further; with none left the answer is "no credentials", without a prompt
 //!    (`an_allow_list_with_no_decodable_id_is_0x2e_without_a_prompt`,
-//!    `a_handle_of_another_rp_is_dropped_before_the_prompt`). A sign-in with no allow list asks
+//!    `a_handle_of_another_rp_is_dropped_before_the_prompt`,
+//!    `a_silent_probe_for_an_id_of_another_tpm_is_0x2e`). A sign-in with no allow list asks
 //!    for a resident passkey: the candidates are the index's records for the relying party,
 //!    newest first (`an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature`).
-//!    A creation names the IDs the user already has there (the exclude list). A resident one that
-//!    the index holds for this relying party ends the creation without a key, but only after the
-//!    gesture, so nobody learns without one that the ID is known
-//!    (`an_excluded_resident_passkey_is_refused_only_after_the_gesture`). A self-contained ID may
-//!    belong to another computer of the user, so it stops nothing (#631).
+//!    A creation names the IDs the user already has there (the exclude list). One of those IDs in
+//!    it ends the creation without a key, but only after the gesture, so nobody learns without one
+//!    that the ID is known (`an_excluded_resident_passkey_is_refused_only_after_the_gesture`,
+//!    `an_excluded_self_contained_passkey_is_refused_only_after_the_gesture`). An ID of another
+//!    computer of the user stops nothing
+//!    (`an_id_of_another_tpm_in_the_exclude_list_does_not_stop_a_creation`).
 //! 3. **One gesture.** The back end says that the request waits for the user, then asks the
 //!    [`Presence`] check for one gesture (`waiting_is_called_before_the_presence_check`). No
 //!    gesture, no key call (`signature_without_a_sensor_gesture_is_refused_when_policy_requires_it`).
@@ -54,8 +57,9 @@
 //! - **Selection probe:** a creation for one of [`SELECTION_PROBES`]. It is refused
 //!   (`selection_probes_are_refused_without_a_prompt_or_a_key_call`).
 //!
-//! What a silent probe cannot tell: whether a self-contained credential ID belongs to this TPM.
-//! Only the key could, and the key needs a gesture.
+//! A silent probe is answered only for a passkey of this TPM. Firefox sends one probe for each ID
+//! of the list and then uses only the first one that is known, so an answer for an ID of another
+//! computer would hide the right one.
 //!
 //! Every failure is a refusal (invariant 3): a missing PIN record, a closed window, a provider
 //! error, an index that cannot be trusted or a TPM in lockout never falls back to anything
@@ -80,8 +84,8 @@ use crate::credindex::{self, CredentialIndex, IndexError, Record};
 use crate::pinrecord::{now_unix, PinRecord, PinRecordStore};
 use crate::policy::schema::RpProvider;
 use crate::webauthn::{
-    assertion_auth_data, creation_auth_data, decode_credential_id, der_signature,
-    encode_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
+    assertion_auth_data, creation_auth_data, der_signature, encode_credential_id,
+    own_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
 };
 
 #[cfg(test)]
@@ -164,6 +168,12 @@ impl Presence for NoPrompt {
 
 /// The provider calls of a passkey, for one gesture (#583).
 pub trait PasskeyKeys: Send + Sync {
+    /// The public part of the user's root key, by which the Agent recognises its own credential
+    /// IDs. A PIN change keeps it; a reset and another TPM have another one
+    /// (`an_id_is_still_recognised_after_a_pin_change_and_not_after_a_reset`). `None` without a PIN
+    /// record that can be trusted: then no self-contained ID is recognised.
+    fn root_public(&self, uid: u32) -> Option<Vec<u8>>;
+
     /// Makes a passkey key for `rp_id_hash`. `Ok(None)` when the gesture does not open the root key.
     ///
     /// # Errors
@@ -241,6 +251,10 @@ impl TpmKeys {
 }
 
 impl PasskeyKeys for TpmKeys {
+    fn root_public(&self, uid: u32) -> Option<Vec<u8>> {
+        self.record(uid).ok().map(|record| record.blobs.public)
+    }
+
     fn make(
         &self,
         uid: u32,
@@ -423,8 +437,8 @@ impl PasskeyBackend {
 
     /// The sign-in candidates of `request`, at most [`MAX_ALLOW_TRIES`], before any prompt.
     ///
-    /// With an allow list: each ID that decodes as a self-contained ID, or that the index holds
-    /// for this relying party. Without one: the index's records for the relying party, newest
+    /// With an allow list: each self-contained ID this Agent made for this relying party, and
+    /// each ID the index holds for it. Without one: the index's records for the relying party, newest
     /// first. An index that cannot be trusted gives `Err`.
     fn candidates(
         &self,
@@ -443,12 +457,16 @@ impl PasskeyBackend {
                 .map(Candidate::Resident)
                 .collect());
         }
+        let root = self.keys.root_public(uid);
         let mut found = Vec::new();
         for id in &request.allow_list {
             if found.len() == MAX_ALLOW_TRIES {
                 break;
             }
-            if let Some((site_key, key)) = decode_credential_id(id) {
+            let own = root
+                .as_deref()
+                .and_then(|root| own_credential_id(root, rp_hash, id));
+            if let Some((site_key, key)) = own {
                 found.push(Candidate::Blob {
                     id: id.clone(),
                     site_key,
@@ -465,26 +483,32 @@ impl PasskeyBackend {
         Ok(found)
     }
 
-    /// Whether the exclude list of a creation names a resident passkey the index holds for this
-    /// relying party. An index that cannot be trusted gives `Err`.
+    /// Whether the exclude list of a creation names a passkey the user has here for this relying
+    /// party: a self-contained ID this Agent made, or an ID the index holds. An index that cannot
+    /// be trusted gives `Err`.
     fn excluded(
         &self,
         uid: u32,
         request: &Request,
         rp_hash: &[u8; 32],
     ) -> Result<bool, IndexError> {
-        let Some(index) = &self.index else {
+        if request.exclude_list.is_empty() {
             return Ok(false);
-        };
+        }
+        let root = self.keys.root_public(uid);
+        let mut known = false;
+        // The whole list, so an index that cannot be trusted is found whatever the order.
         for id in &request.exclude_list {
-            if index
-                .by_id(uid, id)?
-                .is_some_and(|record| &record.rp_id_hash == rp_hash)
-            {
-                return Ok(true);
+            known |= root
+                .as_deref()
+                .is_some_and(|root| own_credential_id(root, rp_hash, id).is_some());
+            if let Some(index) = &self.index {
+                known |= index
+                    .by_id(uid, id)?
+                    .is_some_and(|record| &record.rp_id_hash == rp_hash);
             }
         }
-        Ok(false)
+        Ok(known)
     }
 
     /// Answers a silent probe: whether a candidate of its allow list is known, without a prompt
@@ -569,30 +593,35 @@ impl PasskeyBackend {
         };
         // 4. The key.
         match command {
-            Command::MakeCredential => match self.keys.make(uid, &gesture, rp_hash) {
-                Ok(Some(made)) => {
-                    let id = if request.rk {
-                        match self.keep(uid, request, rp_hash, &made) {
-                            Ok(id) => id,
-                            Err(code) => return status(code),
-                        }
-                    } else {
-                        let Some(id) = encode_credential_id(&made.site_key, &made.key) else {
-                            return status(OPERATION_DENIED);
-                        };
-                        id
-                    };
-                    let Some(auth_data) = creation_auth_data(&rp_hash, flags, &id, &made.public)
+            Command::MakeCredential => {
+                // Read before the key is made, so none is made whose ID cannot be written.
+                let Some(root) = self.keys.root_public(uid) else {
+                    return status(OPERATION_DENIED);
+                };
+                let made = match self.keys.make(uid, &gesture, rp_hash) {
+                    Ok(Some(made)) => made,
+                    Ok(None) | Err(_) => return status(OPERATION_DENIED),
+                };
+                let id = if request.rk {
+                    match self.keep(uid, request, rp_hash, &made) {
+                        Ok(id) => id,
+                        Err(code) => return status(code),
+                    }
+                } else {
+                    let Some(id) = encode_credential_id(&root, &rp_hash, &made.site_key, &made.key)
                     else {
                         return status(OPERATION_DENIED);
                     };
-                    let mut fields = Fields::new();
-                    fields.insert("fmt".into(), variant("none"));
-                    fields.insert("auth_data".into(), variant(auth_data));
-                    (ctap_status::OK, fields)
-                }
-                Ok(None) | Err(_) => status(OPERATION_DENIED),
-            },
+                    id
+                };
+                let Some(auth_data) = creation_auth_data(&rp_hash, flags, &id, &made.public) else {
+                    return status(OPERATION_DENIED);
+                };
+                let mut fields = Fields::new();
+                fields.insert("fmt".into(), variant("none"));
+                fields.insert("auth_data".into(), variant(auth_data));
+                (ctap_status::OK, fields)
+            }
             Command::GetAssertion => {
                 let auth_data = assertion_auth_data(&rp_hash, flags);
                 let digest = signed_digest(&auth_data, &request.client_data_hash);

@@ -8,9 +8,14 @@
 //! has no bus, no provider and no I/O, so every format is tested here.
 //!
 //! - The **credential ID** is the provider's self-contained blob (spike 0094, spike 0119): a
-//!   version byte, then the site key's and the passkey key's blobs, each part as a two-byte
-//!   big-endian length and its bytes. The TPM wraps the blobs and binds the key to its relying
-//!   party, so an ID shown to another site opens nothing. There is one encoding of each ID
+//!   version byte, a 16-byte tag, then the site key's and the passkey key's blobs, each part as a
+//!   two-byte big-endian length and its bytes. The TPM wraps the blobs and binds the key to its
+//!   relying party, so an ID shown to another site opens nothing. The **tag** is a hash over the
+//!   public part of the user's root key, the relying party and the blobs. By it the Agent tells,
+//!   without the key, an ID it made from one of another TPM or from before a reset (#631). It is a
+//!   hint and not a proof: whether a key signs is for the TPM to decide. It differs for every
+//!   credential, so two websites cannot link a user by it
+//!   (`the_tag_differs_for_each_credential_and_relying_party`). There is one encoding of each ID
 //!   (`a_credential_id_round_trips_and_has_one_encoding`), anything else is refused
 //!   (`a_credential_id_that_is_not_exactly_one_is_refused`), and an ID stays within the
 //!   1023 bytes browsers accept (`a_credential_id_over_the_limit_is_refused`).
@@ -41,6 +46,12 @@ pub const MAX_CREDENTIAL_ID: usize = 1023;
 /// The version byte of a credential ID this Agent writes.
 const CREDENTIAL_ID_VERSION: u8 = 1;
 
+/// The length of the tag in a credential ID.
+const TAG_BYTES: usize = 16;
+
+/// What the hash of a tag starts with, so that it is never a hash made for another purpose.
+const TAG_LABEL: &[u8] = b"linuxhello credential id tag v1\0";
+
 /// Flag bit: the user was present.
 pub const FLAG_UP: u8 = 0x01;
 /// Flag bit: the user was verified.
@@ -63,43 +74,84 @@ pub fn rp_id_hash(rp_id: &str) -> [u8; 32] {
     Sha256::digest(rp_id.as_bytes()).into()
 }
 
-/// The credential ID of a TPM passkey: version 1, then `site_key.public`, `site_key.private`,
-/// `key.public` and `key.private`, each as a two-byte big-endian length and the bytes. `None` when
-/// it would be over [`MAX_CREDENTIAL_ID`].
+/// The credential ID of a TPM passkey: version 1, the tag for `root_public` and `rp_id_hash`, then
+/// `site_key.public`, `site_key.private`, `key.public` and `key.private`, each as a two-byte
+/// big-endian length and the bytes. `root_public` is the public part of the user's root key.
+/// `None` when it would be over [`MAX_CREDENTIAL_ID`].
 #[must_use]
-pub fn encode_credential_id(site_key: &Blobs, key: &Blobs) -> Option<Vec<u8>> {
+pub fn encode_credential_id(
+    root_public: &[u8],
+    rp_id_hash: &[u8; 32],
+    site_key: &Blobs,
+    key: &Blobs,
+) -> Option<Vec<u8>> {
     let parts = [
         &site_key.public,
         &site_key.private,
         &key.public,
         &key.private,
     ];
-    let length = 1 + parts.iter().map(|part| 2 + part.len()).sum::<usize>();
+    let length = 1 + TAG_BYTES + parts.iter().map(|part| 2 + part.len()).sum::<usize>();
     if length > MAX_CREDENTIAL_ID {
         return None;
     }
-    let mut id = Vec::with_capacity(length);
-    id.push(CREDENTIAL_ID_VERSION);
+    let mut blobs = Vec::with_capacity(length - 1 - TAG_BYTES);
     for part in parts {
         // Within MAX_CREDENTIAL_ID, so the length fits two bytes.
-        id.extend_from_slice(&u16::try_from(part.len()).ok()?.to_be_bytes());
-        id.extend_from_slice(part);
+        blobs.extend_from_slice(&u16::try_from(part.len()).ok()?.to_be_bytes());
+        blobs.extend_from_slice(part);
     }
+    let mut id = Vec::with_capacity(length);
+    id.push(CREDENTIAL_ID_VERSION);
+    id.extend_from_slice(&tag(root_public, rp_id_hash, &blobs));
+    id.extend_from_slice(&blobs);
     Some(id)
 }
 
-/// The site key and the passkey key in `id`. `None` for anything that is not exactly one ID
-/// [`encode_credential_id`] writes: another version, a short or cut part, bytes left over, or over
-/// [`MAX_CREDENTIAL_ID`].
+/// The tag of a credential ID: the first [`TAG_BYTES`] bytes of SHA-256 over [`TAG_LABEL`],
+/// `root_public` with its length before it, `rp_id_hash` and `blobs`, the four parts as they are
+/// encoded. The length keeps two different inputs from being the same bytes in a row.
+fn tag(root_public: &[u8], rp_id_hash: &[u8; 32], blobs: &[u8]) -> [u8; TAG_BYTES] {
+    let mut hash = Sha256::new();
+    hash.update(TAG_LABEL);
+    hash.update((root_public.len() as u64).to_be_bytes());
+    hash.update(root_public);
+    hash.update(rp_id_hash);
+    hash.update(blobs);
+    let digest = hash.finalize();
+    let mut tag = [0; TAG_BYTES];
+    tag.copy_from_slice(&digest[..TAG_BYTES]);
+    tag
+}
+
+/// The site key and the passkey key in `id`, if it carries the tag for `root_public` and
+/// `rp_id_hash`: an ID [`encode_credential_id`] made with the same two. `None` for an ID of
+/// another TPM, from before a reset or of another relying party, and for all that
+/// [`decode_credential_id`] refuses.
+#[must_use]
+pub fn own_credential_id(
+    root_public: &[u8],
+    rp_id_hash: &[u8; 32],
+    id: &[u8],
+) -> Option<(Blobs, Blobs)> {
+    let keys = decode_credential_id(id)?;
+    let (found, blobs) = id.get(1..)?.split_first_chunk::<TAG_BYTES>()?;
+    (*found == tag(root_public, rp_id_hash, blobs)).then_some(keys)
+}
+
+/// The site key and the passkey key in `id`, whatever its tag says; [`own_credential_id`] checks
+/// the tag. `None` for anything that has not the shape of an ID [`encode_credential_id`] writes:
+/// another version, a short or cut part, bytes left over, or over [`MAX_CREDENTIAL_ID`].
 #[must_use]
 pub fn decode_credential_id(id: &[u8]) -> Option<(Blobs, Blobs)> {
     if id.len() > MAX_CREDENTIAL_ID {
         return None;
     }
-    let (&version, mut rest) = id.split_first()?;
+    let (&version, rest) = id.split_first()?;
     if version != CREDENTIAL_ID_VERSION {
         return None;
     }
+    let (_tag, mut rest) = rest.split_first_chunk::<TAG_BYTES>()?;
     let mut part = || -> Option<Vec<u8>> {
         let (length, after) = rest.split_first_chunk::<2>()?;
         let length = usize::from(u16::from_be_bytes(*length));
