@@ -300,6 +300,26 @@ fn a_text_where_bytes_belong_is_unexpected_type() {
     assert_eq!(decode(&message), Err(ERR_CBOR_UNEXPECTED_TYPE));
 }
 
+/// P-22 (`docs/security/properties.md`): a request cut short anywhere is refused, and one with any
+/// single byte changed to any value is answered or refused, never a panic. The fuzz target
+/// `ctap2_decode` tries what this list does not.
+#[test]
+fn malformed_ctap_request_is_refused() {
+    for whole in [make_credential(vec![]), get_assertion(vec![])] {
+        assert!(decode(&whole).is_ok());
+        for length in 0..whole.len() {
+            assert!(decode(&whole[..length]).is_err(), "cut to {length} bytes");
+        }
+        for at in 0..whole.len() {
+            for value in 0..=u8::MAX {
+                let mut changed = whole.clone();
+                changed[at] = value;
+                let _ = decode(&changed);
+            }
+        }
+    }
+}
+
 #[test]
 fn truncated_cbor_trailing_bytes_and_a_non_map_are_invalid_cbor() {
     let whole = get_assertion(vec![]);

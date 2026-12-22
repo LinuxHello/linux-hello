@@ -1,7 +1,7 @@
-//! Placeholder tests for the security properties that the Agent (C4 container `agent`) owns.
+//! Tests, and a placeholder test, for the security properties that the Agent (C4 container `agent`) owns.
 //!
-//! Each test is named after its property in `docs/security/properties.md` and is
-//! `#[ignore]`d with the reason it cannot be written yet. A placeholder is not a passing
+//! Each test is named after its property in `docs/security/properties.md`. A test that cannot be
+//! written yet is `#[ignore]`d with the reason. A placeholder is not a passing
 //! test: it panics if it is run. Remove the `#[ignore]`, write the test and watch it fail
 //! before writing the code it tests.
 
@@ -13,9 +13,9 @@ use linuxhello_dbus::{PromptId, PromptState};
 
 /// P-01: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, not blocked: the Agent's D-Bus API exists; no test of this property is written yet"]
+#[ignore = "placeholder, blocked: no part of Linux Hello is told a verified origin; whether the property stays is the maintainer's decision (threat model, open question 4)"]
 fn caller_from_other_origin_is_refused() {
-    unimplemented!("P-01: write this test");
+    unimplemented!("P-01: write this test when it is unblocked");
 }
 
 /// P-02: see `docs/security/properties.md`. Request-layer level; reading the credentials from
@@ -113,13 +113,6 @@ fn method_state_is_not_broadcast_to_other_users() {
     assert_eq!(store.get(1001, &never_opened), refused);
 }
 
-/// P-07: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, blocked: the TPM policy of ADR-0029 is not built yet"]
-fn unlock_needs_the_pin_again_after_every_boot() {
-    unimplemented!("P-07: write this test when it is unblocked");
-}
-
 /// P-13: see `docs/security/properties.md`. Covers the five audit events that exist today (denied, limit
 /// reached, invalid argument, user policy set and removed); it claims nothing about unlock, signature,
 /// PIN change or reset.
@@ -208,20 +201,6 @@ fn one_users_failed_pins_cannot_lock_out_another_user() {
     // A correct PIN resets the locked user.
     lock.record_pin_success(1000);
     assert_eq!(lock.check(1000, 100), Ok(()));
-}
-
-/// P-15: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, blocked: the unlock state manager and the TPM policy of ADR-0029 do not exist yet"]
-fn unlock_ends_when_the_session_locks_or_the_user_logs_out() {
-    unimplemented!("P-15: write this test when it is unblocked");
-}
-
-/// P-17: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, not blocked: the Agent's reset exists (`begin_reset` in `src/api.rs`); no test of this property is written yet"]
-fn account_password_never_unlocks_a_key() {
-    unimplemented!("P-17: write this test");
 }
 
 /// P-24 for the Agent: started outside its AppArmor profile, as every test runs, the program
