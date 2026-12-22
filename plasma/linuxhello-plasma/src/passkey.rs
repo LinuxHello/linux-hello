@@ -4,7 +4,9 @@
 //! In plain words: a website asks for a passkey, and the Agent starts a small window that names the
 //! website. This object is that window's only way to the Agent. `load()` asks which request waits
 //! (`GetPasskeyRequest`) and gives QML the website as the Agent names it, and nothing else
-//! (`the_window_shows_the_website_the_agent_names`). `refuse()` says that the person refused
+//! (`the_window_shows_the_website_the_agent_names`). `askMethods()` asks what can answer the request
+//! now (`GetPasskeyMethods`): `fingerprint` is true only while the reader runs, and `pin` when the
+//! request takes one (`the_methods_are_the_ones_the_agent_names`). `refuse()` says that the person refused
 //! (`RefusePasskeyRequest`). `sendPin(pin)` announces a PIN (`ExpectPasskeyPin`) and then sends it on
 //! the Agent's PIN socket, never on the bus (ADR-0021,
 //! `the_pin_is_announced_for_the_shown_request_and_sent_only_over_the_pin_socket`).
@@ -26,6 +28,7 @@ use std::path::Path;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
+use linuxhello_dbus::AuthMethod;
 use zbus::Connection;
 use zeroize::Zeroizing;
 
@@ -39,6 +42,10 @@ pub struct PasskeyRequestRust {
     pub(crate) website: QString,
     /// How far the request is; see the module's documentation.
     pub(crate) phase: QString,
+    /// Whether the fingerprint reader runs for the shown request, as last answered.
+    pub(crate) fingerprint: bool,
+    /// Whether the shown request takes a PIN, as last answered.
+    pub(crate) pin: bool,
     /// The number of the shown request, which every answer names.
     request: Option<u64>,
 }
@@ -53,6 +60,18 @@ pub(crate) async fn waiting(connection: &Connection) -> Result<(u64, String), St
         .await
         .map_err(|e| error_name(&e))?;
     reply.body().deserialize().map_err(|e| error_name(&e))
+}
+
+/// Whether a touch and whether a PIN can answer request `request` now. A question the Agent refuses
+/// offers neither (`an_agent_that_refuses_the_question_offers_nothing`), and a method this window
+/// does not know is left out.
+pub(crate) async fn methods(connection: &Connection, request: u64) -> (bool, bool) {
+    let named: Vec<String> = match call(connection, "GetPasskeyMethods", &(request,)).await {
+        Ok(reply) => reply.body().deserialize().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let has = |method: AuthMethod| named.iter().any(|name| name == method.as_wire());
+    (has(AuthMethod::Fingerprint), has(AuthMethod::Pin))
 }
 
 /// Tells the Agent that the person refused request `request`.
@@ -111,6 +130,23 @@ impl PasskeyRequest {
                 object.as_mut().rust_mut().get_mut().request = request;
                 object.as_mut().set_website(QString::from(&website));
                 object.as_mut().set_phase(QString::from(phase));
+            });
+        });
+    }
+
+    /// Asks which methods can answer the shown request now, for `fingerprint` and `pin`.
+    pub fn ask_methods(self: Pin<&mut Self>) {
+        let Some(request) = self.rust().request else {
+            return;
+        };
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let (fingerprint, pin) =
+                on_system_bus(async |connection| Ok(methods(connection, request).await))
+                    .unwrap_or_default();
+            let _ = qt.queue(move |mut object| {
+                object.as_mut().set_fingerprint(fingerprint);
+                object.as_mut().set_pin(pin);
             });
         });
     }
