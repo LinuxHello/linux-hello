@@ -11,6 +11,11 @@
 Description=Linux Hello prompt for user %i
 Documentation=https://github.com/LinuxHello/linux-hello
 CollectMode=inactive-or-failed
+# The window belongs to the person's session: the unit does not start without one, and stops with
+# it. BindsTo= would instead create a runtime directory for a person who has no session (spike 0616).
+Requisite=user-runtime-dir@%i.service
+PartOf=user-runtime-dir@%i.service
+After=user-runtime-dir@%i.service
 
 [Service]
 Type=simple
@@ -18,6 +23,10 @@ ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-prompt (enforce)" /sys/kernel/sec
 ExecStart=/usr/libexec/linuxhello/linuxhello-prompt
 AppArmorProfile=linuxhello-prompt
 User=%i
+# A system unit inherits nothing from the desktop session. Without these two Qt tries X11 and ends.
+# WAYLAND_DISPLAY stays unset, so the Wayland library uses wayland-0 in that directory (spike 0616).
+Environment=XDG_RUNTIME_DIR=/run/user/%i
+Environment=QT_QPA_PLATFORM=wayland
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes
@@ -56,5 +65,6 @@ LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-# A call outside the filter fails instead of killing the window; no real window has run here yet.
+# A call outside the filter fails instead of killing the window. A stand-in window has run under
+# these settings (spike 0616); the program itself has not.
 SystemCallErrorNumber=EPERM
