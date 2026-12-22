@@ -1,5 +1,8 @@
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 use std::time::Instant;
+
+use linuxhello_dbus::{AuthMethod, PromptReason};
 
 use super::*;
 use crate::methods::pin::VerifyError;
@@ -414,4 +417,184 @@ fn a_pin_announced_for_a_users_own_prompt_never_reaches_a_passkey_request() {
     cancel.fire();
     assert!(asked.join().unwrap().is_err());
     assert_eq!(s.asked(), 0);
+}
+
+/// What the scripted reader has seen, shared by every scan of a rig.
+#[derive(Default)]
+struct Reader {
+    /// How the next scans end; with none left a scan runs until it is cancelled.
+    ends: Mutex<Vec<MethodEnd>>,
+    /// How many scans have started.
+    scans: AtomicU64,
+    /// Whether a scan holds the reader now.
+    held: AtomicBool,
+    /// Whether two scans ever held it at once.
+    shared: AtomicBool,
+}
+
+impl Reader {
+    fn scans(&self) -> u64 {
+        self.scans.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `scans` scans have started.
+    fn wait_for_scans(&self, scans: u64) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.scans() < scans {
+            assert!(Instant::now() < until, "the reader never started");
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// One scan on the scripted reader.
+struct Scan(Arc<Reader>);
+
+impl Method for Scan {
+    fn kind(&self) -> AuthMethod {
+        AuthMethod::Fingerprint
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn run(&mut self, cancel: &Stop) -> MethodEnd {
+        if self.0.held.swap(true, Ordering::SeqCst) {
+            self.0.shared.store(true, Ordering::SeqCst);
+        }
+        self.0.scans.fetch_add(1, Ordering::SeqCst);
+        let end = self.0.ends.lock().unwrap().pop();
+        let end = end.unwrap_or_else(|| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Giving the reader back takes a moment.
+            std::thread::sleep(Duration::from_millis(50));
+            MethodEnd::Cancelled
+        });
+        self.0.held.store(false, Ordering::SeqCst);
+        end
+    }
+}
+
+/// A rig that takes PINs and runs a reader whose scans end as `ends` says.
+fn sensor_rig(allowed: bool, opens: bool, ends: &[MethodEnd]) -> (PinRig, Arc<Reader>) {
+    let mut s = pin_rig(false, |_| {});
+    let reader = Arc::new(Reader::default());
+    *reader.ends.lock().unwrap() = ends.iter().rev().copied().collect();
+    let scans = Arc::clone(&reader);
+    let sensor = SensorCheck::new(
+        Arc::new(move |_| allowed),
+        Arc::new(move |_| opens),
+        Arc::new(move |_| Some(Box::new(Scan(Arc::clone(&scans))) as Box<dyn Method>)),
+    );
+    let presence = Arc::into_inner(std::mem::replace(
+        &mut s.rig.presence,
+        Rig::new(true).presence,
+    ));
+    s.rig.presence = Arc::new(presence.expect("the only holder").with_sensor(sensor));
+    (s, reader)
+}
+
+/// The PIN answers `waiting`, which so still waited.
+fn the_pin_still_answers(s: &PinRig, waiting: &Waiting, asked: Asked) {
+    assert!(s.send(waiting.request, b"1234"));
+    assert!(matches!(asked.join().unwrap(), Ok(Gesture::Pin(_))));
+}
+
+#[test]
+fn a_fingerprint_match_answers_the_waiting_request() {
+    // The second touch is the right one.
+    let missed = MethodEnd::Failure(PromptReason::NotRecognised);
+    let (s, reader) = sensor_rig(true, true, &[missed, MethodEnd::Success]);
+    let (presence, cancel) = (Arc::clone(&s.rig.presence), Cancel::default());
+    let token = cancel.clone();
+    let asked = std::thread::spawn(move || presence.ask(1000, "example.org", &token));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !asked.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Ends a request that no match has answered, so that the test fails and does not hang.
+    cancel.fire();
+    assert!(matches!(asked.join().unwrap(), Ok(Gesture::Match)));
+    assert_eq!(reader.scans(), 2);
+    assert_eq!(s.asked(), 0, "no PIN was needed");
+    assert_eq!(s.rig.calls(), [("start", 1000), ("stop", 1000)]);
+}
+
+#[test]
+fn the_reader_stays_off_while_a_match_would_open_nothing() {
+    let (s, reader) = sensor_rig(true, false, &[MethodEnd::Success]);
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    // Long enough for a scan that starts by mistake to answer.
+    std::thread::sleep(Duration::from_millis(100));
+    the_pin_still_answers(&s, &waiting, asked);
+    assert_eq!(reader.scans(), 0);
+}
+
+#[test]
+fn the_reader_stays_off_when_the_policy_forbids_it() {
+    let (s, reader) = sensor_rig(false, true, &[MethodEnd::Success]);
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    std::thread::sleep(Duration::from_millis(100));
+    the_pin_still_answers(&s, &waiting, asked);
+    assert_eq!(reader.scans(), 0);
+}
+
+#[test]
+fn a_finger_that_does_not_match_leaves_the_request_waiting() {
+    let missed = MethodEnd::Failure(PromptReason::NotRecognised);
+    let (s, reader) = sensor_rig(true, true, &[missed, missed, missed, MethodEnd::Success]);
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    reader.wait_for_scans(3);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reader.scans(), 3, "three touches are all a request gets");
+    the_pin_still_answers(&s, &waiting, asked);
+}
+
+#[test]
+fn a_reader_in_use_leaves_the_pin() {
+    let (s, reader) = sensor_rig(true, true, &[MethodEnd::Unavailable, MethodEnd::Success]);
+    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+    reader.wait_for_scans(1);
+    std::thread::sleep(Duration::from_millis(100));
+    the_pin_still_answers(&s, &waiting, asked);
+    assert_eq!(reader.scans(), 1, "the reader is not asked for again");
+}
+
+#[test]
+fn the_reader_is_given_back_when_the_request_ends() {
+    // By a cancel, by the person's refusal and by the PIN.
+    for end in 0..3 {
+        let (s, reader) = sensor_rig(true, true, &[]);
+        let cancel = Cancel::default();
+        let (waiting, asked) = s.rig.ask(1000, "example.org", &cancel);
+        reader.wait_for_scans(1);
+        assert!(reader.held.load(Ordering::SeqCst));
+        match end {
+            0 => cancel.fire(),
+            1 => {
+                let refused = Err(NoGesture::Refused);
+                s.rig.desk.answer(1000, waiting.request, refused).unwrap();
+            }
+            _ => assert!(s.send(waiting.request, b"1234")),
+        }
+        let _ = asked.join().unwrap();
+        assert!(!reader.held.load(Ordering::SeqCst), "end {end}");
+    }
+}
+
+#[test]
+fn a_newer_request_waits_until_the_reader_is_free() {
+    let (s, reader) = sensor_rig(true, true, &[]);
+    let (_, old) = s.rig.ask(1000, "old.example", &Cancel::default());
+    reader.wait_for_scans(1);
+    let cancel = Cancel::default();
+    let (_, new) = s.rig.ask(1000, "new.example", &cancel);
+    assert!(matches!(old.join().unwrap(), Err(NoGesture::Cancelled)));
+    reader.wait_for_scans(2);
+    assert!(!reader.shared.load(Ordering::SeqCst), "one scan at a time");
+    cancel.fire();
+    assert!(new.join().unwrap().is_err());
 }

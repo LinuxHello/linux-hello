@@ -68,6 +68,7 @@ pub const CAPABILITIES: &[&str] = &[
     "EnrolFace",
     "EnrolFingerprint",
     "EnrolProgress",
+    "ExpectPasskeyPin",
     "ExpectPin",
     "GetCapabilities",
     "GetEffectivePolicy",
