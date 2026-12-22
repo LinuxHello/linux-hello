@@ -445,11 +445,14 @@ struct SoftKeys {
     /// Dropped to stop the provider's thread.
     _stop: mpsc::Sender<()>,
     dir: tempfile::TempDir,
+    /// The Agent's TPM key; with it an enrolment makes an unlock window too.
+    agent: Option<Arc<AgentKey>>,
 }
 
 impl SoftKeys {
-    /// Starts the provider and enrols user 1000 with `pin`. `None` without `swtpm`.
-    fn start(pin: &[u8]) -> Option<Self> {
+    /// Starts the provider and enrols user 1000 with `pin`, with an unlock window if `window` says
+    /// so. `None` without `swtpm`.
+    fn start(pin: &[u8], window: bool) -> Option<Self> {
         use linuxhello_tpm_provider::server::Server;
         use linuxhello_tpm_provider::testing::SoftTpm;
         use std::os::unix::fs::PermissionsExt;
@@ -469,7 +472,19 @@ impl SoftKeys {
                 let _ = server.serve_one();
             }
         });
-        let started = Self { _stop: stop, dir };
+        let agent = window.then(|| {
+            let store = crate::agentkey::AgentKeyStore::new(dir.path().join("agent.toml"), me());
+            let client = TpmClient::new(&socket);
+            let (key, _) = store
+                .load_or_make(|auth| client.make_agent_key(auth))
+                .unwrap();
+            Arc::new(key)
+        });
+        let started = Self {
+            _stop: stop,
+            dir,
+            agent,
+        };
         started.verifier().enrol(1000, pin).unwrap();
         Some(started)
     }
@@ -479,12 +494,23 @@ impl SoftKeys {
     }
 
     fn verifier(&self) -> crate::methods::pin::tpm::TpmVerifier {
-        crate::methods::pin::tpm::TpmVerifier::new(self.store(), self.dir.path().join("tpm.sock"))
-            .with_params(crate::pinkdf::Params::MINIMUM)
+        let verifier = crate::methods::pin::tpm::TpmVerifier::new(
+            self.store(),
+            self.dir.path().join("tpm.sock"),
+        )
+        .with_params(crate::pinkdf::Params::MINIMUM);
+        match &self.agent {
+            Some(agent) => verifier.with_agent_key(Arc::clone(agent)),
+            None => verifier,
+        }
     }
 
     fn keys(&self) -> TpmKeys {
-        TpmKeys::new(self.store(), self.dir.path().join("tpm.sock"))
+        let keys = TpmKeys::new(self.store(), self.dir.path().join("tpm.sock"));
+        match &self.agent {
+            Some(agent) => keys.with_agent_key(Arc::clone(agent)),
+            None => keys,
+        }
     }
 
     /// The root key's authorisation from `pin`, stretched as the record says.
@@ -525,7 +551,7 @@ impl Presence for EntersPin {
 
 #[test]
 fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
-    let Some(soft) = SoftKeys::start(b"1234") else {
+    let Some(soft) = SoftKeys::start(b"1234", false) else {
         return;
     };
     let keys = soft.keys();
@@ -558,9 +584,22 @@ fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
 
 #[test]
 fn an_id_is_still_recognised_after_a_pin_change_and_not_after_a_reset() {
-    let Some(soft) = SoftKeys::start(b"1234") else {
+    // Enrolled with the PIN only, and with an unlock window, whose PIN change is another request to
+    // the provider.
+    std::thread::scope(|scope| {
+        for window in [false, true] {
+            scope.spawn(move || an_id_after_a_pin_change_and_a_reset(window));
+        }
+    });
+}
+
+/// The body of the test above, for one way of enrolling.
+fn an_id_after_a_pin_change_and_a_reset(window: bool) {
+    let Some(soft) = SoftKeys::start(b"1234", window) else {
         return;
     };
+    let record = soft.store().load(1000).unwrap().unwrap();
+    assert_eq!(record.unlock.is_some(), window);
     let (status, fields) = soft.answer(b"1234", Command::MakeCredential, &creation(true));
     assert_eq!(status, ctap_status::OK);
     let id = created_id(&bytes(&fields, "auth_data"));
