@@ -92,9 +92,10 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
   dbus receive bus=system path=/org/freedesktop/login1/session/*
        interface=org.freedesktop.DBus.Properties member=PropertiesChanged
        peer=(label=unconfined),
-  # The manager's own property changes reach the Agent too, because its match rules take every
-  # signal under logind's path. It never acts on them: refuse them without a line in the log (#619).
-  deny dbus receive bus=system path=/org/freedesktop/login1
+  # The property changes of the manager, the users and the seats reach the Agent too, because its
+  # match rules take every signal under logind's path. It never acts on them: refuse them without a
+  # line in the log (#619, #665).
+  deny dbus receive bus=system path=/org/freedesktop/login1{,/user/*,/seat/*}
        interface=org.freedesktop.DBus.Properties member=PropertiesChanged
        peer=(label=unconfined),
   # The virtual key (ADR-0025, decision 3; #533): the Agent keeps a user's virtual key only while
@@ -139,10 +140,11 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
 
   # The prompt window (ADR-0034, point 2): the Agent asks systemd to start and stop its unit. A
   # profile cannot name the unit; the polkit rule 51-linuxhello-prompt.rules allows this account
-  # linuxhello-prompt@<uid>.service of a person's uid and nothing else. The Agent also asks which
+  # linuxhello-prompt@<uid>.service of a person's uid and nothing else. GetUnit only reads: a window
+  # that has ended without an answer refuses its request (#668). The Agent also asks which
   # unit a caller's process is in, because its sandbox hides that process (amendment of 2026-12-22).
   dbus send bus=system path=/org/freedesktop/systemd1
-       interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD}
+       interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnit,GetUnitByPID,GetUnitByPIDFD}
        peer=(name=org.freedesktop.systemd1),
 
   # State: root-key blobs and prompt data.

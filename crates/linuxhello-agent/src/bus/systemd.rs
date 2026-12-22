@@ -15,7 +15,7 @@
 //!
 //! A successful answer means that systemd accepted the job, not that the window is up.
 //! [`SystemdWindow`] and [`window_check`] join this to the waiting requests and to the window's calls
-//! (#639). The Agent's `main` uses neither until the Prompt UI exists (#175).
+//! (#639), and the Agent's `main` uses both (#649).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
@@ -39,6 +39,9 @@ const FIRST_PERSON_UID: u32 = 1000;
 /// How long the bus and systemd may take to say who a caller is, before it is refused, and to accept
 /// the start or the stop of a window.
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// systemd's error for a unit it does not know.
+const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
 
 /// Why the unit was not started or stopped.
 #[derive(Debug)]
@@ -67,12 +70,29 @@ pub async fn stop_prompt(connection: &Connection, uid: u32) -> Result<(), Prompt
     ask(connection, "StopUnit", uid).await
 }
 
+/// Whether systemd says that it knows no prompt unit of `uid`. It forgets the unit when the window
+/// ends (`CollectMode=` in the unit), so after an accepted start this means that the window has
+/// ended. Any other error, and no answer, is `false`: nobody knows then
+/// (`only_a_unit_systemd_does_not_know_counts_as_ended`).
+pub async fn prompt_ended(connection: &Connection, uid: u32) -> bool {
+    let unit = unit_name(uid);
+    matches!(
+        manager(connection, "GetUnit", &(unit.as_str(),)).await,
+        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == NO_SUCH_UNIT
+    )
+}
+
+/// The name of the prompt unit of `uid`.
+fn unit_name(uid: u32) -> String {
+    format!("linuxhello-prompt@{uid}.service")
+}
+
 /// One call of systemd's manager about the prompt unit of `uid`.
 async fn ask(connection: &Connection, member: &str, uid: u32) -> Result<(), PromptUnitError> {
     if uid < FIRST_PERSON_UID {
         return Err(PromptUnitError::NotAPerson);
     }
-    let unit = format!("linuxhello-prompt@{uid}.service");
+    let unit = unit_name(uid);
     let reply = manager(connection, member, &(unit.as_str(), "replace"))
         .await
         .map_err(PromptUnitError::Systemd)?;
@@ -111,6 +131,11 @@ impl WindowUnit for SystemdWindow {
             // The request has ended, so the window gets no answer any more, but it may still show.
             eprintln!("linuxhello-agent: systemd did not accept the stop of a prompt window");
         }
+    }
+
+    fn ended(&self, uid: u32) -> bool {
+        let asked = async { Some(prompt_ended(&self.connection, uid).await) };
+        futures_lite::future::block_on(within_limit(asked)).unwrap_or(false)
     }
 }
 

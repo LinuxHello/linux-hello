@@ -1,7 +1,7 @@
 # The Prompt UI, the window that asks one person to confirm a passkey (ADR-0034, point 2; #610).
 # Install as /usr/lib/systemd/system/linuxhello-prompt@.service. The instance name is the user's uid.
-# Only the Agent starts and stops it (polkit rule 51-linuxhello-prompt.rules). The program
-# linuxhello-prompt and its AppArmor profile are not built yet (#175), so nothing starts it today.
+# Only the Agent starts and stops it (polkit rule 51-linuxhello-prompt.rules), once for each passkey
+# request that needs an answer.
 #
 # It is a system unit, although it runs as the person it asks, so that no program of that person can
 # move into it; the Agent asks systemd which unit a caller is in, and so tells its own window apart
@@ -66,6 +66,6 @@ LockPersonality=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
-# A call outside the filter fails instead of killing the window. A stand-in window has run under
-# these settings (spike 0616); the program itself has not.
+# A call outside the filter fails instead of killing the window. The program has run under these
+# settings and its profile in the test VM (Ubuntu 26.04, #648).
 SystemCallErrorNumber=EPERM

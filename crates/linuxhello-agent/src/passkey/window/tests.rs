@@ -12,6 +12,7 @@ use crate::pinlock::store::PinLockFile;
 /// A unit that records its calls.
 struct FakeUnit {
     starts: bool,
+    ended: AtomicBool,
     calls: Mutex<Vec<(&'static str, u32)>>,
 }
 
@@ -23,6 +24,10 @@ impl WindowUnit for FakeUnit {
 
     fn stop(&self, uid: u32) {
         self.calls.lock().unwrap().push(("stop", uid));
+    }
+
+    fn ended(&self, _uid: u32) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 }
 
@@ -40,6 +45,7 @@ impl Rig {
         let desk = Arc::new(Desk::default());
         let unit = Arc::new(FakeUnit {
             starts,
+            ended: AtomicBool::new(false),
             calls: Mutex::default(),
         });
         let presence = Arc::new(WindowPresence::new(
@@ -103,9 +109,35 @@ fn the_persons_refusal_ends_the_request_without_a_gesture() {
 }
 
 #[test]
+fn a_window_that_ends_without_an_answer_refuses_the_request() {
+    let rig = Rig::new(true);
+    let (_, asked) = rig.ask(1000, "example.org", &Cancel::default());
+    rig.unit.ended.store(true, Ordering::SeqCst);
+    // Far below the 120 seconds that a request without an answer may take.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !asked.is_finished() {
+        assert!(Instant::now() < until, "the request still waits");
+        std::thread::sleep(CANCEL_POLL);
+    }
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    assert!(rig.desk.waiting_uids().is_empty());
+}
+
+#[test]
+fn an_answer_that_came_before_the_window_ended_counts() {
+    let rig = Rig::new(true);
+    let (waiting, asked) = rig.ask(1000, "example.org", &Cancel::default());
+    rig.desk
+        .answer(1000, waiting.request, Ok(Gesture::Match))
+        .unwrap();
+    rig.unit.ended.store(true, Ordering::SeqCst);
+    assert!(matches!(asked.join().unwrap(), Ok(Gesture::Match)));
+}
+
+#[test]
 fn a_second_gesture_for_one_request_is_refused() {
     let desk = Desk::default();
-    let (request, receiver) = desk.put(1000, "example.org");
+    let (request, receiver) = desk.put(1000, "example.org", true);
     desk.answer(1000, request, Err(NoGesture::Refused)).unwrap();
     // The first answer has not been read yet, and still it is the only one.
     assert_eq!(
@@ -146,8 +178,8 @@ fn a_gesture_for_an_ended_request_is_refused() {
 #[test]
 fn a_gesture_for_another_users_request_is_refused() {
     let desk = Desk::default();
-    let (first, _first) = desk.put(1000, "example.org");
-    let (second, _second) = desk.put(1001, "example.org");
+    let (first, _first) = desk.put(1000, "example.org", true);
+    let (second, _second) = desk.put(1001, "example.org", true);
     assert_ne!(first, second);
     for (uid, request) in [(1000, second), (1001, first), (1002, first)] {
         assert_eq!(
@@ -597,4 +629,27 @@ fn a_newer_request_waits_until_the_reader_is_free() {
     assert!(!reader.shared.load(Ordering::SeqCst), "one scan at a time");
     cancel.fire();
     assert!(new.join().unwrap().is_err());
+}
+
+#[test]
+fn the_policy_of_the_session_decides_whether_a_fingerprint_may_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let may_answer = |admin: &str, user: &str| {
+        let (admin_dir, user_file) = (dir.path().join("policy.d"), dir.path().join("user.toml"));
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::write(admin_dir.join("10-admin.toml"), admin).unwrap();
+        std::fs::write(&user_file, user).unwrap();
+        let me = rustix::process::getuid().as_raw();
+        fingerprint_may_answer(&crate::policy::load::load(&admin_dir, &user_file, me))
+    };
+    let pin_only = "[context.session]\nmethods = [\"pin\"]\n";
+    assert!(may_answer("", ""));
+    assert!(!may_answer(pin_only, ""));
+    assert!(!may_answer("", pin_only));
+    assert!(!may_answer("[methods]\nbiometrics_allowed = false\n", ""));
+    // The rule of another context says nothing about a passkey.
+    assert!(may_answer("[context.sudo]\nmethods = [\"pin\"]\n", ""));
+    // A layer that does not parse leaves only the PIN.
+    assert!(!may_answer("", "not a policy"));
+    assert!(!may_answer("not a policy", ""));
 }

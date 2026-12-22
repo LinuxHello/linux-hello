@@ -16,7 +16,7 @@ AgentLink { id: link; Component.onCompleted: watch() }
 AuthPrompt { agentState: JSON.parse(link.stateJson) }
 ```
 
-It gives QML three objects. `AgentLink` has three calls and two properties:
+It gives QML four objects. `AgentLink` has three calls and two properties:
 
 | | What it does |
 | :-- | :-- |
@@ -38,6 +38,18 @@ It listens on a thread of its own and reads only signals whose sender is the Age
 | `setPin(newPin)`, `changePin(currentPin, newPin)` | Sets or changes the PIN as `linuxhello-ctl pin` does: the PIN goes over the Agent's PIN socket, never as a D-Bus message (ADR-0021), and is wiped from Linux Hello's own memory after it is sent |
 | `pinResult` | How the last PIN change ended: `running`, `success`, or why not |
 | `error` | The name of the last error the Agent gave, such as `Denied` or `InvalidPolicy` |
+
+`PasskeyRequest` is for the prompt window, the small window that asks a person to confirm a *passkey*, the key with which they sign in to a website instead of a password. The Agent starts that window when a website asks for a passkey, and it answers these calls only to the window it started ([ADR-0034](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0034-prompt-ui-program.md)). The object is built and tested with a fake Agent. The window that uses it is in [`../linuxhello-prompt/`](../linuxhello-prompt/), and the Agent starts it for each request.
+
+| | What it does |
+| :-- | :-- |
+| `load()` | Asks the Agent which request waits, and sets `website` to the site's name as the Agent gives it, such as `bank.example` |
+| `askMethods()` | Asks the Agent what can answer the request at this moment. `fingerprint` is then true only while the fingerprint reader runs for it, and `pin` when the request takes a PIN, so the window does not ask for a touch that nothing reads |
+| `refuse()` | Tells the Agent that the person refused the request that is shown |
+| `sendPin(pin)` | Tells the Agent that a PIN follows for the request that is shown, and then sends it on the Agent's PIN socket, never as a D-Bus message ([ADR-0021](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0021-pin-transport.md)) |
+| `phase` | How far the request is: empty, `waiting`, `sending`, `sent`, `refused`, or `failed` when nothing waits or the Agent did not take the answer |
+
+`sent` does not mean that the PIN was right. The window decides nothing: the Agent has the TPM check the PIN, and it closes the window when the request ends. Each answer names the request that was shown, so a late answer never reaches the next one.
 
 `Greetd` runs one sign-in through greetd for the greeter, following greetd's protocol ([greetd-ipc(7)](https://man.archlinux.org/man/greetd-ipc.7.en)): greetd passes on each of PAM's questions and lines with its kind, and the greeter answers.
 

@@ -6,7 +6,9 @@
 //! [`Desk`]), and the presence check [`WindowPresence`] ties the two together: the window is started
 //! for the request, the request takes one gesture, and the window is stopped when the request ends,
 //! however it ends (`one_request_starts_the_window_takes_one_gesture_and_stops_it`,
-//! `a_cancelled_request_stops_the_window_and_takes_no_gesture`).
+//! `a_cancelled_request_stops_the_window_and_takes_no_gesture`). A window that ends without an
+//! answer, for example in a crash, refuses the request
+//! (`a_window_that_ends_without_an_answer_refuses_the_request`).
 //!
 //! Every request gets a number of its own, and a gesture names that number. A gesture that comes
 //! twice, late, or for another user is refused (`a_second_gesture_for_one_request_is_refused`,
@@ -28,15 +30,15 @@
 //!
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
-//! window reads its request, refuses it and announces a PIN over the bus (`GetPasskeyRequest`,
-//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` uses none of this until the
-//! window exists (#175); until then it keeps `NoPrompt`.
+//! window reads its request and the methods that can answer it, refuses it and announces a PIN over
+//! the bus (`GetPasskeyRequest`, `GetPasskeyMethods`,
+//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` puts the parts together (#649).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use linuxhello_dbus::PromptId;
 use zeroize::Zeroizing;
@@ -48,12 +50,16 @@ use crate::methods::pin::{PinInbox, PinVerifier};
 use crate::orchestrator::{Cancel as Stop, Method, MethodEnd};
 use crate::pinlock::service::PinLockService;
 use crate::pinsocket::PinTarget;
+use crate::policy::Policy;
 
 #[cfg(test)]
 mod tests;
 
 /// How often a waiting request looks at its cancel token.
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// How often a waiting request asks whether its window still runs.
+const WINDOW_LOOK: Duration = Duration::from_secs(1);
 
 /// How many touches that do not match a request allows; after them only the PIN is left.
 const MAX_SCANS: u32 = 3;
@@ -69,6 +75,12 @@ pub trait WindowUnit: Send + Sync {
 
     /// Asks to end the window of `uid`. A window that is not there is not an error.
     fn stop(&self, uid: u32);
+
+    /// Whether the window of `uid`, whose start was accepted, has ended. `true` only when that is
+    /// certain; a unit that cannot tell says `false`, and the request then ends at its time limit.
+    fn ended(&self, _uid: u32) -> bool {
+        false
+    }
 }
 
 /// What the window of a waiting request shows.
@@ -78,6 +90,10 @@ pub struct Waiting {
     pub request: u64,
     /// The website, as the request names it.
     pub rp_id: String,
+    /// Whether the request takes a PIN.
+    pub takes_pin: bool,
+    /// Whether the fingerprint reader runs for the request now.
+    pub scanning: bool,
 }
 
 /// One waiting request and the way to its answer.
@@ -145,13 +161,30 @@ impl Desk {
             .map_err(|_| ApiError::Denied)
     }
 
+    /// Notes whether the reader runs for request `request` of `uid`; nothing when that request does
+    /// not wait any more.
+    fn set_scanning(&self, uid: u32, request: u64, scanning: bool) {
+        if let Some(entry) = self.lock().get_mut(&uid) {
+            if entry.waiting.request == request {
+                entry.waiting.scanning = scanning;
+            }
+        }
+    }
+
     /// Puts a request of `uid` for `rp_id` on the desk, in place of an older one, whose wait ends.
-    fn put(&self, uid: u32, rp_id: &str) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
+    fn put(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        takes_pin: bool,
+    ) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
         let request = self.next.fetch_add(1, Ordering::SeqCst);
         let (answer, receiver) = channel();
         let waiting = Waiting {
             request,
             rp_id: rp_id.to_string(),
+            takes_pin,
+            scanning: false,
         };
         self.lock().insert(uid, Entry { waiting, answer });
         (request, receiver)
@@ -235,6 +268,15 @@ impl PinCheck {
     }
 }
 
+/// Whether `policy` lets a fingerprint answer a passkey request: its context `session` lists the
+/// method. A policy that could not be read allows the PIN alone
+/// (`the_policy_of_the_session_decides_whether_a_fingerprint_may_answer`).
+#[must_use]
+pub fn fingerprint_may_answer(policy: &Policy) -> bool {
+    let rule = policy.methods_for("session");
+    rule.methods.iter().any(|method| method == "fingerprint")
+}
+
 /// Answers a question about a user.
 pub type Ask = Arc<dyn Fn(u32) -> bool + Send + Sync>;
 
@@ -275,7 +317,8 @@ impl SensorCheck {
         std::thread::spawn(move || {
             // Dropped when the thread ends, also by a panic.
             let _over = over;
-            if check.scan(uid, &flag) {
+            let running = |running| desk.set_scanning(uid, request, running);
+            if check.scan(uid, &flag, &running) {
                 // Refused when the request has ended meanwhile.
                 let _ = desk.answer(uid, request, Ok(Gesture::Match));
             }
@@ -284,8 +327,8 @@ impl SensorCheck {
     }
 
     /// Whether a finger of `uid` matched before `stop` was set. The reader is free again when this
-    /// returns.
-    fn scan(&self, uid: u32, stop: &Stop) -> bool {
+    /// returns. `running` hears when the reader starts and when it has stopped.
+    fn scan(&self, uid: u32, stop: &Stop, running: &dyn Fn(bool)) -> bool {
         if !(self.allowed)(uid) {
             return false;
         }
@@ -306,6 +349,14 @@ impl SensorCheck {
         let Some(mut method) = (self.scanner)(uid) else {
             return false;
         };
+        running(true);
+        let _stopped = Stopped(running);
+        Self::touches(&mut *method, stop)
+    }
+
+    /// Scans until a finger matches, for at most [`MAX_SCANS`] touches that do not. A reader that
+    /// cannot be used ends it.
+    fn touches(method: &mut dyn Method, stop: &Stop) -> bool {
         for _ in 0..MAX_SCANS {
             if stop.is_cancelled() {
                 return false;
@@ -319,6 +370,15 @@ impl SensorCheck {
             }
         }
         false
+    }
+}
+
+/// Says that the reader has stopped when it is dropped, also when the scan panics.
+struct Stopped<'a>(&'a dyn Fn(bool));
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        (self.0)(false);
     }
 }
 
@@ -412,7 +472,7 @@ impl Presence for WindowPresence {
             if cancel.is_fired() {
                 return Err(NoGesture::Cancelled);
             }
-            let (request, receiver) = self.desk.put(uid, rp_id);
+            let (request, receiver) = self.desk.put(uid, rp_id, self.pin.is_some());
             seat.request = Some(request);
             // Before the window starts, so that no PIN it sends can come too early.
             let pins = self
@@ -429,6 +489,7 @@ impl Presence for WindowPresence {
             .sensor
             .as_ref()
             .map(|sensor| sensor.start(&self.desk, uid, request));
+        let mut looked = Instant::now();
         loop {
             let answer = receiver.recv_timeout(CANCEL_POLL);
             // First, so that a gesture that comes together with the cancel is not used.
@@ -444,6 +505,13 @@ impl Presence for WindowPresence {
                         // Through the desk, so that a refusal or a cancel that came while the TPM
                         // was asked wins over the PIN.
                         let _ = self.desk.answer(uid, request, check.judge(uid, &pin));
+                    } else if looked.elapsed() >= WINDOW_LOOK {
+                        if self.unit.ended(uid) {
+                            // Through the desk as well: an answer that came before this one counts
+                            // (`an_answer_that_came_before_the_window_ended_counts`).
+                            let _ = self.desk.answer(uid, request, Err(NoGesture::Refused));
+                        }
+                        looked = Instant::now();
                     }
                 }
                 // A newer request took the place.

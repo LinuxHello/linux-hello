@@ -5,8 +5,8 @@
 # forbids it.
 #  1. Every crate root under crates/ outside the PAM module sets #![forbid(unsafe_code)], but for the
 #     face helper's library, which sets #![deny(unsafe_code)] (its program forbids it); the Agent
-#     Link, which is outside the main workspace, sets #![deny(unsafe_code)] at its root, and the
-#     greeter program beside it #![forbid(unsafe_code)].
+#     Link, which is outside the main workspace, sets #![deny(unsafe_code)] at its root, and every
+#     other crate root under plasma/, such as the greeter and the prompt, #![forbid(unsafe_code)].
 #  2. Outside the files listed in scripts/ci/unsafe-allowlist.txt, no Rust file under crates/ or
 #     plasma/ contains an `unsafe` block, function, impl, trait or extern block, or names
 #     `unsafe_code` in any way but forbid or deny: so `#[expect(unsafe_code)]`, a `cfg_attr` and an
@@ -19,7 +19,6 @@ cd "${UNSAFE_POLICY_ROOT:-$(dirname "$0")/../..}"
 [[ -f Cargo.toml ]] || { echo "::error::run from the repository"; exit 1; }
 EXEMPT=(crates/pam-linuxhello plasma/linuxhello-plasma crates/linuxhello-face-helper)
 AGENT_LINK_ROOT=plasma/linuxhello-plasma/src/lib.rs
-GREETER_ROOT=plasma/linuxhello-greeter/src/main.rs
 FACE_HELPER_LIB=crates/linuxhello-face-helper/src/lib.rs
 FACE_HELPER_MAIN=crates/linuxhello-face-helper/src/main.rs
 ALLOWLIST=scripts/ci/unsafe-allowlist.txt
@@ -36,8 +35,13 @@ for dir in crates/*/; do
   done
 done
 
+# Every other root under plasma/, found by itself, so that a new program there cannot be forgotten.
+for root in plasma/*/src/lib.rs plasma/*/src/main.rs; do
+  [[ -f "$root" && "$root" != "$AGENT_LINK_ROOT" ]] || continue
+  grep -q '^#!\[forbid(unsafe_code)\]' "$root" || err "$root does not set #![forbid(unsafe_code)]"
+done
+
 [[ -f "$AGENT_LINK_ROOT" ]] && { grep -q '^#!\[deny(unsafe_code)\]' "$AGENT_LINK_ROOT" || err "$AGENT_LINK_ROOT does not set #![deny(unsafe_code)]"; }
-[[ -f "$GREETER_ROOT" ]] && { grep -q '^#!\[forbid(unsafe_code)\]' "$GREETER_ROOT" || err "$GREETER_ROOT does not set #![forbid(unsafe_code)]"; }
 [[ -f "$FACE_HELPER_LIB" ]] && { grep -q '^#!\[deny(unsafe_code)\]' "$FACE_HELPER_LIB" || err "$FACE_HELPER_LIB does not set #![deny(unsafe_code)]"; }
 [[ -f "$FACE_HELPER_MAIN" ]] && { grep -q '^#!\[forbid(unsafe_code)\]' "$FACE_HELPER_MAIN" || err "$FACE_HELPER_MAIN does not set #![forbid(unsafe_code)]"; }
 

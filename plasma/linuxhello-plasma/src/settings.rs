@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 use crate::bridge::qobject::AgentSettings;
 
 /// The Agent's PIN socket (the same path as the Agent's and `linuxhello-ctl`'s).
-const PIN_SOCKET: &str = "/run/linuxhello/pin.sock";
+pub(crate) const PIN_SOCKET: &str = "/run/linuxhello/pin.sock";
 
 /// The reply byte of the PIN socket for an accepted PIN.
 const REPLY_ACCEPTED: u8 = 0;
@@ -133,7 +133,11 @@ pub(crate) fn error_name(error: &zbus::Error) -> String {
 }
 
 /// Calls `member` of the Agent with `body`.
-async fn call<B>(connection: &Connection, member: &str, body: &B) -> zbus::Result<Message>
+pub(crate) async fn call<B>(
+    connection: &Connection,
+    member: &str,
+    body: &B,
+) -> zbus::Result<Message>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
@@ -250,7 +254,7 @@ pub(crate) async fn write_policy_flow(
 }
 
 /// Sends one PIN on the PIN socket: two bytes of length, the PIN, and the Agent's reply byte.
-fn send_pin(socket: &Path, pin: &[u8]) -> Result<bool, String> {
+pub(crate) fn send_pin(socket: &Path, pin: &[u8]) -> Result<bool, String> {
     let length = u16::try_from(pin.len()).map_err(|_| "TooLong".to_string())?;
     let mut stream = UnixStream::connect(socket).map_err(|_| "Unavailable".to_string())?;
     stream

@@ -1,12 +1,13 @@
-//! The cxx-qt bridge declarations of the `AgentLink`, `AgentSettings` and `Greetd` QML objects, and nothing else. cxx-qt's macro
+//! The cxx-qt bridge declarations of the `AgentLink`, `AgentSettings`, `PasskeyRequest` and `Greetd` QML objects, and nothing else. cxx-qt's macro
 //! expands it into `unsafe` glue between Rust and C++ inside this crate, so this is the one module
 //! of the crate allowed `unsafe` code (ADR-0028; listed in `scripts/ci/unsafe-allowlist.txt`).
-//! The Rust behind the objects is in `link` and `greeter`, under `deny(unsafe_code)`.
+//! The Rust behind the objects is in `link`, `settings`, `passkey` and `greeter`, under `deny(unsafe_code)`.
 #![allow(unsafe_code)]
 
 // cxx-qt wants the Rust type directly beside the bridge (`super::T`); it is defined in `link`.
 pub use crate::greeter::GreetdRust;
 pub use crate::link::AgentLinkRust;
+pub use crate::passkey::PasskeyRequestRust;
 pub use crate::settings::AgentSettingsRust;
 
 /// The QML side of the Agent Link and of the greeter's link to greetd.
@@ -91,6 +92,31 @@ pub mod qobject {
     }
 
     impl cxx_qt::Threading for AgentSettings {}
+
+    #[auto_cxx_name]
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qproperty(QString, website)]
+        #[qproperty(QString, phase)]
+        #[qproperty(bool, fingerprint)]
+        #[qproperty(bool, pin)]
+        type PasskeyRequest = super::PasskeyRequestRust;
+
+        #[qinvokable]
+        fn load(self: Pin<&mut PasskeyRequest>);
+
+        #[qinvokable]
+        fn ask_methods(self: Pin<&mut PasskeyRequest>);
+
+        #[qinvokable]
+        fn refuse(self: Pin<&mut PasskeyRequest>);
+
+        #[qinvokable]
+        fn send_pin(self: Pin<&mut PasskeyRequest>, pin: &QString);
+    }
+
+    impl cxx_qt::Threading for PasskeyRequest {}
 
     #[auto_cxx_name]
     extern "RustQt" {
