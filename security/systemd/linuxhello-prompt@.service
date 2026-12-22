@@ -1,0 +1,60 @@
+# The Prompt UI, the window that asks one person to confirm a passkey (ADR-0034, point 2; #610).
+# Install as /usr/lib/systemd/system/linuxhello-prompt@.service. The instance name is the user's uid.
+# Only the Agent starts and stops it (polkit rule 51-linuxhello-prompt.rules). The program
+# linuxhello-prompt and its AppArmor profile are not built yet (#175), so nothing starts it today.
+#
+# It is a system unit, although it runs as the person it asks, so that no program of that person can
+# move into its control group; the Agent tells its own window apart by that group (spike 0177).
+# Fails closed: the unit does not start unless the AppArmor profile is loaded in enforce mode
+# (AGENTS.md invariant 3).
+[Unit]
+Description=Linux Hello prompt for user %i
+Documentation=https://github.com/LinuxHello/linux-hello
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-prompt (enforce)" /sys/kernel/security/apparmor/profiles'
+ExecStart=/usr/libexec/linuxhello/linuxhello-prompt
+AppArmorProfile=linuxhello-prompt
+User=%i
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# A window shows the relying party and may take a PIN: nothing of it goes to swap or a core file.
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=256
+LimitCORE=0
+UMask=0077
+
+DevicePolicy=closed
+ProtectSystem=strict
+# The window reaches the compositor through the person's runtime directory, /run/user/%i, which
+# ProtectHome= would hide, so the home directories are hidden by name instead.
+InaccessiblePaths=-/home -/root -/var/lib/linuxhello -/run/linuxhello-tpm -/etc/linuxhello
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# No RemoveIPC=: the unit runs as the person, and it would delete that person's IPC objects.
+PrivateIPC=yes
+KeyringMode=private
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# No MemoryDenyWriteExecute=: QML compiles to machine code at run time.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# A call outside the filter fails instead of killing the window; no real window has run here yet.
+SystemCallErrorNumber=EPERM
