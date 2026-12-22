@@ -50,7 +50,11 @@ fn the_window_says_and_does_what_the_request_allows() {
         .expect("qmltestrunner starts");
     let said = String::from_utf8_lossy(&ran.stdout) + String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}");
-    assert!(!said.contains("QWARN"), "{said}");
+    // Without a screen Qt cannot pass a window's smallest size on, and says so; nothing else.
+    let warned = said
+        .lines()
+        .any(|line| line.contains("QWARN") && !line.contains("propagateSizeHints()"));
+    assert!(!warned, "{said}");
     assert!(said.contains(" 0 failed, 0 skipped"), "{said}");
 }
 

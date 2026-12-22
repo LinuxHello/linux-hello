@@ -107,6 +107,34 @@ TestCase {
         }
     }
 
+    function test_the_window_opens_only_when_it_knows_the_website() {
+        // The compositor keeps the size a window opens with. One that opened before the Agent had
+        // answered cut off a long name in the test VM.
+        var component = Qt.createComponent("../qml/Main.qml");
+        var window = createTemporaryObject(component, test, { quit: function () {} });
+        var prompt = findChild(window, "prompt");
+        verify(window.visible);
+        prompt.request.phase = "";
+        verify(!window.visible);
+        prompt.request.website = "bank.example." + "a".repeat(253 - 26) + ".evil.example";
+        prompt.request.phase = "waiting";
+        verify(window.visible);
+        verify(window.height >= prompt.implicitHeight);
+    }
+
+    function test_the_window_needs_no_more_room_once_it_is_open() {
+        var prompt = show({});
+        // Qt lays a column out anew just before it draws, so each step waits for that.
+        wait(50);
+        var room = prompt.implicitHeight;
+        verify(room > 100);
+        for (var change of [["pin", true], ["fingerprint", true], ["phase", "sent"]]) {
+            prompt.request[change[0]] = change[1];
+            wait(50);
+            compare(prompt.implicitHeight, room, change[0]);
+        }
+    }
+
     function test_the_real_window_loads_its_request_and_closing_it_refuses() {
         var component = Qt.createComponent("../qml/Main.qml");
         compare(component.status, Component.Ready, component.errorString());

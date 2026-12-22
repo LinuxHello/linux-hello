@@ -108,6 +108,10 @@ Rectangle {
         }
         Row {
             spacing: 6
+            // The room is there before the field is, so the window does not grow once it is open. A
+            // Column leaves out an item without a width.
+            width: parent.width
+            height: field.implicitHeight
             TextField {
                 id: field
                 objectName: "field"
