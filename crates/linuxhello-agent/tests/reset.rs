@@ -8,16 +8,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use common::{call, connect, my_uid, next_within, pid, run, signals, Daemon};
+use linuxhello_agent::agentkey::AgentKeyStore;
 use linuxhello_agent::bus::polkit::Polkit;
 use linuxhello_agent::bus::{serve_with_extras, Extras, PinChange};
 use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::pin::enrol::PinEnrolment;
-use linuxhello_agent::methods::pin::tpm::EnrolError;
-use linuxhello_agent::methods::pin::PinInbox;
+use linuxhello_agent::methods::pin::tpm::{EnrolError, TpmVerifier};
+use linuxhello_agent::methods::pin::{PinInbox, PinVerifier};
+use linuxhello_agent::pinkdf::Params;
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
+use linuxhello_agent::pinrecord::PinRecordStore;
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::Config;
+use linuxhello_tpm_provider::client::TpmClient;
+use linuxhello_tpm_provider::server::Server;
+use linuxhello_tpm_provider::testing::SoftTpm;
 use zbus::connection::Builder;
 use zbus::interface;
 use zbus::OwnedVariant;
@@ -113,6 +119,17 @@ struct World {
 }
 
 async fn agent_with(says: Option<Says>) -> World {
+    let records = Arc::new(Records::default());
+    records.0.lock().unwrap().insert(my_uid());
+    agent_over(says, Arc::clone(&records) as Arc<dyn PinEnrolment>, records).await
+}
+
+/// As [`agent_with`], with the PIN kept by `enrolment`; `records` is what the world shows.
+async fn agent_over(
+    says: Option<Says>,
+    enrolment: Arc<dyn PinEnrolment>,
+    records: Arc<Records>,
+) -> World {
     let daemon = Daemon::start();
     let dir = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
@@ -144,8 +161,6 @@ async fn agent_with(says: Option<Says>) -> World {
             max_lockout_secs: 86_400,
         },
     ));
-    let records = Arc::new(Records::default());
-    records.0.lock().unwrap().insert(my_uid());
     let index = Arc::new(CredentialIndex::new(dir.path().join("users"), my_uid()));
     for uid in [my_uid(), OTHER_UID] {
         store_index(&index, uid);
@@ -158,7 +173,7 @@ async fn agent_with(says: Option<Says>) -> World {
             pin_lock: Some(lock),
             pin_change: Some(PinChange {
                 inbox: Arc::new(PinInbox::default()),
-                enrolment: Arc::clone(&records) as Arc<dyn PinEnrolment>,
+                enrolment,
             }),
             polkit: Some(Polkit::on_bus(daemon.address.clone())),
             credential_index: Some(Arc::clone(&index)),
@@ -279,4 +294,76 @@ fn a_reset_that_cannot_delete_the_passkeys_fails_and_keeps_the_pin() {
         assert_eq!(reset(&client).await.0, "success");
         assert!(!path.exists() && !world.records.has_pin(my_uid()));
     });
+}
+
+/// P-17: the account password never unlocks a key. It reaches Linux Hello in two ways. Typed where
+/// the PIN belongs it is a wrong PIN. Typed into polkit's dialog it allows a reset, which deletes
+/// the PIN record and opens nothing: even a copy of the record made before the reset stays shut to a
+/// match. On a software TPM, with the account password different from the PIN.
+#[test]
+fn account_password_never_unlocks_a_key() {
+    const PIN: &[u8] = b"2468";
+    const ACCOUNT_PASSWORD: &[u8] = b"correct horse battery staple";
+    let Some(soft) = SoftTpm::start() else { return };
+    let dir = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let socket = dir.path().join("tpm.sock");
+    let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata("/proc/self").unwrap());
+    let mut server = Server::bind(&socket, my_uid(), my_uid(), gid, soft.open()).unwrap();
+    std::thread::spawn(move || while server.serve_one().is_ok() {});
+
+    let client = TpmClient::new(&socket);
+    let (agent, _) = AgentKeyStore::new(dir.path().join("agent-key.toml"), my_uid())
+        .load_or_make(|auth| client.make_agent_key(auth))
+        .unwrap();
+    let agent = Arc::new(agent);
+    let store = || PinRecordStore::new(dir.path().join("users"), my_uid());
+    let verifier = TpmVerifier::new(store(), &socket)
+        .with_params(Params::MINIMUM)
+        .with_agent_key(Arc::clone(&agent));
+    verifier.enrol(my_uid(), PIN).unwrap();
+    let copy = store().load(my_uid()).unwrap().unwrap();
+    let unlock = copy.unlock.expect("an unlock index").unlock;
+    let match_opens = || {
+        client
+            .open_by_match(
+                copy.blobs.clone(),
+                unlock.clone(),
+                agent.blobs.clone(),
+                agent.password(),
+            )
+            .unwrap()
+    };
+    // The session locks: the Agent closes the window. The PIN opens it, so what follows can fail.
+    let lock = || {
+        client
+            .close_window(
+                copy.blobs.clone(),
+                unlock.clone(),
+                agent.blobs.clone(),
+                agent.password(),
+            )
+            .unwrap();
+        assert!(!match_opens(), "the window is closed");
+    };
+    lock();
+    assert_eq!(verifier.verify_and_open(my_uid(), PIN, true), Ok(true));
+    assert!(match_opens());
+    lock();
+
+    let typed = verifier.verify_and_open(my_uid(), ACCOUNT_PASSWORD, true);
+    assert_eq!(typed, Ok(false), "a wrong PIN");
+    assert!(!match_opens());
+
+    let verifier = Arc::new(verifier);
+    run(async {
+        let enrolment = Arc::clone(&verifier) as Arc<dyn PinEnrolment>;
+        let world = agent_over(Some(Says::Yes), enrolment, Arc::default()).await;
+        let bus = connect(&world.daemon).await;
+        assert_eq!(reset(&bus).await.0, "success");
+    });
+    assert!(!verifier.has_pin(my_uid()), "the reset deleted the record");
+    assert!(!match_opens(), "the reset opened the window");
 }
