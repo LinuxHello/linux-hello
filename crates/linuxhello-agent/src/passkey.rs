@@ -15,6 +15,11 @@
 //!    `a_handle_of_another_rp_is_dropped_before_the_prompt`). A sign-in with no allow list asks
 //!    for a resident passkey: the candidates are the index's records for the relying party,
 //!    newest first (`an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature`).
+//!    A creation names the IDs the user already has there (the exclude list). A resident one that
+//!    the index holds for this relying party ends the creation without a key, but only after the
+//!    gesture, so nobody learns without one that the ID is known
+//!    (`an_excluded_resident_passkey_is_refused_only_after_the_gesture`). A self-contained ID may
+//!    belong to another computer of the user, so it stops nothing (#631).
 //! 3. **One gesture.** The back end says that the request waits for the user, then asks the
 //!    [`Presence`] check for one gesture (`waiting_is_called_before_the_presence_check`). No
 //!    gesture, no key call (`signature_without_a_sensor_gesture_is_refused_when_policy_requires_it`).
@@ -89,6 +94,8 @@ pub const NOT_ALLOWED: u8 = 0x30;
 /// CTAP2 status: the authenticator does not support a requested option (here `rk` without an
 /// index).
 pub const UNSUPPORTED_OPTION: u8 = 0x2B;
+/// CTAP2 status: the user already has a passkey the website listed as excluded.
+pub const CREDENTIAL_EXCLUDED: u8 = 0x19;
 /// CTAP2 status: the authenticator has no room for another resident credential.
 pub const KEY_STORE_FULL: u8 = 0x28;
 /// CTAP2 status: another error.
@@ -333,6 +340,8 @@ struct Request {
     uv: bool,
     /// The allow list of a sign-in.
     allow_list: Vec<Vec<u8>>,
+    /// The exclude list of a creation.
+    exclude_list: Vec<Vec<u8>>,
     /// The algorithms a creation offers.
     algorithms: Vec<i64>,
     /// Whether a creation asks for a resident passkey.
@@ -362,6 +371,7 @@ impl Request {
             up: field(params, "up").unwrap_or(true),
             uv: field(params, "uv").unwrap_or(false),
             allow_list: field(params, "allow_list").unwrap_or_default(),
+            exclude_list: field(params, "exclude_list").unwrap_or_default(),
             algorithms: field(params, "algorithms").unwrap_or_default(),
             rk: field(params, "rk").unwrap_or(false),
             user_id: field(params, "user_id").unwrap_or_default(),
@@ -455,6 +465,28 @@ impl PasskeyBackend {
         Ok(found)
     }
 
+    /// Whether the exclude list of a creation names a resident passkey the index holds for this
+    /// relying party. An index that cannot be trusted gives `Err`.
+    fn excluded(
+        &self,
+        uid: u32,
+        request: &Request,
+        rp_hash: &[u8; 32],
+    ) -> Result<bool, IndexError> {
+        let Some(index) = &self.index else {
+            return Ok(false);
+        };
+        for id in &request.exclude_list {
+            if index
+                .by_id(uid, id)?
+                .is_some_and(|record| &record.rp_id_hash == rp_hash)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Answers a silent probe: whether a candidate of its allow list is known, without a prompt
     /// and without the key.
     fn silent_probe(&self, uid: u32, request: &Request, rp_hash: &[u8; 32]) -> Answer {
@@ -490,6 +522,7 @@ impl PasskeyBackend {
         cancel: &Cancel,
         waiting: &dyn Fn(),
     ) -> Answer {
+        let mut excluded = false;
         // 2. The candidates, before any prompt.
         let candidates = match command {
             Command::GetAssertion => match self.candidates(uid, request, &rp_hash) {
@@ -511,6 +544,10 @@ impl PasskeyBackend {
                         Some(_) => {}
                     }
                 }
+                excluded = match self.excluded(uid, request, &rp_hash) {
+                    Ok(excluded) => excluded,
+                    Err(_) => return status(ERR_OTHER),
+                };
                 Vec::new()
             }
         };
@@ -521,6 +558,9 @@ impl PasskeyBackend {
             Err(NoGesture::Refused) => return status(OPERATION_DENIED),
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
         };
+        if excluded {
+            return status(CREDENTIAL_EXCLUDED);
+        }
         // 5. `Gesture` has only verifying gestures, so `UV` follows the request.
         let flags = if request.uv {
             FLAG_UP | FLAG_UV

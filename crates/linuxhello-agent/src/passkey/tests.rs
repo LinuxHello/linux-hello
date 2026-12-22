@@ -829,3 +829,62 @@ fn selection_probes_are_refused_without_a_prompt_or_a_key_call() {
         }
     }
 }
+
+/// A creation whose website lists `exclude` as passkeys the user already has.
+fn creation_excluding(exclude: Vec<Vec<u8>>) -> Fields {
+    let mut params = creation(true);
+    params.insert("exclude_list".into(), variant(exclude));
+    params
+}
+
+#[test]
+fn an_excluded_resident_passkey_is_refused_only_after_the_gesture() {
+    let dir = tempfile::tempdir().unwrap();
+    let known = creation_excluding(vec![vec![9; 32], resident_id(&[5; 16])]);
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    let (status, fields) = run(&s, Command::MakeCredential, &known);
+    assert_eq!(status, CREDENTIAL_EXCLUDED);
+    assert!(fields.is_empty());
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1, "after the gesture");
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0, "no key is made");
+
+    // Without a gesture a known ID and an unknown one get the same answer.
+    let (s, _) = setup_with_index(
+        FakePresence::new(Err(NoGesture::Refused)),
+        FakeKeys::default(),
+        &dir,
+    );
+    let unknown = creation_excluding(vec![resident_id(&[6; 16])]);
+    for params in [known, unknown] {
+        let (status, _) = run(&s, Command::MakeCredential, &params);
+        assert_eq!(status, OPERATION_DENIED);
+    }
+}
+
+#[test]
+fn an_excluded_id_of_another_rp_does_not_stop_a_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("example.com", 1, 7, 10)).unwrap();
+    // A resident passkey of another website, an unknown handle, and a self-contained ID, which may
+    // belong to another computer of the user.
+    let params = creation_excluding(vec![resident_id(&[7; 16]), resident_id(&[8; 16]), id(2)]);
+    let (status, _) = run(&s, Command::MakeCredential, &params);
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 1);
+}
+
+#[test]
+fn an_exclude_list_with_an_untrusted_index_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), FakeKeys::default(), &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    std::fs::set_permissions(index.path(1000), std::fs::Permissions::from_mode(0o620)).unwrap();
+    let params = creation_excluding(vec![resident_id(&[5; 16])]);
+    let (status, _) = run(&s, Command::MakeCredential, &params);
+    assert_eq!(status, ERR_OTHER);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 0);
+    assert_eq!(*s.keys.makes.lock().unwrap(), 0);
+}
