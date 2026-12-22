@@ -792,6 +792,15 @@ fn the_policy_readers_answer_over_the_bus() {
 
         // An Agent without a way to read PIN records says so with the closed error, and the
         // method is on the bus with its name.
+        // Likewise the list of websites with a passkey, from an Agent that keeps no list.
+        let error = call(&client, "ListPasskeyWebsites", &())
+            .await
+            .expect_err("no list of passkeys here");
+        assert!(
+            format!("{error:?}").contains("io.github.LinuxHello.Error.Unavailable"),
+            "{error:?}"
+        );
+
         let error = call(&client, "GetPinState", &())
             .await
             .expect_err("no PIN records here");

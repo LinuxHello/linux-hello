@@ -16,6 +16,7 @@ use std::sync::Arc;
 use linuxhello_dbus::{AuthMethod, PromptId, PromptReason, PromptResult, PromptState, SIGNALS};
 
 use crate::audit::{Action, Audit, Event};
+use crate::credindex::CredentialIndex;
 use crate::methods::pin::KeyProbe;
 use crate::orchestrator::Cancel;
 use crate::pinlock::service::{wall_clock_seconds, LockStatus, PinLockService};
@@ -1289,6 +1290,30 @@ impl Api {
                 PinRecordState::Set(changed_at) => Ok((true, changed_at)),
                 PinRecordState::Damaged => Err(ApiError::Damaged),
             }
+        });
+        self.audited(&caller, result)
+    }
+
+    /// The websites (relying party ids) for which the caller has a passkey in the TPM that `index`
+    /// records, sorted, each once and by name alone. Only ever the caller's own: there is no
+    /// argument (`the_passkey_websites_are_only_the_callers_own`, ADR-0027, amendment of
+    /// 2026-12-22). A passkey the website did not ask to be remembered leaves no record, so it is
+    /// not in the list.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Denied`] without a caller uid; [`ApiError::Unavailable`] when the Agent keeps no
+    /// index; [`ApiError::Damaged`] for an index that cannot be trusted, never an empty list.
+    pub fn list_passkey_websites(
+        &self,
+        caller: Caller,
+        index: Option<&CredentialIndex>,
+    ) -> Result<Vec<String>, ApiError> {
+        let result = caller.uid.ok_or(ApiError::Denied).and_then(|uid| {
+            index
+                .ok_or(ApiError::Unavailable)?
+                .tpm_rp_ids(uid)
+                .map_err(|_| ApiError::Damaged)
         });
         self.audited(&caller, result)
     }
@@ -2796,6 +2821,90 @@ mod tests {
             peer: None,
         };
         assert_eq!(api.get_status_details(anonymous), Err(ApiError::Denied));
+    }
+
+    /// An index in which user 1000 has two passkeys at one website and one at another, and user
+    /// 1001 one at a third.
+    fn passkey_index(tmp: &TempDir) -> CredentialIndex {
+        use linuxhello_tpm_provider::wire::Blobs;
+        let index = CredentialIndex::new(tmp.path(), rustix::process::getuid().as_raw());
+        let blobs = Blobs {
+            public: vec![1; 20],
+            private: vec![2; 30],
+        };
+        for (uid, handle, rp) in [
+            (1000, 1, "shop.example"),
+            (1000, 2, "bank.example"),
+            (1000, 3, "shop.example"),
+            (1001, 4, "other.example"),
+        ] {
+            let record = crate::credindex::Record {
+                handle: [handle; 16],
+                rp_id: rp.into(),
+                rp_id_hash: crate::webauthn::rp_id_hash(rp),
+                user_id: vec![handle; 8],
+                user_name: Some("anna@mail.example".into()),
+                user_display_name: Some("Anna".into()),
+                provider: "tpm".into(),
+                created_at: 1,
+                site_key: blobs.clone(),
+                key: blobs.clone(),
+            };
+            index.put(uid, record).expect("stored");
+        }
+        index
+    }
+
+    #[test]
+    fn each_passkey_website_is_named_once_without_the_account() {
+        let tmp = TempDir::new().unwrap();
+        let index = passkey_index(&tmp);
+        let api = Api::new(Config::new(vec![]));
+        assert_eq!(
+            api.list_passkey_websites(status_caller(1000), Some(&index)),
+            Ok(vec!["bank.example".to_string(), "shop.example".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_passkey_websites_are_only_the_callers_own() {
+        let tmp = TempDir::new().unwrap();
+        let index = passkey_index(&tmp);
+        let api = Api::new(Config::new(vec![]));
+        let of = |caller| api.list_passkey_websites(caller, Some(&index));
+        assert_eq!(
+            of(status_caller(1001)),
+            Ok(vec!["other.example".to_string()])
+        );
+        // Root and a user without passkeys get their own answer, which is empty.
+        assert_eq!(of(status_caller(0)), Ok(vec![]));
+        assert_eq!(of(status_caller(1002)), Ok(vec![]));
+        let nobody = Caller {
+            uid: None,
+            ..status_caller(1000)
+        };
+        assert_eq!(of(nobody), Err(ApiError::Denied));
+    }
+
+    #[test]
+    fn a_passkey_list_that_cannot_be_trusted_is_damaged_never_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let index = passkey_index(&tmp);
+        let api = Api::new(Config::new(vec![]));
+        // One that others can write, and one that does not parse.
+        std::fs::set_permissions(index.path(1000), std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::write(index.path(1001), "not a list").unwrap();
+        for uid in [1000, 1001] {
+            assert_eq!(
+                api.list_passkey_websites(status_caller(uid), Some(&index)),
+                Err(ApiError::Damaged)
+            );
+        }
+        assert_eq!(
+            api.list_passkey_websites(status_caller(1000), None),
+            Err(ApiError::Unavailable)
+        );
     }
 
     /// A probe with a record for user 1000 set at day 3, none for 1001, a damaged one for 1002.

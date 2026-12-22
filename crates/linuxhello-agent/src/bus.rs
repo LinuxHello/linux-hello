@@ -1722,6 +1722,19 @@ impl AgentService {
         self.api().get_pin_state(caller).map_err(to_bus)
     }
 
+    /// Returns the websites for which the caller has a passkey in the TPM that the Agent keeps a
+    /// record of: names only, and only ever the caller's own (ADR-0027, amendment of 2026-12-22).
+    async fn list_passkey_websites(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Vec<String>, AgentError> {
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        self.api()
+            .list_passkey_websites(caller, self.credential_index.as_deref())
+            .map_err(to_bus)
+    }
+
     /// Returns the conditions that affect the caller, each as code, severity and sentence.
     async fn get_status(
         &self,
