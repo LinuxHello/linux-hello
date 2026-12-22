@@ -16,7 +16,7 @@ Every commit you make must be signed off (`git commit -s`), certifying the [DCO]
 
 - `unsafe` is forbidden in every crate except the PAM module, the Agent Link (the Rust side of the Plasma screens) and the face helper, where it is denied except in one small, audited module each, listed in `scripts/ci/unsafe-allowlist.txt` (checked by the `unsafe-policy` CI job; AGENTS.md invariant 4).
 - Every item is documented, private ones included, and every crate root and top-level module names its C4 element from `architecture/workspace.dsl`, the C4 model in the [`LinuxHello/linux-hello-architecture`](https://github.com/LinuxHello/linux-hello-architecture) submodule (clone with `--recurse-submodules`) ([AGENTS.md](AGENTS.md#code-documentation), [ADR-0008](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0008-code-documentation-mapped-to-c4.md)). `make docs` checks it.
-- A security property change needs a test whose name states the property, e.g. `caller_from_other_origin_is_refused`.
+- A security property change needs a test whose name states the property, e.g. `caller_without_peer_credentials_is_refused`.
 - New dependencies must pass `cargo-deny` (licences and advisories).
 - Changes to an upstream project go upstream first.
 

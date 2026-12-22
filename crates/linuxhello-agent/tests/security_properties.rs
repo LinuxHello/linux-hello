@@ -11,13 +11,6 @@ use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::{Config, Error, Peer, StateStore, Update};
 use linuxhello_dbus::{PromptId, PromptState};
 
-/// P-01: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder, blocked: no part of Linux Hello is told a verified origin; whether the property stays is the maintainer's decision (threat model, open question 4)"]
-fn caller_from_other_origin_is_refused() {
-    unimplemented!("P-01: write this test when it is unblocked");
-}
-
 /// P-02: see `docs/security/properties.md`. Request-layer level; reading the credentials from
 /// the bus is the D-Bus layer's job, which passes `Caller { uid: None, peer: None }` when it cannot.
 #[test]

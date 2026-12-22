@@ -423,10 +423,13 @@ fn agent_profile_talks_to_fprintd_and_polkit_and_to_no_other_service() {
                     && rule.contains("member=CheckAuthorization"))
                 || rule.contains("peer=(name=org.freedesktop.login1)")
                 || rule.contains("peer=(name=io.github.LinuxHello.Ctap1)")
-                // The prompt's unit (ADR-0034): start and stop, no other call to systemd.
+                // The prompt's unit (ADR-0034): start it, stop it, and ask which unit a caller is
+                // in; no other call to systemd.
                 || (rule.contains("peer=(name=org.freedesktop.systemd1)")
                     && rule.contains("interface=org.freedesktop.systemd1.Manager ")
-                    && rule.contains("member={StartUnit,StopUnit} ")),
+                    && rule.contains(
+                        "member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD} "
+                    )),
             "a send rule with another peer: {rule}"
         );
     }

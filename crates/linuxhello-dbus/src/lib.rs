@@ -79,6 +79,7 @@ pub const CAPABILITIES: &[&str] = &[
     "GetUserPolicy",
     "HasFace",
     "ListFingerprints",
+    "ListPasskeyWebsites",
     "MethodEnded",
     "PromptStarted",
     "Reset",

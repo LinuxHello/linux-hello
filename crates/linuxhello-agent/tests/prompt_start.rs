@@ -121,7 +121,7 @@ fn a_systemd_that_refuses_is_reported_as_a_failure() {
 }
 
 #[test]
-fn the_agent_profile_allows_starting_and_stopping_units_and_no_other_call_to_systemd() {
+fn the_agent_profile_allows_the_prompts_calls_to_systemd_and_no_other() {
     let profile = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../security/apparmor/linuxhello-agent"
@@ -134,7 +134,7 @@ fn the_agent_profile_allows_starting_and_stopping_units_and_no_other_call_to_sys
         .collect();
     let text = rules.join(" ");
     let wanted = "dbus send bus=system path=/org/freedesktop/systemd1 \
-                  interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit} \
+                  interface=org.freedesktop.systemd1.Manager member={StartUnit,StopUnit,GetUnitByPID,GetUnitByPIDFD} \
                   peer=(name=org.freedesktop.systemd1),";
     let normal = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(normal.contains(wanted), "{normal}");
