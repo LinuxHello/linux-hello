@@ -15,7 +15,7 @@
 //!
 //! A successful answer means that systemd accepted the job, not that the window is up.
 //! [`SystemdWindow`] and [`window_check`] join this to the waiting requests and to the window's calls
-//! (#639). The Agent's `main` uses neither until the Prompt UI exists (#175).
+//! (#639), and the Agent's `main` uses both (#649).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 

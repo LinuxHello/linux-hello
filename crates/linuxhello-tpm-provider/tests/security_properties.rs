@@ -44,7 +44,7 @@ fn signs(
 
 /// P-03: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: no presence prompt is connected to the passkey back end yet (#175)"]
+#[ignore = "placeholder: no test drives the whole path from a browser request to the signature (#175)"]
 fn credential_for_another_relying_party_is_never_returned() {
     unimplemented!("P-03: write this test when it is unblocked");
 }
@@ -371,7 +371,7 @@ fn a_private_area_in_the_clear_is_recognised() {
 
 /// P-11: see `docs/security/properties.md`.
 #[test]
-#[ignore = "placeholder, blocked: no presence prompt is connected to the passkey back end yet (#175)"]
+#[ignore = "placeholder: no test drives the whole path from a browser request to the signature (#175)"]
 fn signature_without_user_presence_is_refused() {
     unimplemented!("P-11: write this test when it is unblocked");
 }

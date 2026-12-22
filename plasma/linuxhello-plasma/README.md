@@ -39,7 +39,7 @@ It listens on a thread of its own and reads only signals whose sender is the Age
 | `pinResult` | How the last PIN change ended: `running`, `success`, or why not |
 | `error` | The name of the last error the Agent gave, such as `Denied` or `InvalidPolicy` |
 
-`PasskeyRequest` is for the prompt window, the small window that asks a person to confirm a *passkey*, the key with which they sign in to a website instead of a password. The Agent starts that window when a website asks for a passkey, and it answers these calls only to the window it started ([ADR-0034](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0034-prompt-ui-program.md)). The object is built and tested with a fake Agent. The window that uses it is in [`../linuxhello-prompt/`](../linuxhello-prompt/); the Agent does not start it yet ([linux-hello#175](https://github.com/LinuxHello/linux-hello/issues/175)).
+`PasskeyRequest` is for the prompt window, the small window that asks a person to confirm a *passkey*, the key with which they sign in to a website instead of a password. The Agent starts that window when a website asks for a passkey, and it answers these calls only to the window it started ([ADR-0034](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0034-prompt-ui-program.md)). The object is built and tested with a fake Agent. The window that uses it is in [`../linuxhello-prompt/`](../linuxhello-prompt/), and the Agent starts it for each request.
 
 | | What it does |
 | :-- | :-- |

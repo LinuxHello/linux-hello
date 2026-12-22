@@ -23,7 +23,10 @@ use linuxhello_agent::bus::logind::{
     watch, watch_sessions, LogindFront, LogindProbe, LogindSessions,
 };
 use linuxhello_agent::bus::polkit::Polkit;
-use linuxhello_agent::bus::{bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange};
+use linuxhello_agent::bus::systemd::{window_check, SystemdWindow};
+use linuxhello_agent::bus::{
+    bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange, PromptWindow,
+};
 use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
@@ -33,7 +36,10 @@ use linuxhello_agent::methods::pin::{
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
-use linuxhello_agent::passkey::{NoPrompt, PasskeyBackend, Route, TpmKeys};
+use linuxhello_agent::passkey::window::{
+    fingerprint_may_answer, Desk, PinCheck, SensorCheck, WindowPresence,
+};
+use linuxhello_agent::passkey::{PasskeyBackend, Route, TpmKeys};
 use linuxhello_agent::pinlock::service::{wall_clock_seconds, Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::PinRecordStore;
@@ -47,6 +53,7 @@ use linuxhello_dbus::notify::{watchdog_interval, Notifier};
 use linuxhello_dbus::CTAP_ACCOUNT;
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
+use zbus::Connection;
 
 /// The root directory where user policy subdirectories are located.
 const USER_POLICY_ROOT: &str = "/var/lib/linuxhello/users";
@@ -92,6 +99,41 @@ fn methods_of(
         methods.push(Box::new(FingerprintMethod::new(name)));
     }
     methods
+}
+
+/// The presence check of the passkey requests (#649; ADR-0020, ADR-0034): each request on `desk`
+/// opens the prompt window of its user and takes one gesture, the PIN or a fingerprint. The PIN is
+/// taken from the same `inbox`, counted in the same `lock` and checked by the same `verifier` as
+/// for a sign-in. The reader runs only when the policy from `policies` allows a fingerprint and
+/// `keys` say that a match would open the root key.
+fn passkey_presence(
+    desk: Arc<Desk>,
+    window: SystemdWindow,
+    inbox: Arc<PinInbox>,
+    lock: Arc<PinLockService>,
+    verifier: Arc<dyn PinVerifier>,
+    policies: UserPolicyStore,
+    keys: Arc<TpmKeys>,
+) -> WindowPresence {
+    let has_pin = Arc::clone(&verifier);
+    WindowPresence::new(
+        desk,
+        Arc::new(window),
+        Arc::new(move |uid| has_pin.available(uid)),
+    )
+    .with_pin(PinCheck {
+        inbox,
+        lock,
+        verifier,
+        clock: wall_clock_seconds,
+    })
+    .with_sensor(SensorCheck::new(
+        Arc::new(move |uid| fingerprint_may_answer(&policies.policy_of(uid))),
+        Arc::new(move |uid| keys.match_opens(uid)),
+        Arc::new(|uid| {
+            account_name(uid).map(|name| Box::new(FingerprintMethod::new(name)) as Box<dyn Method>)
+        }),
+    ))
 }
 
 /// The account name of `uid` for the finger calls of the settings page, read from `/etc/passwd`
@@ -364,6 +406,20 @@ async fn run() -> zbus::Result<()> {
     let policies = store.clone();
     let policies_for_faces = store.clone();
     let policies_for_passkeys = store.clone();
+    let passkey_keys = Arc::new(passkey_keys);
+    // The requests that wait for the prompt window: the presence check puts them there, and the
+    // window's calls read them.
+    let desk = Arc::new(Desk::default());
+    // Its own connection, because the Agent's is made only once everything it serves exists.
+    let presence = passkey_presence(
+        Arc::clone(&desk),
+        SystemdWindow::new(Connection::system().await?),
+        Arc::clone(&inbox),
+        Arc::clone(&lock),
+        Arc::clone(&verifier),
+        store.clone(),
+        Arc::clone(&passkey_keys),
+    );
     let extras = Extras {
         audit: Some(Audit::journal()),
         pin_socket,
@@ -404,23 +460,25 @@ async fn run() -> zbus::Result<()> {
         // The CTAP2 members (ADR-0033, #558, #570): only the helper's account, only for a key the
         // virtual key manager holds; a removed key's request ends first. The back end serves
         // TPM passkeys routed by the user's policy (#587), resident ones kept in each user's
-        // Credential Index next to the PIN record (#588), behind `NoPrompt` until the confined
-        // prompt exists (#175, decision #590): every ceremony is refused for now.
+        // Credential Index next to the PIN record (#588). Each asks the person through the prompt
+        // window; one that systemd does not start refuses the request (#649).
         ctap_account: ctap_account(),
         key_holders: Some(Arc::new(key_holders)),
         ctap_backend: Some(Arc::new(
             PasskeyBackend::new(
-                Arc::new(passkey_keys),
-                Arc::new(NoPrompt),
+                passkey_keys,
+                Arc::new(presence),
                 Arc::new(move |uid, rp_id| Route::of(&policies_for_passkeys.policy_of(uid), rp_id)),
                 Arc::new(Audit::journal()),
             )
             .with_index(Arc::clone(&credential_index)),
         )),
         ctap_pending: Some(ctap_pending),
-        // No passkey request waits for a window until the window exists, so all of its calls are
-        // refused (#175).
-        prompt_window: None,
+        // Only the window that systemd runs for a waiting request may make these calls (P-75).
+        prompt_window: Some(PromptWindow {
+            desk,
+            check: window_check(),
+        }),
         credential_index: Some(credential_index),
     };
     let connection = serve_with_extras(

@@ -14,7 +14,7 @@
 //! (`the_prompt_refuses_every_argument`).
 //!
 //! What the window shows is in `qml/` (#653). Its profile is `security/apparmor/linuxhello-prompt`
-//! (#648). The Agent does not start the program yet (#649).
+//! (#648). The Agent starts the program for each passkey request (#649).
 //!
 //! C4 container: `plasma` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl)),
 //! component `promptUi`.

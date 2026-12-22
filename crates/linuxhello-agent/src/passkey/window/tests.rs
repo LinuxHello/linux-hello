@@ -598,3 +598,26 @@ fn a_newer_request_waits_until_the_reader_is_free() {
     cancel.fire();
     assert!(new.join().unwrap().is_err());
 }
+
+#[test]
+fn the_policy_of_the_session_decides_whether_a_fingerprint_may_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let may_answer = |admin: &str, user: &str| {
+        let (admin_dir, user_file) = (dir.path().join("policy.d"), dir.path().join("user.toml"));
+        std::fs::create_dir_all(&admin_dir).unwrap();
+        std::fs::write(admin_dir.join("10-admin.toml"), admin).unwrap();
+        std::fs::write(&user_file, user).unwrap();
+        let me = rustix::process::getuid().as_raw();
+        fingerprint_may_answer(&crate::policy::load::load(&admin_dir, &user_file, me))
+    };
+    let pin_only = "[context.session]\nmethods = [\"pin\"]\n";
+    assert!(may_answer("", ""));
+    assert!(!may_answer(pin_only, ""));
+    assert!(!may_answer("", pin_only));
+    assert!(!may_answer("[methods]\nbiometrics_allowed = false\n", ""));
+    // The rule of another context says nothing about a passkey.
+    assert!(may_answer("[context.sudo]\nmethods = [\"pin\"]\n", ""));
+    // A layer that does not parse leaves only the PIN.
+    assert!(!may_answer("", "not a policy"));
+    assert!(!may_answer("not a policy", ""));
+}

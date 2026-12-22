@@ -30,8 +30,7 @@
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
 //! window reads its request and the methods that can answer it, refuses it and announces a PIN over
 //! the bus (`GetPasskeyRequest`, `GetPasskeyMethods`,
-//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` uses none of this until the
-//! window exists (#175); until then it keeps `NoPrompt`.
+//! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` puts the parts together (#649).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +48,7 @@ use crate::methods::pin::{PinInbox, PinVerifier};
 use crate::orchestrator::{Cancel as Stop, Method, MethodEnd};
 use crate::pinlock::service::PinLockService;
 use crate::pinsocket::PinTarget;
+use crate::policy::Policy;
 
 #[cfg(test)]
 mod tests;
@@ -255,6 +255,15 @@ impl PinCheck {
             Err(_) => Err(NoGesture::Refused),
         }
     }
+}
+
+/// Whether `policy` lets a fingerprint answer a passkey request: its context `session` lists the
+/// method. A policy that could not be read allows the PIN alone
+/// (`the_policy_of_the_session_decides_whether_a_fingerprint_may_answer`).
+#[must_use]
+pub fn fingerprint_may_answer(policy: &Policy) -> bool {
+    let rule = policy.methods_for("session");
+    rule.methods.iter().any(|method| method == "fingerprint")
 }
 
 /// Answers a question about a user.
