@@ -84,7 +84,7 @@ mod tests {
         let mut waiting = BTreeSet::from([0, 999, 1000]);
         assert!(is_the_agents_prompt(LABEL, &own, 1000, &waiting));
 
-        for unit in [
+        for (case, unit) in [
             String::new(),
             "/".to_string(),
             "linuxhello-prompt@1000.service".to_string(),
@@ -95,10 +95,13 @@ mod tests {
             format!(" {own}"),
             unit_of(1001),
             unit_of(10000),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
                 !is_the_agents_prompt(LABEL, &unit, 1000, &waiting),
-                "unit {unit:?}"
+                "unit number {case} of the list"
             );
         }
 

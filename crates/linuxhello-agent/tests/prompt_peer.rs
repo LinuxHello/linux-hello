@@ -168,9 +168,14 @@ fn a_caller_with_a_missing_or_wrong_fact_is_refused() {
         .set_process_id(4321);
     let complain = by_number().set_linux_security_label(b"linuxhello-prompt (complain)".to_vec());
     let other_user = by_number().set_unix_user_id(1001);
-    for credentials in [no_uid, no_process, no_label, complain, other_user] {
-        let (peer, _) = ask(&credentials, own, own, &[1000, 1001]);
-        assert_eq!(peer, PromptPeer::Refused, "{credentials:?}");
+    let callers = [no_uid, no_process, no_label, complain, other_user];
+    for (case, credentials) in callers.iter().enumerate() {
+        let (peer, _) = ask(credentials, own, own, &[1000, 1001]);
+        assert_eq!(
+            peer,
+            PromptPeer::Refused,
+            "caller number {case} of the list"
+        );
     }
     // The right window, but no request is waiting for its user.
     let (peer, _) = ask(&by_number(), own, own, &[]);
