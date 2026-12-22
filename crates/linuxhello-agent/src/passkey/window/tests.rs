@@ -105,7 +105,7 @@ fn the_persons_refusal_ends_the_request_without_a_gesture() {
 #[test]
 fn a_second_gesture_for_one_request_is_refused() {
     let desk = Desk::default();
-    let (request, receiver) = desk.put(1000, "example.org");
+    let (request, receiver) = desk.put(1000, "example.org", true);
     desk.answer(1000, request, Err(NoGesture::Refused)).unwrap();
     // The first answer has not been read yet, and still it is the only one.
     assert_eq!(
@@ -146,8 +146,8 @@ fn a_gesture_for_an_ended_request_is_refused() {
 #[test]
 fn a_gesture_for_another_users_request_is_refused() {
     let desk = Desk::default();
-    let (first, _first) = desk.put(1000, "example.org");
-    let (second, _second) = desk.put(1001, "example.org");
+    let (first, _first) = desk.put(1000, "example.org", true);
+    let (second, _second) = desk.put(1001, "example.org", true);
     assert_ne!(first, second);
     for (uid, request) in [(1000, second), (1001, first), (1002, first)] {
         assert_eq!(
