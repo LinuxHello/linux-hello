@@ -120,7 +120,7 @@ Never propose or write anything that breaks these. If a task seems to need it, s
 ## How to work
 
 - **Spikes before code.** Milestone 0 answers the unverified assumptions in the [spikes](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/README.md). Do not write implementation that depends on an open spike; name the spike that blocks it.
-- **Security properties first.** Every security behaviour is a plain-language property in `docs/security/` with a test whose name states it, e.g. `caller_from_other_origin_is_refused`. Write the property and the failing test before the code.
+- **Security properties first.** Every security behaviour is a plain-language property in `docs/security/` with a test whose name states it, e.g. `caller_without_peer_credentials_is_refused`. Write the property and the failing test before the code.
 - **Small PRs, one container where possible.** Each PR states intent, affected containers, tests added, how to verify, and rollback.
 - **Document every item, and name its C4 element.** See [Code documentation](#code-documentation).
 - **Docs change with code.** A change inside a component updates its doc comments, and `docs/security/` or `policy-semantics.md` where they apply, in the same PR. A change to a container, component, interface or decision has a pull request in `LinuxHello/linux-hello-architecture` (the Arc42 notes, `workspace.dsl` or an ADR); it merges first, and the code PR bumps the `architecture` pin and links it. Flag drift when you see it.
