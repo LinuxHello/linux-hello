@@ -11,10 +11,12 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use crate::wire::{
-    decode_credential, decode_enrolled, decode_limits, decode_response, decode_signature,
-    encode_request, read_frame, write_frame, Auth, Blobs, MadeCredential, Request, TpmLimits,
-    Unlock, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_credential, decode_enrolled, decode_limits, decode_password, decode_response,
+    decode_signature, encode_request, read_frame, write_frame, Auth, Blobs, MadeCredential,
+    Password, Request, TpmLimits, Unlock, AUTH_BYTES, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a call to the provider may take: a TPM command takes a fraction of a second, and a
@@ -431,6 +433,62 @@ impl TpmClient {
         })
     }
 
+    /// Has the TPM seal `password`, the one of the person's passkey file, under the root key opened
+    /// with `pin` (#673), and returns the sealed copy. `Ok(None)` for a wrong PIN, which counts in the
+    /// TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout; [`ClientError::Failed`] otherwise.
+    pub fn seal_password(
+        &self,
+        root: Blobs,
+        unlock: Option<Unlock>,
+        pin: Auth,
+        password: Password,
+    ) -> Result<Option<Blobs>, ClientError> {
+        let answer = self.call(&Request::SealPassword {
+            root,
+            unlock,
+            pin,
+            password,
+        })?;
+        match (answer.status, answer.blobs) {
+            (STATUS_OK, Some(sealed)) => Ok(Some(sealed)),
+            (STATUS_WRONG, _) => Ok(None),
+            (STATUS_LOCKED, _) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
+    /// The password sealed in `sealed`, with the root key opened with `pin` (#673). `Ok(None)` for a
+    /// wrong PIN, which counts in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Locked`] in lockout; [`ClientError::Failed`] otherwise, a copy sealed under
+    /// another root key among them.
+    pub fn unseal_password(
+        &self,
+        root: Blobs,
+        unlock: Option<Unlock>,
+        pin: Auth,
+        sealed: Blobs,
+    ) -> Result<Option<Password>, ClientError> {
+        let request = Request::UnsealPassword {
+            root,
+            unlock,
+            pin,
+            sealed,
+        };
+        match decode_password(&self.exchange(&request)?) {
+            Some(Ok(password)) => Ok(Some(password)),
+            Some(Err(STATUS_WRONG)) => Ok(None),
+            Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
     /// The answer to a request that makes a passkey key.
     fn made(&self, request: &Request) -> Result<Option<MadeCredential>, ClientError> {
         match decode_credential(&self.exchange(request)?) {
@@ -482,7 +540,7 @@ impl TpmClient {
     }
 
     /// The body the provider answers to `request`, on a fresh connection.
-    fn exchange(&self, request: &Request) -> Result<Vec<u8>, ClientError> {
+    fn exchange(&self, request: &Request) -> Result<Zeroizing<Vec<u8>>, ClientError> {
         let body = encode_request(request).ok_or(ClientError::Failed)?;
         let mut stream = UnixStream::connect(&self.path).map_err(|_| ClientError::Failed)?;
         stream
@@ -493,6 +551,6 @@ impl TpmClient {
         let answer = read_frame(&mut stream)
             .map_err(|_| ClientError::Failed)?
             .ok_or(ClientError::Failed)?;
-        Ok(answer.to_vec())
+        Ok(answer)
     }
 }

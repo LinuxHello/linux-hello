@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linuxhello_dbus::{PromptReason, PromptResult};
+use linuxhello_tpm_provider::wire::Password;
 use zeroize::Zeroizing;
 
 use super::tpm::EnrolError;
@@ -54,6 +55,23 @@ pub trait PinEnrolment: Send + Sync {
     ///
     /// [`EnrolError::Record`] when the record could not be deleted.
     fn forget(&self, _uid: u32) -> Result<(), EnrolError> {
+        Err(EnrolError::Record)
+    }
+
+    /// Has the TPM seal `password`, the one of the person's passkey file, under the root key of `uid`
+    /// opened with `pin`, and keeps the sealed copy in place of an earlier one (ADR-0035, amendment of
+    /// 2026-12-22, part 3). A stand-in that cannot do it refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`EnrolError`]; an earlier copy is then still there, unchanged
+    /// (`a_wrong_pin_seals_nothing_and_keeps_the_earlier_copy`).
+    fn seal_file_password(
+        &self,
+        _uid: u32,
+        _pin: &[u8],
+        _password: Password,
+    ) -> Result<(), EnrolError> {
         Err(EnrolError::Record)
     }
 }
