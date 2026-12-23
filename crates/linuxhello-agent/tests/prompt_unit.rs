@@ -150,7 +150,11 @@ fn the_prompt_unit_reaches_the_wayland_session_and_ends_with_it() {
     let environment = service.get("Environment").cloned().unwrap_or_default();
     assert_eq!(
         environment,
-        ["XDG_RUNTIME_DIR=/run/user/%i", "QT_QPA_PLATFORM=wayland"]
+        [
+            "XDG_RUNTIME_DIR=/run/user/%i",
+            "QT_QPA_PLATFORM=wayland",
+            "QT_QUICK_BACKEND=software"
+        ]
     );
     let unit = settings_of("Unit");
     for key in ["Requisite", "PartOf", "After"] {
@@ -268,9 +272,9 @@ fn the_prompt_profile_reaches_only_the_compositor_the_bus_and_the_pin_socket() {
             "/run/linuxhello/pin.sock rw",
         ]
     );
-    // Of the settings in /etc it reads only what Qt and Mesa need to draw.
+    // Of the settings in /etc it reads only what Qt needs to draw the mouse pointer.
     let settings: Vec<&String> = allowed.iter().filter(|r| r.starts_with("/etc/")).collect();
-    assert_eq!(settings, ["/etc/X11/cursors/*.theme r", "/etc/drirc r"]);
+    assert_eq!(settings, ["/etc/X11/cursors/*.theme r"]);
     // Any program of the person answers on the session bus.
     assert!(denied.contains(&"deny @{run}/user/*/bus rw".to_string()));
     let includes: Vec<&String> = allowed.iter().filter(|r| r.contains("include")).collect();
@@ -281,6 +285,32 @@ fn the_prompt_profile_reaches_only_the_compositor_the_bus_and_the_pin_socket() {
             "include <abstractions/fonts>"
         ]
     );
+}
+
+#[test]
+fn the_prompt_window_is_painted_without_opengl() {
+    // Loading Mesa's OpenGL took more than half of the time until the window showed (#693).
+    let environment = settings_of("Service")
+        .get("Environment")
+        .cloned()
+        .unwrap_or_default();
+    let painters: Vec<&String> = environment
+        .iter()
+        .filter(|value| value.starts_with("QT_QUICK_BACKEND="))
+        .collect();
+    assert_eq!(painters, ["QT_QUICK_BACKEND=software"]);
+    let (allowed, denied) = profile_rules();
+    for part in ["glvnd", "drirc", "/dri", "vulkan", "cpu_capacity"] {
+        let rules: Vec<&String> = allowed.iter().filter(|r| r.contains(part)).collect();
+        assert!(rules.is_empty(), "{rules:?}");
+    }
+    for rule in [
+        "deny /dev/dri/{,**} rwklx",
+        "deny /{etc,usr/share}/vulkan/{,**} r",
+        "deny /{etc,usr/share}/glvnd/{,**} r",
+    ] {
+        assert!(denied.contains(&rule.to_string()), "{rule}");
+    }
 }
 
 #[test]
