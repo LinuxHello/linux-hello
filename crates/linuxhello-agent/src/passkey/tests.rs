@@ -41,6 +41,9 @@ struct FakePresence {
     verify: bool,
     answer: Result<(), NoGesture>,
     asked: Mutex<u32>,
+    /// The accounts it was asked to choose from, and the place of the one it picks.
+    offered: Mutex<Vec<Account>>,
+    picks: usize,
     /// Shared with the `waiting` closure of a test: the order of the calls.
     log: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -54,6 +57,8 @@ impl FakePresence {
             verify: true,
             answer,
             asked: Mutex::new(0),
+            offered: Mutex::default(),
+            picks: 0,
             log: Arc::default(),
         }
     }
@@ -69,6 +74,17 @@ impl Presence for FakePresence {
         self.log.lock().unwrap().push("ask");
         self.answer
             .map(|()| typed(&self.lock, Zeroizing::new([5; 32])))
+    }
+
+    fn ask_which(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        accounts: &[Account],
+        cancel: &Cancel,
+    ) -> Result<(Gesture, usize), NoGesture> {
+        *self.offered.lock().unwrap() = accounts.to_vec();
+        self.ask(uid, rp_id, cancel).map(|g| (g, self.picks))
     }
 }
 
@@ -1038,6 +1054,66 @@ fn an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature(
     assert_eq!(status, ctap_status::OK);
     assert_eq!(bytes(&fields, "credential_id"), resident_id(&[5; 16]));
     assert_eq!(bytes(&fields, "user_id"), vec![1_u8; 8]);
+}
+
+#[test]
+fn the_chosen_passkey_is_the_one_that_signs() {
+    let dir = tempfile::tempdir().unwrap();
+    // More than an allow list may try: the oldest account can be picked too.
+    let last = MAX_ALLOW_TRIES + 1;
+    let signing = |numbers: std::ops::RangeInclusive<u8>| FakeKeys {
+        signs: numbers.map(|n| blobs(n).public).collect(),
+        ..FakeKeys::default()
+    };
+    let mut picky = FakePresence::new(Ok(()));
+    picky.picks = last;
+    let (s, index) = setup_with_index(picky, signing(10..=19), &dir);
+    for n in 0..=9_u8 {
+        let record = stored("github.com", n, 10 + n, u64::from(n));
+        index.put(1000, record).unwrap();
+    }
+    index.put(1000, stored("example.com", 3, 7, 30)).unwrap();
+    let (code, fields) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+    assert_eq!(code, ctap_status::OK);
+    assert_eq!(*s.presence.asked.lock().unwrap(), 1, "one gesture");
+    let offered = s.presence.offered.lock().unwrap();
+    let names: Vec<&str> = offered.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names.len(), last + 1);
+    assert_eq!((names[0], names[last]), ("user9", "user0"), "newest first");
+    assert_eq!(bytes(&fields, "credential_id"), resident_id(&[10; 16]));
+    assert_eq!(s.keys.signs_tried.lock().unwrap().len(), 1, "one signature");
+
+    // The chosen passkey cannot sign: no other account signs in its place. A choice outside the
+    // list signs nothing either.
+    for (picks, expected, tried) in [
+        (last, ctap_status::NO_CREDENTIALS, 1),
+        (last + 1, OPERATION_DENIED, 0),
+    ] {
+        let mut picky = FakePresence::new(Ok(()));
+        picky.picks = picks;
+        let (s, _) = setup_with_index(picky, signing(11..=19), &dir);
+        let (code, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+        assert_eq!(code, expected);
+        assert_eq!(s.keys.signs_tried.lock().unwrap().len(), tried);
+    }
+}
+
+#[test]
+fn a_website_that_names_its_passkeys_or_has_one_asks_for_no_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = FakeKeys {
+        signs: vec![blobs(5).public, blobs(6).public],
+        ..FakeKeys::default()
+    };
+    let (s, index) = setup_with_index(FakePresence::new(Ok(())), keys, &dir);
+    index.put(1000, stored("github.com", 1, 5, 10)).unwrap();
+    let alone = assertion(vec![], true);
+    assert_eq!(run(&s, Command::GetAssertion, &alone).0, ctap_status::OK);
+    index.put(1000, stored("github.com", 2, 6, 20)).unwrap();
+    let both = vec![resident_id(&[5; 16]), resident_id(&[6; 16])];
+    let named = assertion(both, true);
+    assert_eq!(run(&s, Command::GetAssertion, &named).0, ctap_status::OK);
+    assert!(s.presence.offered.lock().unwrap().is_empty());
 }
 
 #[test]

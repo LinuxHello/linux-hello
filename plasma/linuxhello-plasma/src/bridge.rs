@@ -102,10 +102,15 @@ pub mod qobject {
         #[qproperty(QString, phase)]
         #[qproperty(bool, fingerprint)]
         #[qproperty(bool, pin)]
+        #[qproperty(QString, accounts_json)]
+        #[qproperty(i32, chosen)]
         type PasskeyRequest = super::PasskeyRequestRust;
 
         #[qinvokable]
         fn load(self: Pin<&mut PasskeyRequest>);
+
+        #[qinvokable]
+        fn choose(self: Pin<&mut PasskeyRequest>, account: i32);
 
         #[qinvokable]
         fn ask_methods(self: Pin<&mut PasskeyRequest>);

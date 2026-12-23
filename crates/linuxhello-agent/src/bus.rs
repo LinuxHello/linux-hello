@@ -1804,8 +1804,50 @@ impl AgentService {
         Ok((waiting.request, waiting.rp_id))
     }
 
+    /// Tells the prompt window which accounts the person can pick for request `request`, newest
+    /// first: the number within this request, the account name, the display name, and when the
+    /// passkey was made in seconds since the Unix epoch. Empty when there is nothing to pick. Only
+    /// the window the Agent started for that request gets an answer
+    /// (`only_the_agents_own_window_learns_the_account_names`; ADR-0020, amendment of 2026-12-23).
+    async fn get_passkey_accounts(
+        &self,
+        request: u64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Vec<(u32, String, String, u64)>, AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let accounts = found.and_then(|(_, _, waiting)| {
+            if waiting.request != request {
+                return Err(ApiError::Denied);
+            }
+            Ok((0_u32..)
+                .zip(waiting.accounts)
+                .map(|(number, a)| (number, a.name, a.display_name, a.created_at))
+                .collect())
+        });
+        self.api().audited(&caller, accounts).map_err(to_bus)
+    }
+
+    /// The person picked account `account` for request `request` in the prompt window. It counts
+    /// once, and only from the window the Agent started for that request. It is no gesture: the
+    /// request goes on waiting for one.
+    async fn choose_passkey_account(
+        &self,
+        request: u64,
+        account: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let chosen = found.and_then(|(desk, uid, _)| {
+            let account = usize::try_from(account).map_err(|_| ApiError::InvalidArgument)?;
+            desk.choose(uid, request, account)
+        });
+        self.api().audited(&caller, chosen).map_err(to_bus)
+    }
+
     /// Tells the prompt window which methods can answer request `request` now, by their names on the
-    /// bus: `fingerprint` only while the reader runs for it, and `pin` when it takes a PIN. Only the
+    /// bus: none before the account is picked, `fingerprint` only while the reader runs for it, and `pin` when it takes a PIN. Only the
     /// window the Agent started for that request gets an answer
     /// (`the_window_learns_whether_the_reader_runs`).
     async fn get_passkey_methods(
@@ -1821,7 +1863,10 @@ impl AgentService {
             }
             Ok([
                 (waiting.scanning, AuthMethod::Fingerprint),
-                (waiting.takes_pin, AuthMethod::Pin),
+                (
+                    waiting.takes_pin && waiting.takes_gesture(),
+                    AuthMethod::Pin,
+                ),
             ]
             .into_iter()
             .filter(|(usable, _)| *usable)
@@ -1846,7 +1891,8 @@ impl AgentService {
     }
 
     /// Announces that the prompt window is about to send one PIN on the PIN socket, for request
-    /// `request`. Only the window the Agent started for that request may say so, and the PIN
+    /// `request`. Only the window the Agent started for that request may say so, not before the
+    /// account is picked, and the PIN
     /// reaches that request alone (`a_pin_from_the_window_reaches_its_request`). The call carries
     /// the request's number and nothing secret (ADR-0021).
     async fn expect_passkey_pin(
@@ -1858,7 +1904,7 @@ impl AgentService {
         let (caller, found) = self.window_request(&header, connection).await;
         let (_, process) = caller_and_process(connection, header.sender(), &self.callers).await;
         let announced = found.and_then(|(_, uid, waiting)| {
-            if waiting.request != request {
+            if waiting.request != request || !waiting.takes_gesture() {
                 return Err(ApiError::Denied);
             }
             let pid = process.ok_or(ApiError::Denied)?;

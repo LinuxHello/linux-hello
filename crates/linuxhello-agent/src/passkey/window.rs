@@ -16,6 +16,11 @@
 //! The gesture is a match on the Agent's own sensor check or a PIN that the TPM has yet to accept,
 //! never the window's word, and there is none for a click.
 //!
+//! When several passkeys fit, the request first waits for the account the person picks
+//! ([`Desk::choose`]). Until then the reader stays off, no method is offered and a gesture is
+//! refused (`with_several_passkeys_nothing_is_signed_before_one_is_chosen`; ADR-0020, amendment of
+//! 2026-12-23).
+//!
 //! The PIN comes over the PIN socket, as for a sign-in, for the prompt that [`pin_target`] names. It
 //! is counted in the PIN lock before the TPM is asked, and one try is all a request gets. This
 //! module does not find out whether the PIN is right: it hands on the stretched PIN with its counted
@@ -32,7 +37,7 @@
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
 //! window reads its request and the methods that can answer it, refuses it and announces a PIN over
-//! the bus (`GetPasskeyRequest`, `GetPasskeyMethods`,
+//! the bus (`GetPasskeyRequest`, `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyMethods`,
 //! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` puts the parts together (#649).
 
 use std::collections::{BTreeSet, HashMap};
@@ -44,7 +49,7 @@ use std::time::{Duration, Instant};
 use linuxhello_dbus::PromptId;
 use zeroize::Zeroizing;
 
-use super::{Gesture, NoGesture, Presence, TypedPin};
+use super::{Account, Gesture, NoGesture, Presence, TypedPin};
 use crate::api::ApiError;
 use crate::bus::ctap::Cancel;
 use crate::methods::pin::{PinInbox, PinVerifier};
@@ -95,14 +100,29 @@ pub struct Waiting {
     pub takes_pin: bool,
     /// Whether the fingerprint reader runs for the request now.
     pub scanning: bool,
+    /// The accounts the person must pick one of; empty when there is nothing to pick.
+    pub accounts: Vec<Account>,
+    /// The place in `accounts` of the one the person picked.
+    pub chosen: Option<usize>,
 }
+
+impl Waiting {
+    /// Whether a gesture counts now: nothing has to be picked, or an account was picked.
+    #[must_use]
+    pub fn takes_gesture(&self) -> bool {
+        self.accounts.is_empty() || self.chosen.is_some()
+    }
+}
+
+/// How a request ended, and the place of the account the person had picked for it.
+type Ended = (Result<Gesture, NoGesture>, Option<usize>);
 
 /// One waiting request and the way to its answer.
 struct Entry {
     /// What the window shows.
     waiting: Waiting,
     /// Where the answer goes; dropped with the entry.
-    answer: Sender<Result<Gesture, NoGesture>>,
+    answer: Sender<Ended>,
 }
 
 /// The requests that wait for a window, at most one per user.
@@ -137,11 +157,13 @@ impl Desk {
     }
 
     /// Ends the wait of request `request` of `uid` with `answer`: a gesture the Agent has checked,
-    /// or the refusal of the person.
+    /// or the refusal of the person. A gesture before the account is picked leaves the request
+    /// waiting.
     ///
     /// # Errors
     ///
-    /// [`ApiError::Denied`] when that request does not wait (any more).
+    /// [`ApiError::Denied`] when that request does not wait (any more), or does not take a gesture
+    /// yet.
     pub fn answer(
         &self,
         uid: u32,
@@ -151,15 +173,50 @@ impl Desk {
         let entry = {
             let mut entries = self.lock();
             match entries.get(&uid) {
-                Some(entry) if entry.waiting.request == request => entries.remove(&uid),
+                Some(entry)
+                    if entry.waiting.request == request
+                        && (answer.is_err() || entry.waiting.takes_gesture()) =>
+                {
+                    entries.remove(&uid)
+                }
                 _ => None,
             }
         };
+        let entry = entry.ok_or(ApiError::Denied)?;
         entry
-            .ok_or(ApiError::Denied)?
             .answer
-            .send(answer)
+            .send((answer, entry.waiting.chosen))
             .map_err(|_| ApiError::Denied)
+    }
+
+    /// Notes that the person picked the account at place `account` for request `request` of `uid`.
+    /// It counts once: who picked the wrong one refuses the request.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Denied`] when that request does not wait (any more), or an account was picked
+    /// already; [`ApiError::InvalidArgument`] when there is no such account.
+    pub fn choose(&self, uid: u32, request: u64, account: usize) -> Result<(), ApiError> {
+        let mut entries = self.lock();
+        let waiting = match entries.get_mut(&uid) {
+            Some(entry) if entry.waiting.request == request => &mut entry.waiting,
+            _ => return Err(ApiError::Denied),
+        };
+        if waiting.chosen.is_some() {
+            return Err(ApiError::Denied);
+        }
+        if account >= waiting.accounts.len() {
+            return Err(ApiError::InvalidArgument);
+        }
+        waiting.chosen = Some(account);
+        Ok(())
+    }
+
+    /// Whether request `request` of `uid` waits and a gesture for it counts now.
+    fn takes_gesture(&self, uid: u32, request: u64) -> bool {
+        self.lock()
+            .get(&uid)
+            .is_some_and(|e| e.waiting.request == request && e.waiting.takes_gesture())
     }
 
     /// Notes whether the reader runs for request `request` of `uid`; nothing when that request does
@@ -178,7 +235,8 @@ impl Desk {
         uid: u32,
         rp_id: &str,
         takes_pin: bool,
-    ) -> (u64, Receiver<Result<Gesture, NoGesture>>) {
+        accounts: &[Account],
+    ) -> (u64, Receiver<Ended>) {
         let request = self.next.fetch_add(1, Ordering::SeqCst);
         let (answer, receiver) = channel();
         let waiting = Waiting {
@@ -186,6 +244,8 @@ impl Desk {
             rp_id: rp_id.to_string(),
             takes_pin,
             scanning: false,
+            accounts: accounts.to_vec(),
+            chosen: None,
         };
         self.lock().insert(uid, Entry { waiting, answer });
         (request, receiver)
@@ -448,6 +508,26 @@ impl Presence for WindowPresence {
     }
 
     fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture> {
+        self.wait(uid, rp_id, &[], cancel).0
+    }
+
+    fn ask_which(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        accounts: &[Account],
+        cancel: &Cancel,
+    ) -> Result<(Gesture, usize), NoGesture> {
+        let (answer, chosen) = self.wait(uid, rp_id, accounts, cancel);
+        // Without a picked account there is no gesture (`Desk::answer`).
+        Ok((answer?, chosen.ok_or(NoGesture::Refused)?))
+    }
+}
+
+impl WindowPresence {
+    /// Lets a request wait for its window, for the account the person picks from `accounts` when
+    /// there are any, and then for one gesture.
+    fn wait(&self, uid: u32, rp_id: &str, accounts: &[Account], cancel: &Cancel) -> Ended {
         // Declared before the turn is taken, so that it is dropped after the turn is given back, also
         // when starting the window panics (`a_unit_that_panics_leaves_no_request_waiting`).
         let mut seat = Seat {
@@ -464,9 +544,10 @@ impl Presence for WindowPresence {
             // Looked at within the turn: a request cancelled while it waited for its turn must not
             // take the place of the one that came after it.
             if cancel.is_fired() {
-                return Err(NoGesture::Cancelled);
+                return (Err(NoGesture::Cancelled), None);
             }
-            let (request, receiver) = self.desk.put(uid, rp_id, self.pin.is_some());
+            let takes_pin = self.pin.is_some();
+            let (request, receiver) = self.desk.put(uid, rp_id, takes_pin, accounts);
             seat.request = Some(request);
             // Before the window starts, so that no PIN it sends can come too early.
             let pins = self
@@ -476,19 +557,25 @@ impl Presence for WindowPresence {
             (request, receiver, pins, self.unit.start(uid))
         };
         if !started {
-            return Err(NoGesture::Refused);
+            return (Err(NoGesture::Refused), None);
         }
         // Dropped before the seat, so the reader is free before the window goes.
-        let _scanning = self
-            .sensor
-            .as_ref()
-            .map(|sensor| sensor.start(&self.desk, uid, request));
+        let mut _scanning = None;
+        let mut taking = false;
         let mut looked = Instant::now();
         loop {
+            // The reader starts at once, or as soon as the account is picked.
+            if !taking && self.desk.takes_gesture(uid, request) {
+                taking = true;
+                _scanning = self
+                    .sensor
+                    .as_ref()
+                    .map(|sensor| sensor.start(&self.desk, uid, request));
+            }
             let answer = receiver.recv_timeout(CANCEL_POLL);
             // First, so that a gesture that comes together with the cancel is not used.
             if cancel.is_fired() {
-                return Err(NoGesture::Cancelled);
+                return (Err(NoGesture::Cancelled), None);
             }
             match answer {
                 Ok(answer) => return answer,
@@ -509,7 +596,7 @@ impl Presence for WindowPresence {
                     }
                 }
                 // A newer request took the place.
-                Err(RecvTimeoutError::Disconnected) => return Err(NoGesture::Cancelled),
+                Err(RecvTimeoutError::Disconnected) => return (Err(NoGesture::Cancelled), None),
             }
         }
     }

@@ -19,8 +19,12 @@ TestCase {
             property string phase: "waiting"
             property bool fingerprint: false
             property bool pin: false
+            property string accountsJson: ""
+            property int chosen: -1
             property var calls: []
-            function askMethods() {}
+            property int asked: 0
+            function choose(number) { calls.push("choose " + number); }
+            function askMethods() { asked++; }
             function refuse() { calls.push("refuse"); phase = "sending"; }
             function sendPin(pin) { calls.push("pin " + pin); phase = "sending"; }
         }
@@ -77,6 +81,77 @@ TestCase {
         // A second press sends nothing more.
         prompt.submit();
         compare(prompt.request.calls.length, 1);
+    }
+
+    // Made on 3 and 4 December 2026, at noon UTC.
+    readonly property var two: [
+        { name: "alice@work.example", displayName: "Alice", createdAt: 1796385600 },
+        { name: "", displayName: "", createdAt: 1796299200 }
+    ]
+
+    function test_the_person_picks_the_account_before_anything_else_is_asked() {
+        var prompt = show({ accountsJson: JSON.stringify(two), pin: true });
+        var list = findChild(prompt, "accounts");
+        verify(list.visible);
+        verify(findChild(prompt, "hint").text.indexOf("Choose") === 0);
+        verify(!findChild(prompt, "field").visible, "no PIN before the choice");
+        compare(prompt.request.asked, 0);
+        wait(50);
+        var first = findChild(list, "account0");
+        compare(findChild(first, "title").text, "alice@work.example");
+        compare(findChild(first, "detail").text, "Alice · Passkey made on 2026-12-04");
+        var second = findChild(list, "account1");
+        compare(findChild(second, "title").text, "Account without a name");
+        mouseClick(second);
+        mouseClick(first);
+        compare(prompt.request.calls, ["choose 1"], "one choice for a request");
+        verify(list.visible, "until the Agent has taken it");
+        prompt.request.chosen = 1;
+        verify(!list.visible);
+        compare(findChild(prompt, "account").text, "Account: Account without a name");
+        verify(findChild(prompt, "field").visible);
+        tryVerify(function () { return prompt.request.asked === 1; }, 500, "at once");
+    }
+
+    function test_the_account_can_be_picked_with_the_keyboard() {
+        var prompt = show({ accountsJson: JSON.stringify(two) });
+        findChild(prompt, "accounts").forceActiveFocus();
+        wait(50);
+        keyClick(Qt.Key_Down);
+        keyClick(Qt.Key_Return);
+        compare(prompt.request.calls, ["choose 1"]);
+    }
+
+    function test_an_account_name_is_plain_text_and_stays_in_its_row() {
+        var name = "<b>alice</b>" + "a".repeat(300);
+        var rows = [{ name: name, displayName: "", createdAt: 0 }, two[0]];
+        var prompt = show({ accountsJson: JSON.stringify(rows) });
+        wait(50);
+        var room = prompt.implicitHeight;
+        var title = findChild(findChild(prompt, "account0"), "title");
+        compare(title.textFormat, Text.PlainText);
+        verify(title.contentWidth <= title.width);
+        prompt.request.chosen = 0;
+        var picked = findChild(prompt, "account");
+        compare(picked.textFormat, Text.PlainText);
+        compare(picked.text, "Account: " + name);
+        wait(50);
+        verify(prompt.implicitHeight <= room, "the window keeps the size it opened with");
+    }
+
+    function test_many_accounts_scroll_in_a_window_of_limited_height() {
+        var many = Array(128).fill(two[0]);
+        var prompt = show({ accountsJson: JSON.stringify(many) });
+        wait(50);
+        var list = findChild(prompt, "accounts");
+        verify(list.contentHeight > list.height);
+        verify(prompt.implicitHeight < 500);
+    }
+
+    function test_refusing_is_possible_before_the_choice() {
+        var prompt = show({ accountsJson: JSON.stringify(two) });
+        prompt.refuse();
+        compare(prompt.request.calls, ["refuse"]);
     }
 
     function test_an_empty_pin_is_not_sent() {

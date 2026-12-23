@@ -4,7 +4,12 @@
 //! In plain words: a website asks for a passkey, and the Agent starts a small window that names the
 //! website. This object is that window's only way to the Agent. `load()` asks which request waits
 //! (`GetPasskeyRequest`) and gives QML the website as the Agent names it, and nothing else
-//! (`the_window_shows_the_website_the_agent_names`). `askMethods()` asks what can answer the request
+//! (`the_window_shows_the_website_the_agent_names`). When several passkeys fit, `load()` also asks for
+//! their accounts (`GetPasskeyAccounts`) and `accountsJson` lists them; `choose(number)` reports the one the
+//! person picked (`ChoosePasskeyAccount`), and `chosen` then says which
+//! (`the_choice_names_the_request_that_was_shown`; ADR-0020, amendment of 2026-12-23). The names are text a
+//! website once sent: a character that is not visible or turns the writing direction is left out
+//! (`an_account_name_cannot_hide_or_turn_text`). `askMethods()` asks what can answer the request
 //! now (`GetPasskeyMethods`): `fingerprint` is true only while the reader runs, and `pin` when the
 //! request takes one (`the_methods_are_the_ones_the_agent_names`). `refuse()` says that the person refused
 //! (`RefusePasskeyRequest`). `sendPin(pin)` announces a PIN (`ExpectPasskeyPin`) and then sends it on
@@ -36,7 +41,6 @@ use crate::bridge::qobject::PasskeyRequest;
 use crate::settings::{call, error_name, send_pin, PIN_SOCKET};
 
 /// The Rust side of `PasskeyRequest`.
-#[derive(Default)]
 pub struct PasskeyRequestRust {
     /// The website of the shown request, as the Agent names it; empty when none is shown.
     pub(crate) website: QString,
@@ -46,8 +50,28 @@ pub struct PasskeyRequestRust {
     pub(crate) fingerprint: bool,
     /// Whether the shown request takes a PIN, as last answered.
     pub(crate) pin: bool,
+    /// The accounts the person must pick one of, as a JSON list of objects with `name`,
+    /// `displayName` and `createdAt`; empty text when there is nothing to pick.
+    pub(crate) accounts_json: QString,
+    /// The place of the picked account in that list; -1 before the choice.
+    pub(crate) chosen: i32,
     /// The number of the shown request, which every answer names.
     request: Option<u64>,
+}
+
+impl Default for PasskeyRequestRust {
+    /// No request is shown and nothing is chosen.
+    fn default() -> Self {
+        Self {
+            website: QString::default(),
+            phase: QString::default(),
+            fingerprint: false,
+            pin: false,
+            accounts_json: QString::default(),
+            chosen: -1,
+            request: None,
+        }
+    }
 }
 
 /// The request that waits for the caller's window: its number and the website.
@@ -60,6 +84,64 @@ pub(crate) async fn waiting(connection: &Connection) -> Result<(u64, String), St
         .await
         .map_err(|e| error_name(&e))?;
     reply.body().deserialize().map_err(|e| error_name(&e))
+}
+
+/// `name` without the characters that are not visible or that turn the writing direction, with which
+/// a name could pass for another one or for a part of the window.
+fn visible(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+    };
+    name.chars().filter(|c| !hidden(*c)).collect()
+}
+
+/// The accounts of request `request` that the person can pick, as the JSON list QML shows; empty
+/// text when there is nothing to pick. The place in the list is the number the Agent gave.
+///
+/// # Errors
+///
+/// The Agent's error name, or `Unreadable` for a list that does not count up from 0: a choice from
+/// it could name another account than the one the person sees.
+pub(crate) async fn accounts(connection: &Connection, request: u64) -> Result<String, String> {
+    let reply = call(connection, "GetPasskeyAccounts", &(request,))
+        .await
+        .map_err(|e| error_name(&e))?;
+    let rows: Vec<(u32, String, String, u64)> =
+        reply.body().deserialize().map_err(|e| error_name(&e))?;
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let mut list = Vec::with_capacity(rows.len());
+    for (place, (number, name, display_name, created_at)) in (0_u32..).zip(rows) {
+        if number != place {
+            return Err("Unreadable".to_string());
+        }
+        list.push(serde_json::json!({
+            "name": visible(&name),
+            "displayName": visible(&display_name),
+            "createdAt": created_at,
+        }));
+    }
+    Ok(serde_json::Value::Array(list).to_string())
+}
+
+/// Tells the Agent that the person picked account `account` for request `request`.
+///
+/// # Errors
+///
+/// The Agent's error name; `Denied` when that request does not wait any more.
+pub(crate) async fn choose_account(
+    connection: &Connection,
+    request: u64,
+    account: u32,
+) -> Result<(), String> {
+    call(connection, "ChoosePasskeyAccount", &(request, account))
+        .await
+        .map(|_| ())
+        .map_err(|e| error_name(&e))
 }
 
 /// Whether a touch and whether a PIN can answer request `request` now. A question the Agent refuses
@@ -121,15 +203,39 @@ impl PasskeyRequest {
     pub fn load(self: Pin<&mut Self>) {
         let qt = self.qt_thread();
         std::thread::spawn(move || {
-            let found = on_system_bus(async |connection| waiting(connection).await);
+            let found = on_system_bus(async |connection| {
+                let (request, website) = waiting(connection).await?;
+                let accounts = accounts(connection, request).await?;
+                Ok((request, website, accounts))
+            });
             let _ = qt.queue(move |mut object| {
-                let (request, website, phase) = match found {
-                    Ok((request, website)) => (Some(request), website, "waiting"),
-                    Err(_) => (None, String::new(), "failed"),
+                let (request, website, accounts, phase) = match found {
+                    Ok((request, website, accounts)) => {
+                        (Some(request), website, accounts, "waiting")
+                    }
+                    Err(_) => (None, String::new(), String::new(), "failed"),
                 };
                 object.as_mut().rust_mut().get_mut().request = request;
                 object.as_mut().set_website(QString::from(&website));
+                object.as_mut().set_accounts_json(QString::from(&accounts));
                 object.as_mut().set_phase(QString::from(phase));
+            });
+        });
+    }
+
+    /// Reports the account the person picked, by its place in `accountsJson`. `chosen` names it once
+    /// the Agent has taken the choice; `phase` stays `waiting`, or becomes `failed`.
+    pub fn choose(self: Pin<&mut Self>, account: i32) {
+        let (Some(request), Ok(number)) = (self.rust().request, u32::try_from(account)) else {
+            return;
+        };
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let taken =
+                on_system_bus(async |connection| choose_account(connection, request, number).await);
+            let _ = qt.queue(move |object| match taken {
+                Ok(()) => object.set_chosen(account),
+                Err(_) => object.set_phase(QString::from("failed")),
             });
         });
     }

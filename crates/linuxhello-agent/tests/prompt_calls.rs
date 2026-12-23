@@ -1,5 +1,5 @@
 //! The calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest`,
-//! `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
+//! `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
 //! (ADR-0034; P-75, #639, #642).
 //! The bus is a real private `dbus-daemon`. A test cannot run under the window's AppArmor profile, so
 //! most tests put their own check of the caller in; one uses the real one, which must refuse them.
@@ -27,7 +27,7 @@ use linuxhello_agent::orchestrator::{Cancel as Stop, Method, MethodEnd};
 use linuxhello_agent::passkey::window::{
     pin_target, Desk, PinCheck, SensorCheck, WindowPresence, WindowUnit,
 };
-use linuxhello_agent::passkey::{Gesture, NoGesture, Presence};
+use linuxhello_agent::passkey::{Account, Gesture, NoGesture, Presence};
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinsocket::{PinSocket, PinTarget, REPLY_ACCEPTED, REPLY_REFUSED};
@@ -283,6 +283,14 @@ fn an_agent_without_a_window_check_denies_every_call() {
             &call(&client, "GetPasskeyMethods", &(0_u64,)).await,
             DENIED
         ));
+        assert!(is_error(
+            &call(&client, "GetPasskeyAccounts", &(0_u64,)).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&client, "ChoosePasskeyAccount", &(0_u64, 0_u32)).await,
+            DENIED
+        ));
     });
 }
 
@@ -504,6 +512,23 @@ impl PinVerifier for NoPin {
     }
 }
 
+/// Takes PINs, and can check none.
+fn pin_check(dir: &tempfile::TempDir) -> PinCheck {
+    PinCheck {
+        inbox: Arc::default(),
+        lock: Arc::new(PinLockService::start(
+            PinLockFile::new(dir.path().join("pinlock.toml"), my_uid()),
+            Limits {
+                max_attempts: 5,
+                lockout_secs: 600,
+                max_lockout_secs: 86_400,
+            },
+        )),
+        verifier: Arc::new(NoPin),
+        clock: || 1_000,
+    }
+}
+
 /// What `GetPasskeyMethods` tells `client` about `request`.
 async fn methods(client: &Connection, request: u64) -> zbus::Result<Vec<String>> {
     call(client, "GetPasskeyMethods", &(request,))
@@ -547,19 +572,7 @@ fn the_window_learns_whether_the_reader_runs() {
             Arc::new(move |_| tpm_answer.lock().unwrap().recv().unwrap_or(false)),
             Arc::new(move |_| Some(Box::new(Touches(Arc::clone(&touches))) as Box<dyn Method>)),
         );
-        let pin = PinCheck {
-            inbox: Arc::default(),
-            lock: Arc::new(PinLockService::start(
-                PinLockFile::new(dir.path().join("pinlock.toml"), my_uid()),
-                Limits {
-                    max_attempts: 5,
-                    lockout_secs: 600,
-                    max_lockout_secs: 86_400,
-                },
-            )),
-            verifier: Arc::new(NoPin),
-            clock: || 1_000,
-        };
+        let pin = pin_check(&dir);
         let presence = WindowPresence::new(Arc::clone(&desk), Arc::new(NoUnit), Arc::new(|_| true))
             .with_pin(pin)
             .with_sensor(sensor);
@@ -578,6 +591,90 @@ fn the_window_learns_whether_the_reader_runs() {
                 .unwrap();
         }
         methods_become(&window, request, &["pin"]).await;
+        cancel.fire();
+        assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn only_the_agents_own_window_learns_the_account_names() {
+    let (daemon, pins) = (Daemon::start(), pins());
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let window = connect(&daemon).await;
+        let other = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Unpinned),
+        };
+        let socket = Some(Arc::clone(&pins.socket));
+        let (_agent, audited) = agent_with(&daemon, Some(prompt_window), socket).await;
+        let presence = WindowPresence::new(Arc::clone(&desk), Arc::new(NoUnit), Arc::new(|_| true))
+            .with_pin(pin_check(&dir));
+        let accounts = ["alice@work", ""].map(|name| Account {
+            name: name.into(),
+            display_name: "Alice".into(),
+            created_at: 1_766_000_000,
+        });
+        let cancel = Cancel::default();
+        let token = cancel.clone();
+        let asked = std::thread::spawn(move || {
+            presence.ask_which(my_uid(), "example.org", &accounts, &token)
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        let request = loop {
+            if let Some(waiting) = desk.waiting(my_uid()) {
+                break waiting.request;
+            }
+            assert!(Instant::now() < until, "the request never waited");
+            std::thread::yield_now();
+        };
+        // Another program learns no name and makes no choice.
+        assert!(is_error(
+            &call(&other, "GetPasskeyAccounts", &(request,)).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&other, "ChoosePasskeyAccount", &(request, 0_u32)).await,
+            DENIED
+        ));
+        assert_eq!(*audited.0.lock().unwrap(), 2, "each refusal is audited");
+        // Nor does the window for another request.
+        assert!(is_error(
+            &call(&window, "GetPasskeyAccounts", &(request + 1,)).await,
+            DENIED
+        ));
+        let listed: Vec<(u32, String, String, u64)> =
+            call(&window, "GetPasskeyAccounts", &(request,))
+                .await
+                .expect("the accounts")
+                .body()
+                .deserialize()
+                .unwrap();
+        let row = |number, name: &str| (number, name.into(), "Alice".into(), 1_766_000_000);
+        assert_eq!(listed, [row(0, "alice@work"), row(1, "")]);
+        // Before the choice no method is offered and no PIN can be announced.
+        let none: [&str; 0] = [];
+        assert_eq!(methods(&window, request).await.expect("the methods"), none);
+        assert!(is_error(
+            &call(&window, "ExpectPasskeyPin", &(request,)).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&window, "ChoosePasskeyAccount", &(request, 2_u32)).await,
+            "io.github.LinuxHello.Error.InvalidArgument"
+        ));
+        call(&window, "ChoosePasskeyAccount", &(request, 1_u32))
+            .await
+            .expect("chosen");
+        assert_eq!(
+            methods(&window, request).await.expect("the methods"),
+            ["pin"]
+        );
+        call(&window, "ExpectPasskeyPin", &(request,))
+            .await
+            .expect("announced");
         cancel.fire();
         assert!(asked.join().unwrap().is_err());
     });
