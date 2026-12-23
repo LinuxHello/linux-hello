@@ -27,6 +27,13 @@
 //! `refresh()` also asks `ListPasskeyWebsites` (ADR-0027, amendment of 2026-12-22); a list that
 //! cannot be read is `null`, never empty (`a_website_list_that_cannot_be_read_is_null_never_empty`).
 //!
+//! The passkey file (#706), the KeePassXC file that holds the passkeys a person can copy to another
+//! computer: `setPasskeyFile(pin, password)` runs `SetPasskeyFile` on a prompt and sends the PIN and
+//! then the file's password on the PIN socket (ADR-0021, amendment of 2026-12-23;
+//! `setting_up_the_passkey_file_sends_both_secrets_only_over_the_pin_socket`). How it ended is
+//! `passkeyFileResult`. So that the page can ask for a new password twice, `refresh()` looks whether
+//! the file is there; it never opens it.
+//!
 //! Every call runs on a thread of its own and hands its answer to Qt's thread; the page never waits
 //! on the bus. It starts no program (ADR-0026).
 //!
@@ -57,6 +64,10 @@ const REPLY_ACCEPTED: u8 = 0;
 
 /// How long a PIN change may take before the page says the Agent gave no answer.
 const OUTCOME_WAIT: Duration = Duration::from_secs(60);
+
+/// The passkey file below the home directory (the same value as `FILE` in the KeePassXC bridge's
+/// `server.rs`, the one program that opens it).
+const PASSKEY_FILE: &str = ".local/share/linuxhello/passkeys.kdbx";
 
 /// The prefix of the Agent's error names; the page sees the rest (`Denied`, `Unavailable`, …).
 const ERROR_PREFIX: &str = "io.github.LinuxHello.Error.";
@@ -100,6 +111,12 @@ pub struct AgentSettingsRust {
     /// The last save of the user's layer: empty, `saving`, `saved`, or why not
     /// (`failure: not-recognised` for a wrong PIN, `InvalidPolicy`, …).
     pub(crate) policy_result: QString,
+    /// Whether the person has a passkey file, `{"exists": bool}`; `null` when the home directory is
+    /// not known.
+    pub(crate) passkey_file_json: QString,
+    /// The last set-up of the passkey file: empty, `running`, `ready`, or why not (`failure:
+    /// not-recognised` for a wrong PIN, `failure: ` for a password that does not open the file, …).
+    pub(crate) passkey_file_result: QString,
 }
 
 /// What `refresh` read, as JSON texts for QML, and the first error met.
@@ -315,6 +332,41 @@ pub(crate) async fn pin_flow(
         &mut |_, _, _| {},
     )
     .await
+}
+
+/// Sets up the caller's passkey file: `SetPasskeyFile` on a prompt, with the PIN and then the file's
+/// `password` on the PIN socket. `Ok(())` for `success`; otherwise as for [`pin_flow`], and
+/// `failure: ` without a reason when the PIN was right but the file was not set up.
+///
+/// # Errors
+///
+/// As described; never the PIN or the password.
+pub(crate) async fn passkey_file_flow(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    pin: Zeroizing<Vec<u8>>,
+    password: Zeroizing<Vec<u8>>,
+) -> Result<(), String> {
+    prompt_flow(
+        connection,
+        socket,
+        uid,
+        "passkey-file",
+        ("SetPasskeyFile", None),
+        &[pin, password],
+        &mut |_, _, _| {},
+    )
+    .await
+}
+
+/// What `passkeyFileJson` says about the passkey file below `home`: whether something is there, and
+/// nothing else (`the_page_is_told_only_whether_there_is_a_passkey_file`).
+pub(crate) fn passkey_file_json(home: Option<&std::ffi::OsStr>) -> String {
+    match home.map(Path::new).filter(|home| home.is_absolute()) {
+        Some(home) => json!({ "exists": home.join(PASSKEY_FILE).exists() }).to_string(),
+        None => "null".to_string(),
+    }
 }
 
 /// Records a face model for the caller: `EnrolFace` on a prompt, with the caller's PIN on the PIN
@@ -568,6 +620,7 @@ impl AgentSettings {
                     },
                 }
             });
+            let passkey_file = passkey_file_json(std::env::var_os("HOME").as_deref());
             let _ = qt.queue(move |mut object| {
                 object
                     .as_mut()
@@ -589,6 +642,9 @@ impl AgentSettings {
                 object
                     .as_mut()
                     .set_websites_json(QString::from(&snapshot.websites));
+                object
+                    .as_mut()
+                    .set_passkey_file_json(QString::from(&passkey_file));
                 object.as_mut().set_error(QString::from(&snapshot.error));
             });
         });
@@ -621,6 +677,22 @@ impl AgentSettings {
         self.run_pin(
             Some(Zeroizing::new(current_pin.to_string().into_bytes())),
             Zeroizing::new(new_pin.to_string().into_bytes()),
+        );
+    }
+
+    /// Sets up the caller's passkey file after the PIN; `passkeyFileResult` becomes `ready`, or why not.
+    pub fn set_passkey_file(self: Pin<&mut Self>, pin: &QString, password: &QString) {
+        let pin = Zeroizing::new(pin.to_string().into_bytes());
+        let password = Zeroizing::new(password.to_string().into_bytes());
+        self.run_action(
+            Self::set_passkey_file_result,
+            "running",
+            "ready",
+            move |connection, socket| {
+                Box::pin(async move {
+                    passkey_file_flow(connection, socket, my_uid(), pin, password).await
+                })
+            },
         );
     }
 

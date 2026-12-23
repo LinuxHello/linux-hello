@@ -77,6 +77,12 @@ impl FakeAgent {
     async fn set_pin(&self, id: &str) {
         self.calls.lock().unwrap().push(format!("SetPin {id}"));
     }
+    async fn set_passkey_file(&self, id: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("SetPasskeyFile {id}"));
+    }
     async fn expect_pin(&self, id: &str) {
         self.calls.lock().unwrap().push(format!("ExpectPin {id}"));
     }
@@ -380,6 +386,103 @@ fn a_pin_goes_only_over_the_pin_socket_and_never_on_the_bus() {
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn setting_up_the_passkey_file_sends_both_secrets_only_over_the_pin_socket() {
+    // As it was typed: nothing trims or normalises it.
+    const PASSWORD: &str = " a pass phrase \u{e9} ";
+    let daemon = Daemon::start();
+    let dir = std::env::temp_dir().join(format!("lh-passkey-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("pin.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    futures_lite::future::block_on(async {
+        let (agent, calls, client) = setup(&daemon, false).await;
+        // The fake PIN socket: records each PIN, accepts it, and after the second one the fake
+        // Agent reports the prompt's result.
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let got = Arc::clone(&received);
+        let record = Arc::clone(&calls);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut frame = Vec::new();
+                stream.read_to_end(&mut frame).unwrap();
+                got.lock().unwrap().push(frame[2..].to_vec());
+                stream.write_all(&[0]).unwrap();
+            }
+            let id = record
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|c| {
+                    c.strip_prefix("OpenPrompt ")
+                        .map(|r| r.split(' ').next().unwrap().to_string())
+                })
+                .unwrap();
+            futures_lite::future::block_on(agent.emit_signal(
+                None::<&str>,
+                AGENT_OBJECT_PATH,
+                AGENT_INTERFACE,
+                "Result",
+                &(id.as_str(), "success", "", 0_u32),
+            ))
+            .unwrap();
+            agent
+        });
+        let outcome = passkey_file_flow(
+            &client,
+            &socket,
+            1000,
+            Zeroizing::new(b"1357".to_vec()),
+            Zeroizing::new(PASSWORD.as_bytes().to_vec()),
+        )
+        .await;
+        let _agent = server.join().unwrap();
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(
+            *received.lock().unwrap(),
+            [b"1357".to_vec(), PASSWORD.as_bytes().to_vec()]
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.contains("1357") && !c.contains(PASSWORD)),
+            "a secret was on the bus: {calls:?}"
+        );
+        let members: Vec<&str> = calls.iter().map(|c| c.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            members,
+            [
+                "OpenPrompt",
+                "Subscribe",
+                "SetPasskeyFile",
+                "ExpectPin",
+                "ExpectPin",
+                "ClosePrompt"
+            ]
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_page_is_told_only_whether_there_is_a_passkey_file() {
+    let home = std::env::temp_dir().join(format!("lh-passkey-home-{}", std::process::id()));
+    let file = home.join(PASSKEY_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let told = || passkey_file_json(Some(home.as_os_str()));
+    assert_eq!(told(), r#"{"exists":false}"#);
+    std::fs::write(&file, "not even a database").unwrap();
+    assert_eq!(told(), r#"{"exists":true}"#);
+    let _ = std::fs::remove_dir_all(&home);
+    for unknown in [None, Some("".as_ref()), Some("relative".as_ref())] {
+        assert_eq!(passkey_file_json(unknown), "null");
+    }
 }
 
 #[test]
