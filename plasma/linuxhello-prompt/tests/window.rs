@@ -15,8 +15,11 @@ QtObject {
     property string phase: ""
     property bool fingerprint: false
     property bool pin: false
+    property string accountsJson: ""
+    property int chosen: -1
     property var calls: []
     function load() { calls.push("load"); website = "stand-in.example"; phase = "waiting"; }
+    function choose(number) { calls.push("choose " + number); }
     function askMethods() { calls.push("askMethods"); }
     function refuse() { calls.push("refuse"); phase = "sending"; }
     function sendPin(pin) { calls.push("pin"); phase = "sending"; }

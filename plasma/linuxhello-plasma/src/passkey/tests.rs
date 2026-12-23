@@ -26,6 +26,7 @@ struct FakeAgent {
     calls: Calls,
     waiting: Option<u64>,
     methods: &'static [&'static str],
+    accounts: Vec<(u32, String, String, u64)>,
 }
 
 impl FakeAgent {
@@ -51,6 +52,16 @@ impl FakeAgent {
         self.answer(format!("GetPasskeyMethods {request}"), request)?;
         Ok(self.methods.iter().map(ToString::to_string).collect())
     }
+    async fn get_passkey_accounts(
+        &self,
+        request: u64,
+    ) -> Result<Vec<(u32, String, String, u64)>, FakeError> {
+        self.answer(format!("GetPasskeyAccounts {request}"), request)?;
+        Ok(self.accounts.clone())
+    }
+    async fn choose_passkey_account(&self, request: u64, account: u32) -> Result<(), FakeError> {
+        self.answer(format!("ChoosePasskeyAccount {request} {account}"), request)
+    }
     async fn refuse_passkey_request(&self, request: u64) -> Result<(), FakeError> {
         self.answer(format!("RefusePasskeyRequest {request}"), request)
     }
@@ -70,6 +81,16 @@ async fn setup_with(
     waiting: Option<u64>,
     methods: &'static [&'static str],
 ) -> (Connection, Calls, Connection) {
+    setup_all(daemon, waiting, methods, Vec::new()).await
+}
+
+/// As [`setup_with`], with the accounts the Agent lists.
+async fn setup_all(
+    daemon: &Daemon,
+    waiting: Option<u64>,
+    methods: &'static [&'static str],
+    accounts: Vec<(u32, String, String, u64)>,
+) -> (Connection, Calls, Connection) {
     let calls: Calls = Arc::default();
     let address = daemon.address.as_str();
     let agent = zbus::connection::Builder::address(address)
@@ -80,6 +101,7 @@ async fn setup_with(
                 calls: Arc::clone(&calls),
                 waiting,
                 methods,
+                accounts,
             },
         )
         .build()
@@ -235,4 +257,57 @@ fn an_agent_that_refuses_the_question_offers_nothing() {
         let (_agent, _calls, client) = setup_with(&daemon, Some(7), &["fingerprint", "pin"]).await;
         assert_eq!(methods(&client, 6).await, (false, false));
     });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn the_accounts_are_the_ones_the_agent_lists_in_its_order() {
+    let daemon = Daemon::start();
+    let row = |number, name: &str| (number, name.to_string(), "Alice".to_string(), 9);
+    futures_lite::future::block_on(async {
+        let rows = vec![row(0, "alice@work"), row(1, "")];
+        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows).await;
+        let listed: serde_json::Value =
+            serde_json::from_str(&accounts(&client, 7).await.unwrap()).unwrap();
+        let account =
+            |name| serde_json::json!({"name": name, "displayName": "Alice", "createdAt": 9});
+        assert_eq!(
+            listed,
+            serde_json::json!([account("alice@work"), account("")])
+        );
+        assert_eq!(accounts(&client, 6).await, Err("Denied".to_string()));
+    });
+    futures_lite::future::block_on(async {
+        // The place in the list would name another account than the number does.
+        let rows = vec![row(1, "alice@work"), row(0, "alice@home")];
+        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows).await;
+        assert_eq!(accounts(&client, 7).await, Err("Unreadable".to_string()));
+    });
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup(&daemon, Some(7)).await;
+        assert_eq!(accounts(&client, 7).await, Ok(String::new()), "no choice");
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn the_choice_names_the_request_that_was_shown() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, calls, client) = setup(&daemon, Some(7)).await;
+        assert_eq!(choose_account(&client, 7, 1).await, Ok(()));
+        let ended = choose_account(&client, 6, 0).await;
+        assert_eq!(ended, Err("Denied".to_string()));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["ChoosePasskeyAccount 7 1", "ChoosePasskeyAccount 6 0"]
+        );
+    });
+}
+
+#[test]
+fn an_account_name_cannot_hide_or_turn_text() {
+    assert_eq!(visible("alice\u{202e}krow@"), "alicekrow@");
+    assert_eq!(visible("al\u{200b}ice\n\u{2066}\u{feff}\u{7}"), "alice");
+    assert_eq!(visible("Zoë Łukasz 山田 🙂"), "Zoë Łukasz 山田 🙂");
 }

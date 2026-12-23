@@ -39,6 +39,17 @@ struct Rig {
 }
 
 type Asked = JoinHandle<Result<Gesture, NoGesture>>;
+type Picked = JoinHandle<Result<(Gesture, usize), NoGesture>>;
+
+fn two_accounts() -> Vec<Account> {
+    ["alice@work", "alice@home"]
+        .map(|name| Account {
+            name: name.into(),
+            display_name: "Alice".into(),
+            created_at: 1_000,
+        })
+        .to_vec()
+}
 
 impl Rig {
     fn new(starts: bool) -> Self {
@@ -72,6 +83,23 @@ impl Rig {
                 Some(waiting) if waiting.rp_id == rp_id && self.calls().len() > before => {
                     return (waiting, asked)
                 }
+                _ => assert!(Instant::now() < until, "the request never waited"),
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Asks user 1000 on a thread to pick one of two accounts, and returns once the request waits.
+    fn ask_which(&self, cancel: &Cancel) -> (Waiting, Picked) {
+        let before = self.calls().len();
+        let (presence, cancel) = (Arc::clone(&self.presence), cancel.clone());
+        let asked = std::thread::spawn(move || {
+            presence.ask_which(1000, "example.org", &two_accounts(), &cancel)
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.desk.waiting(1000) {
+                Some(waiting) if self.calls().len() > before => return (waiting, asked),
                 _ => assert!(Instant::now() < until, "the request never waited"),
             }
             std::thread::yield_now();
@@ -137,7 +165,7 @@ fn an_answer_that_came_before_the_window_ended_counts() {
 #[test]
 fn a_second_gesture_for_one_request_is_refused() {
     let desk = Desk::default();
-    let (request, receiver) = desk.put(1000, "example.org", true);
+    let (request, receiver) = desk.put(1000, "example.org", true, &[]);
     desk.answer(1000, request, Err(NoGesture::Refused)).unwrap();
     // The first answer has not been read yet, and still it is the only one.
     assert_eq!(
@@ -145,7 +173,10 @@ fn a_second_gesture_for_one_request_is_refused() {
         Err(ApiError::Denied)
     );
     assert!(desk.waiting_uids().is_empty());
-    assert!(matches!(receiver.recv(), Ok(Err(NoGesture::Refused))));
+    assert!(matches!(
+        receiver.recv(),
+        Ok((Err(NoGesture::Refused), None))
+    ));
     assert!(receiver.recv().is_err());
 }
 
@@ -178,8 +209,8 @@ fn a_gesture_for_an_ended_request_is_refused() {
 #[test]
 fn a_gesture_for_another_users_request_is_refused() {
     let desk = Desk::default();
-    let (first, _first) = desk.put(1000, "example.org", true);
-    let (second, _second) = desk.put(1001, "example.org", true);
+    let (first, _first) = desk.put(1000, "example.org", true, &[]);
+    let (second, _second) = desk.put(1001, "example.org", true, &[]);
     assert_ne!(first, second);
     for (uid, request) in [(1000, second), (1001, first), (1002, first)] {
         assert_eq!(
@@ -656,4 +687,68 @@ fn the_policy_of_the_session_decides_whether_a_fingerprint_may_answer() {
     // A layer that does not parse leaves only the PIN.
     assert!(!may_answer("", "not a policy"));
     assert!(!may_answer("not a policy", ""));
+}
+
+#[test]
+fn with_several_passkeys_nothing_is_signed_before_one_is_chosen() {
+    // A finger that lies on the reader already would match at once.
+    let (s, reader) = sensor_rig(true, true, &[MethodEnd::Success]);
+    let (waiting, asked) = s.rig.ask_which(&Cancel::default());
+    assert_eq!(waiting.accounts, two_accounts());
+    let gesture = s.rig.desk.answer(1000, waiting.request, Ok(Gesture::Match));
+    assert_eq!(gesture, Err(ApiError::Denied));
+    // Longer than the reader needs to start for a request without a choice.
+    std::thread::sleep(10 * CANCEL_POLL);
+    assert_eq!(reader.scans(), 0, "the reader stays off");
+    assert!(s.rig.desk.waiting(1000).is_some(), "it still waits");
+    s.rig.desk.choose(1000, waiting.request, 1).unwrap();
+    let (gesture, picked) = asked.join().unwrap().expect("the touch counts now");
+    assert!(matches!(gesture, Gesture::Match));
+    assert_eq!(picked, 1);
+    assert_eq!(reader.scans(), 1);
+}
+
+#[test]
+fn a_pin_sent_before_the_choice_answers_nothing_by_itself() {
+    let s = pin_rig(false, |_| {});
+    let (waiting, asked) = s.rig.ask_which(&Cancel::default());
+    // The bus refuses to announce it; this one came past that.
+    assert!(s.send(waiting.request, b"1234"));
+    std::thread::sleep(10 * CANCEL_POLL);
+    assert!(s.rig.desk.waiting(1000).is_some(), "it still waits");
+    s.rig
+        .desk
+        .answer(1000, waiting.request, Err(NoGesture::Refused))
+        .expect("a refusal needs no choice");
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    let lock = s.lock.check(1000, 1_000);
+    assert!(lock.is_ok(), "and it counts no try");
+}
+
+#[test]
+fn an_account_is_chosen_once_and_only_from_the_list_of_its_request() {
+    let rig = Rig::new(true);
+    let cancel = Cancel::default();
+    let (waiting, asked) = rig.ask_which(&cancel);
+    let choose = |uid, request, account| rig.desk.choose(uid, request, account);
+    assert_eq!(
+        choose(1000, waiting.request, 2),
+        Err(ApiError::InvalidArgument)
+    );
+    assert_eq!(choose(1000, waiting.request + 1, 0), Err(ApiError::Denied));
+    assert_eq!(choose(1001, waiting.request, 0), Err(ApiError::Denied));
+    assert_eq!(choose(1000, waiting.request, 0), Ok(()));
+    assert_eq!(choose(1000, waiting.request, 1), Err(ApiError::Denied));
+    cancel.fire();
+    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Cancelled)));
+    // A request with nothing to pick takes no choice.
+    let (waiting, asked) = rig.ask(1000, "example.org", &Cancel::default());
+    assert_eq!(
+        choose(1000, waiting.request, 0),
+        Err(ApiError::InvalidArgument)
+    );
+    rig.desk
+        .answer(1000, waiting.request, Ok(Gesture::Match))
+        .unwrap();
+    assert!(asked.join().unwrap().is_ok());
 }

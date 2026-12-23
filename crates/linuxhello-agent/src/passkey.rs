@@ -19,6 +19,9 @@
 //!    `a_silent_probe_for_an_id_of_another_tpm_is_0x2e`). A sign-in with no allow list asks
 //!    for a resident passkey: the candidates are the index's records for the relying party,
 //!    newest first (`an_assertion_without_an_allow_list_answers_from_the_index_with_one_signature`).
+//!    With more than one the person picks the account in the prompt window before anything counts,
+//!    and only that passkey signs (ADR-0020, amendment of 2026-12-23;
+//!    `the_chosen_passkey_is_the_one_that_signs`).
 //!    A creation names the IDs the user already has there (the exclude list). One of those IDs in
 //!    it ends the creation without a key, but only after the gesture, so nobody learns without one
 //!    that the ID is known (`an_excluded_resident_passkey_is_refused_only_after_the_gesture`,
@@ -186,6 +189,18 @@ pub enum NoGesture {
     Cancelled,
 }
 
+/// One account the person can pick when several passkeys fit a request (ADR-0020, amendment of
+/// 2026-12-23). The names are what the website sent when the passkey was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// The account name, empty when the website gave none.
+    pub name: String,
+    /// The display name, empty when the website gave none.
+    pub display_name: String,
+    /// When the passkey was made, in seconds since the Unix epoch.
+    pub created_at: u64,
+}
+
 /// The check that asks the user for one gesture per request (ADR-0020, point 4).
 pub trait Presence: Send + Sync {
     /// Whether a gesture of `uid` can verify the user now: `getInfo`'s `uv` (ADR-0020, point 2).
@@ -197,6 +212,22 @@ pub trait Presence: Send + Sync {
     ///
     /// [`NoGesture`] when there is no gesture.
     fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture>;
+
+    /// Asks `uid` to pick one of `accounts` and then for one gesture for it. Returns the gesture and
+    /// the place of the picked account in `accounts`. A check that cannot ask this refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`NoGesture`] when no account was picked or there is no gesture.
+    fn ask_which(
+        &self,
+        _uid: u32,
+        _rp_id: &str,
+        _accounts: &[Account],
+        _cancel: &Cancel,
+    ) -> Result<(Gesture, usize), NoGesture> {
+        Err(NoGesture::Refused)
+    }
 }
 
 /// The presence check of an Agent without a prompt window: it cannot verify and refuses every
@@ -543,11 +574,12 @@ impl PasskeyBackend {
         self
     }
 
-    /// The sign-in candidates of `request`, at most [`MAX_ALLOW_TRIES`], before any prompt.
+    /// The sign-in candidates of `request`, before any prompt.
     ///
     /// With an allow list: each self-contained ID this Agent made for this relying party, and
-    /// each ID the index holds for it. Without one: the index's records for the relying party, newest
-    /// first. An index that cannot be trusted gives `Err`.
+    /// each ID the index holds for it, at most [`MAX_ALLOW_TRIES`]. Without one: all the index's
+    /// records for the relying party, newest first, of which the person picks one. An index that
+    /// cannot be trusted gives `Err`.
     fn candidates(
         &self,
         uid: u32,
@@ -559,11 +591,7 @@ impl PasskeyBackend {
                 return Ok(Vec::new());
             };
             let records = index.for_rp(uid, rp_hash)?;
-            return Ok(records
-                .into_iter()
-                .take(MAX_ALLOW_TRIES)
-                .map(Candidate::Resident)
-                .collect());
+            return Ok(records.into_iter().map(Candidate::Resident).collect());
         }
         let root = self.keys.root_public(uid);
         let mut found = Vec::new();
@@ -656,7 +684,7 @@ impl PasskeyBackend {
     ) -> Answer {
         let mut excluded = false;
         // 2. The candidates, before any prompt.
-        let candidates = match command {
+        let mut candidates = match command {
             Command::GetAssertion => match self.candidates(uid, request, &rp_hash) {
                 Ok(found) if !found.is_empty() => found,
                 // None, or an index that cannot be trusted: never a fallback.
@@ -683,9 +711,24 @@ impl PasskeyBackend {
                 Vec::new()
             }
         };
-        // 3. One gesture, after the request is announced as waiting.
+        // 3. One gesture, after the request is announced as waiting. With several passkeys and no
+        // allow list the person picks one first, and it alone goes further.
         waiting();
-        let gesture = match self.presence.ask(uid, &request.rp_id, cancel) {
+        let asked = if request.allow_list.is_empty() && candidates.len() > 1 {
+            let accounts: Vec<Account> = candidates.iter().map(Candidate::account).collect();
+            self.presence
+                .ask_which(uid, &request.rp_id, &accounts, cancel)
+                .and_then(|(gesture, picked)| {
+                    if picked >= candidates.len() {
+                        return Err(NoGesture::Refused);
+                    }
+                    candidates = vec![candidates.swap_remove(picked)];
+                    Ok(gesture)
+                })
+        } else {
+            self.presence.ask(uid, &request.rp_id, cancel)
+        };
+        let gesture = match asked {
             Ok(gesture) => gesture,
             Err(NoGesture::Refused) => return status(OPERATION_DENIED),
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
@@ -841,6 +884,22 @@ impl Candidate {
         match self {
             Self::Blob { id, .. } => id.clone(),
             Self::Resident(record) => credindex::resident_id(&record.handle),
+        }
+    }
+
+    /// What the person sees of it when they pick an account. A self-contained ID carries no name.
+    fn account(&self) -> Account {
+        match self {
+            Self::Blob { .. } => Account {
+                name: String::new(),
+                display_name: String::new(),
+                created_at: 0,
+            },
+            Self::Resident(record) => Account {
+                name: record.user_name.clone().unwrap_or_default(),
+                display_name: record.user_display_name.clone().unwrap_or_default(),
+                created_at: record.created_at,
+            },
         }
     }
 

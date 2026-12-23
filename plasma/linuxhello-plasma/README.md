@@ -45,6 +45,8 @@ It listens on a thread of its own and reads only signals whose sender is the Age
 | | What it does |
 | :-- | :-- |
 | `load()` | Asks the Agent which request waits, and sets `website` to the site's name as the Agent gives it, such as `bank.example` |
+| `accountsJson` | The accounts to pick from when several passkeys fit, as a JSON list with `name`, `displayName` and `createdAt`; empty when there is nothing to pick |
+| `choose(number)` | Tells the Agent which account the person picked, by its place in the list. It counts once; `chosen` then holds the number, and before that it is `-1`. No touch and no PIN counts before the choice ([ADR-0020](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0020-presence-and-verification.md)) |
 | `askMethods()` | Asks the Agent what can answer the request at this moment. `fingerprint` is then true only while the fingerprint reader runs for it, and `pin` when the request takes a PIN, so the window does not ask for a touch that nothing reads |
 | `refuse()` | Tells the Agent that the person refused the request that is shown |
 | `sendPin(pin)` | Tells the Agent that a PIN follows for the request that is shown, and then sends it on the Agent's PIN socket, never as a D-Bus message ([ADR-0021](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0021-pin-transport.md)) |
