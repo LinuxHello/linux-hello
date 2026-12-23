@@ -454,9 +454,8 @@ fn sign_in_world() -> Option<(SoftTpm, Dialogue, Tpm, Blobs, Credential)> {
 /// The hash of the website the passkey is for.
 const WEBSITE: [u8; 32] = [1; 32];
 
-/// What the provider does for a sign-in with the PIN: the check, then the signature.
+/// What the provider does for a sign-in with the PIN: the signature, which checks the PIN too.
 fn sign_in(tpm: &mut Tpm, root: &Blobs, passkey: &Credential) {
-    assert_eq!(tpm.verify(root, &OLD), Ok(true));
     let signed = tpm.sign_with_credential(
         root,
         None,
@@ -471,7 +470,7 @@ fn sign_in(tpm: &mut Tpm, root: &Blobs, passkey: &Credential) {
 
 /// The most TPM commands of one sign-in. Through the kernel's resource manager each one costs
 /// tens of milliseconds, so this is what makes a sign-in fast or slow (#688, spike 0154).
-const COMMANDS_PER_SIGN_IN: usize = 19;
+const COMMANDS_PER_SIGN_IN: usize = 12;
 
 #[test]
 fn a_sign_in_sends_few_tpm_commands() {
@@ -509,6 +508,8 @@ fn every_command_with_a_secret_runs_in_a_salted_session() {
     let Some((_soft, dialogue, mut tpm, root, passkey)) = sign_in_world() else {
         return;
     };
+    // A request that uses no key has the PIN checked on its own.
+    assert_eq!(tpm.verify(&root, &OLD), Ok(true));
     sign_in(&mut tpm, &root, &passkey);
     // Making the child that proves the PIN, loading the keys under the root key, the keyed hash
     // that comes back as the passkey's password, and the signature.
