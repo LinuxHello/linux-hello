@@ -7,12 +7,12 @@ owner: "@atterdag"
 concepts: [prototype, pam, pin, tpm, fingerprint, install]
 tags: [guide, prototype]
 sources: ["../scripts/prototype/install.sh", "../scripts/prototype/uninstall.sh", "https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0023-pam-module-and-login-failure.md"]
-date: 2026-11-29
+date: 2026-12-23
 ---
 
 # Trying the first prototype
 
-This guide is for someone who wants to try Linux Hello on their own computer before it is finished. It says what the prototype can do, how to install it with one script, how to try it, what to do when something goes wrong, and how to remove it. After reading it you can unlock `sudo` with a PIN or a fingerprint and know which parts are not there yet.
+This guide is for someone who wants to try Linux Hello on their own computer before it is finished. It says what the prototype can do, how to install it with one script, how to try it, what to do when something goes wrong, and how to remove it. After reading it you can unlock `sudo` with a PIN or a fingerprint, make a passkey, and know which parts are not there yet.
 
 ## What the prototype is
 
@@ -26,7 +26,9 @@ The prototype has these parts, all built and tested in a virtual machine:
 - **The KeePassXC bridge**, a small program that opens the file in which you can keep passkeys that may be copied to another computer. It runs only while it answers a request. [Your passkey file](passkey-file.md) says how to set that file up.
 - **The PAM module**, `pam_linuxhello.so`. PAM (Pluggable Authentication Modules) is the library that `sudo`, the login screen and the lock screen use to ask "is this the user?". The module asks the Agent and passes its answer on.
 
-What it does **not** do yet: passkeys in the browser (the virtual security key exists only as an experiment), the system settings page of Plasma, and resetting a forgotten PIN (for now, uninstall with `--purge` and set a new one). A login screen of Linux Hello's own exists as an option (`--greeter`, below).
+Three more parts are options of the installer, described below: a login screen of Linux Hello's own (`--greeter`), a page in Plasma's System Settings (`--settings`), and passkeys (`--passkeys`).
+
+What it does **not** do yet: show its own prompt on the lock screen, which shows Linux Hello's question as text, and lead you through the first setup. If you forget your PIN, the page in System Settings resets it. Without that page, uninstall with `--purge` and set a new PIN. Both ways delete the passkeys kept in the TPM.
 
 ## What happens at `sudo`
 
@@ -60,13 +62,20 @@ From a clone of this repository:
 scripts/prototype/install.sh
 ```
 
-It builds the four programs, installs them where a package would (`/usr/libexec/linuxhello/`, `/usr/bin/linuxhello-ctl`, `/usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so`), installs the bus policy, the AppArmor profiles, the polkit rule (which lets the Agent use the fingerprint sensor for you) and the two systemd units, starts the services and adds one line to `/etc/pam.d/sudo`. A copy of the original file is kept as `/etc/pam.d/sudo.linuxhello-orig`. Every step asks `sudo` for itself; nothing runs as root that you cannot see in the script.
+It builds the programs, installs them where a package would (`/usr/libexec/linuxhello/`, `/usr/bin/linuxhello-ctl`, `/usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so`), installs the bus policy, the AppArmor profiles, the polkit rule (which lets the Agent use the fingerprint sensor for you) and the two systemd units, starts the services and adds one line to `/etc/pam.d/sudo`. A copy of the original file is kept as `/etc/pam.d/sudo.linuxhello-orig`. Every step asks `sudo` for itself; nothing runs as root that you cannot see in the script.
 
 To also use Linux Hello on the Plasma lock screen, add `--lock-screen`; it adds the same line to `/etc/pam.d/kde`, the PAM file of the lock screen, and keeps Plasma's own fingerprint and face checks away from the reader and the camera, so that only Linux Hello uses them (step 4 of "Try it with a fingerprint reader and a camera" says how). To use it when you log in on a text console (the screen you reach with Ctrl+Alt+F3), add `--console`; it adds the line to `/etc/pam.d/login`, with the context `login`. Both keep the account password working after the PIN, exactly as for `sudo`.
 
-To see Linux Hello in System Settings, add `--settings`. It installs Linux Hello's page, next to Users in the System group. It says whether Linux Hello runs and what may stop it from signing you in, lets you set or change your PIN, and lets you choose where each method works; a padlock marks what your administrator decides. It needs Qt 6 and KDE's KCMUtils for building, and names the Ubuntu packages if one is missing. `kcmshell6 kcm_linuxhello` opens the page on its own.
+To see Linux Hello in System Settings, add `--settings`. It installs Linux Hello's page, next to Users in the System group. It says whether Linux Hello runs and what may stop it from signing you in, lets you set or change your PIN, and lets you choose where each method works; a padlock marks what your administrator decides. It also records fingers and your face, sets up the [file for portable passkeys](passkey-file.md), and resets a forgotten PIN. It needs Qt 6 and KDE's KCMUtils for building, and names the Ubuntu packages if one is missing. `kcmshell6 kcm_linuxhello` opens the page on its own.
 
 To log in to the desktop with Linux Hello, add `--greeter`. It installs the Linux Hello Greeter, Linux Hello's own login screen. The greeter works with greetd, a small login service that runs PAM and starts the desktop you choose (Plasma, GNOME or any other installed one), so it replaces SDDM or GDM as the login screen. The installer needs greetd, cage (a compositor that shows one program full screen, in which greetd runs the greeter) and Qt 6, and names the Ubuntu packages if one is missing. It builds the greeter and its QML plugin in `plasma/`, installs the program as `/usr/bin/linuxhello-greeter` and its QML files under `/usr/lib/linuxhello/qml` and `/usr/share/linuxhello/greeter`, sets greetd's command in `/etc/greetd/config.toml` to `cage -s -- linuxhello-greeter` (keeping the original as `config.toml.linuxhello-orig`), and adds the Linux Hello line to `/etc/pam.d/login`, which greetd's own PAM file includes. It also lets the account greetd runs the greeter as (`_greetd` on Ubuntu) follow the login attempts that root starts, so that the greeter can show which method is running: the Agent's unit gets a small file, `/etc/systemd/system/linuxhello-agent.service.d/50-greeter-prompt-host.conf`, that names that account. The greeter's account is told only about logins, never about `sudo` or the lock screen. It does not switch your login screen by itself while another one is enabled; at the end it prints the commands that do (for SDDM: `sudo systemctl disable sddm && sudo systemctl enable greetd`, then reboot). The greeter shows PAM's question above the field and every line Linux Hello sends in a coloured card, and warns when the Agent does not run; see [plasma/linuxhello-greeter](../plasma/linuxhello-greeter/README.md).
+
+To make and use passkeys, add `--passkeys`. A passkey is a key that signs you in to a website without a password. The option installs two programs, each confined by an AppArmor profile of its own:
+
+- **The virtual security key.** A small helper creates a security key in software through `/dev/uhid`, the kernel's way to make such a device without hardware. Browsers see it as they would see a USB key. It appears only while your session is in front and unlocked, and only your account can open it. The helper holds no keys: it passes each request to the Agent.
+- **The passkey window.** It opens for each request, names the website, and asks for your fingerprint or your PIN. Only the Agent can start it. It needs a Wayland session, the kind Plasma starts by default.
+
+The option also installs three udev rules (udev decides who may open a device file) and loads the kernel module `uhid`. It needs Qt 6 for building; on Ubuntu's cloud images the module is in the package `linux-modules-extra`. The installer names what is missing before it changes anything. Running the installer again without `--passkeys` switches the virtual key off.
 
 ## Try it
 
@@ -92,6 +101,19 @@ To log in to the desktop with Linux Hello, add `--greeter`. It installs the Linu
    ```
 
 4. Change the PIN with `linuxhello-ctl pin change`.
+
+## Try a passkey
+
+This section needs `--passkeys` and a PIN. In a virtual machine, a program that speaks to the virtual key as a browser does made passkeys and signed in with them. **No real browser has been tried yet**, so yours may be the first, and a failure is a finding. Use a website made for testing passkeys or a throwaway account, never an account you cannot lose: the prototype may lose your passkeys.
+
+1. Look for the key. `linuxhello-ctl status` must report nothing severe, and `systemctl is-active linuxhello-ctap` must say `active`.
+2. On the website, choose to create a passkey. When the browser asks where to keep it, choose **security key**, not "this device" and not a phone.
+3. A Linux Hello window opens and names the website. Touch the fingerprint reader, or type your PIN and press Enter. **Refuse** or the Escape key makes nothing.
+4. Sign out of the website and sign in again with the passkey. The same window opens.
+
+If you made several passkeys for the website, the window asks first which account you mean. The passkey is kept in the TPM and cannot leave this computer. A website that your policy sends to KeePassXC gets a portable one instead; [Your passkey file](passkey-file.md) says how to set that up.
+
+If no window opens, look at `journalctl -u linuxhello-agent -u linuxhello-ctap -b`. The virtual key offers to check who you are only once a PIN is set.
 
 ## Try it with a fingerprint reader and a camera
 

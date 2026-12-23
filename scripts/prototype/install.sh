@@ -13,18 +13,20 @@
 #                                                for greetd, and enable for greetd's login (/etc/pam.d/login)
 #   scripts/prototype/install.sh --face          switch on the face helper, which runs Howdy with the camera
 #   scripts/prototype/install.sh --settings      also install Linux Hello's page in System Settings
+#   scripts/prototype/install.sh --passkeys      also install the virtual security key that browsers see and
+#                                                the window that asks you to confirm a passkey (#723)
 #   scripts/prototype/install.sh --no-build      install what target/ already holds
 #
 # It changes the machine: it creates two system users, installs files under /usr, /etc and /var,
-# loads two AppArmor profiles, enables and starts two units, and edits /etc/pam.d/sudo (and kde, login,
+# loads AppArmor profiles, enables and starts systemd units, and edits /etc/pam.d/sudo (and kde, login,
 # and with --greeter /etc/greetd/config.toml), keeping a copy of each original next to it.
 # scripts/prototype/uninstall.sh undoes all of it.
 # Keep a root shell open while you try it: `sudo -s` in another terminal.
 #
 # Needs: Ubuntu 24.04 or 26.04 with AppArmor, systemd and a TPM 2.0 (/dev/tpmrm0); cargo with the
 # x86_64-unknown-linux-musl target; the TSS2 runtime libraries (the script names the packages if
-# they are missing); for --greeter, greetd, cage and Qt 6; for --settings, Qt 6 and KDE's KCMUtils
-# (the script names the packages).
+# they are missing); for --greeter, greetd, cage and Qt 6; for --settings, Qt 6 and KDE's KCMUtils;
+# for --passkeys, Qt 6 and the kernel module uhid (the script names the packages).
 # Idempotent: running it again reinstalls and leaves one Linux Hello line per PAM file.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -35,6 +37,7 @@ console=no
 greeter=no
 face=no
 settings=no
+passkeys=no
 build=yes
 for arg in "$@"; do
   case "$arg" in
@@ -43,8 +46,9 @@ for arg in "$@"; do
     --greeter) greeter=yes ;;
     --face) face=yes ;;
     --settings) settings=yes ;;
+    --passkeys) passkeys=yes ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -95,6 +99,13 @@ if [[ $greeter == yes ]]; then
   [[ -f /etc/pam.d/greetd ]] || die "/etc/pam.d/greetd not found"
 fi
 
+passkeys_packages="qt6-base-dev qt6-base-dev-tools qt6-declarative-dev qt6-wayland qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates qml6-module-qtquick-window"
+if [[ $passkeys == yes ]]; then
+  [[ -x /usr/lib/qt6/bin/qmake ]] || die "--passkeys needs Qt 6: sudo apt install $passkeys_packages"
+  modinfo uhid >/dev/null 2>&1 \
+    || die "--passkeys needs the kernel module uhid: sudo apt install linux-modules-extra-$(uname -r)"
+fi
+
 musl=$root/target/x86_64-unknown-linux-musl/release
 rel=$root/target/release
 if [[ $build == yes ]]; then
@@ -117,6 +128,17 @@ if [[ $greeter == yes && $build == yes ]]; then
   step "building (release): the greeter and the Agent Link plugin, against this system's Qt"
   (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release)
   QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
+fi
+if [[ $passkeys == yes && $build == yes ]]; then
+  step "building (release): the virtual security key, the passkey window and the Agent Link plugin"
+  cargo build --release --target x86_64-unknown-linux-musl -p linuxhello-ctap
+  (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release -p linuxhello-prompt)
+  QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
+fi
+if [[ $passkeys == yes ]]; then
+  for f in "$musl/linuxhello-ctap" "$plasma/linuxhello-prompt" "$plasma/qml/io/github/LinuxHello/AgentLink/qmldir"; do
+    [[ -f "$f" ]] || die "$f not found (run without --no-build)"
+  done
 fi
 for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$musl/linuxhello-face-helper" "$musl/linuxhello-kpxc-bridge" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
   [[ -f "$f" ]] || die "$f not found (run without --no-build)"
@@ -196,6 +218,30 @@ if [[ $greeter == yes ]]; then
   echo "   $host_dropin: $greeter_user is a prompt host"
 fi
 
+# --passkeys: the helper that shows browsers a virtual security key (ADR-0030) and the window in which
+# a person confirms a passkey, which only the Agent starts (ADR-0034). The udev rules go in before the
+# helper starts: they let its group, and nobody else, open /dev/uhid, and give each key to its owner.
+if [[ $passkeys == yes ]]; then
+  step "installing the virtual security key and the passkey window (--passkeys)"
+  sudo install -D -m755 "$musl/linuxhello-ctap" /usr/libexec/linuxhello/linuxhello-ctap
+  sudo install -D -m755 "$plasma/linuxhello-prompt" /usr/libexec/linuxhello/linuxhello-prompt
+  sudo install -D -m644 -t /usr/share/linuxhello/prompt "$root"/plasma/linuxhello-prompt/qml/*.qml
+  sudo install -D -m644 -t /usr/lib/linuxhello/qml/io/github/LinuxHello/AgentLink \
+    "$plasma"/qml/io/github/LinuxHello/AgentLink/{libio_github_LinuxHello_AgentLink.so,qmldir,plugin.qmltypes}
+  sudo install -m644 "$sec/dbus/io.github.LinuxHello.Ctap1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf
+  sudo install -m644 "$rules/51-linuxhello-prompt.rules" /etc/polkit-1/rules.d/51-linuxhello-prompt.rules
+  sudo install -m644 "$sec/apparmor/linuxhello-ctap" /etc/apparmor.d/linuxhello-ctap
+  sudo install -m644 "$sec/apparmor/linuxhello-prompt" /etc/apparmor.d/linuxhello-prompt
+  sudo install -m644 "$sec/systemd/linuxhello-ctap.service" /usr/lib/systemd/system/linuxhello-ctap.service
+  sudo install -m644 "$sec/systemd/linuxhello-prompt@.service" "/usr/lib/systemd/system/linuxhello-prompt@.service"
+  sudo install -D -m644 -t /usr/lib/udev/rules.d "$sec"/udev/7[012]-linuxhello-*.rules
+  sudo apparmor_parser -r /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt
+  sudo modprobe uhid
+  sudo udevadm control --reload
+  sudo udevadm trigger --action=add /sys/devices/virtual/misc/uhid
+  sudo udevadm settle
+fi
+
 step "loading the profiles and starting the services"
 sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-kpxc-bridge /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
 sudo systemctl reload dbus
@@ -216,6 +262,13 @@ for _ in $(seq 10); do
 done
 busctl --system list --no-pager 2>/dev/null | grep -q '^io.github.LinuxHello.Agent1 ' \
   || die "the Agent did not start: journalctl -u linuxhello-agent -u linuxhello-tpm-provider -b"
+# Like the face helper: a run without --passkeys switches the virtual key off, and no key stays.
+if [[ $passkeys == yes ]]; then
+  sudo systemctl enable linuxhello-ctap >/dev/null 2>&1
+  sudo systemctl restart linuxhello-ctap || die "the virtual security key did not start: journalctl -u linuxhello-ctap -b"
+else
+  sudo systemctl disable --now linuxhello-ctap >/dev/null 2>&1 || true
+fi
 
 # Adds the Linux Hello line to a PAM file, once, keeping the original as <file>.linuxhello-orig the
 # first time. Where it goes is pam-insert.awk's rule: directly before "@include common-auth", so that
@@ -321,4 +374,7 @@ Installed. Next:
 
 Undo everything with scripts/prototype/uninstall.sh. See docs/prototype.md.
 EOF
+if [[ $passkeys == yes ]]; then
+  printf '\nPasskeys: set a PIN first, then choose "security key" when a website offers to make a passkey.\n'
+fi
 if [[ $greeter == yes ]]; then printf '\nThe greeter is installed. To use it:\n\n%s\n' "$greeter_next"; fi

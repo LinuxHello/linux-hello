@@ -1,6 +1,6 @@
 # Linux Hello's page in System Settings
 
-This folder holds Linux Hello's page in KDE's System Settings, where a person will see whether Linux Hello runs, set or change their PIN, and choose where each sign-in method works ([#322](https://github.com/LinuxHello/linux-hello/issues/322)). Linux Hello is a program that lets a person sign in on a Linux desktop with their face, a finger or a PIN; the *Agent* is its system service that runs those checks.
+This folder holds Linux Hello's page in KDE's System Settings, where a person sees whether Linux Hello runs, sets or changes their PIN, and chooses where each sign-in method works ([#322](https://github.com/LinuxHello/linux-hello/issues/322)). Linux Hello is a program that lets a person sign in on a Linux desktop with their face, a finger or a PIN; the *Agent* is its system service that runs those checks.
 
 **State:** built and tested in the desktop test VM. The page lists in System Settings next to Users and has four parts:
 

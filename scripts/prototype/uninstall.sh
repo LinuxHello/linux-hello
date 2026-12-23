@@ -49,7 +49,28 @@ if [[ -f "$config.linuxhello-orig" ]] && grep -qF "$MARK" "$config"; then
   sudo rm -f "$config.linuxhello-orig"
   echo "gave greetd its own command back in $config (sudo systemctl restart greetd shows it)"
 fi
-sudo rm -rf /usr/lib/linuxhello/qml /usr/share/linuxhello/greeter
+# What install.sh --passkeys added. The helper stops first, and every virtual key goes with it; a
+# profile is never unloaded while its program still runs.
+sudo systemctl disable --now linuxhello-ctap >/dev/null 2>&1 || true
+sudo systemctl stop 'linuxhello-prompt@*.service' >/dev/null 2>&1 || true
+if [[ -n $(systemctl list-units --state=active,activating,deactivating --no-legend --plain linuxhello-ctap.service 'linuxhello-prompt@*.service') ]]; then
+  echo "the virtual security key or its window is still running; stopped before unloading its AppArmor profile. Run this script again." >&2
+  exit 1
+fi
+sudo apparmor_parser -R /etc/apparmor.d/linuxhello-ctap 2>/dev/null || true
+sudo apparmor_parser -R /etc/apparmor.d/linuxhello-prompt 2>/dev/null || true
+sudo rm -f /usr/libexec/linuxhello/linuxhello-ctap /usr/libexec/linuxhello/linuxhello-prompt \
+  /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt \
+  /etc/polkit-1/rules.d/51-linuxhello-prompt.rules \
+  /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf \
+  /usr/lib/systemd/system/linuxhello-ctap.service /usr/lib/systemd/system/linuxhello-prompt@.service
+if compgen -G '/usr/lib/udev/rules.d/7[012]-linuxhello-*.rules' >/dev/null; then
+  sudo rm -f /usr/lib/udev/rules.d/7[012]-linuxhello-*.rules
+  # Without the rule udev leaves /dev/uhid as it is, so it is given back to root here.
+  sudo udevadm control --reload
+  if [[ -c /dev/uhid ]]; then sudo chown root:root /dev/uhid; sudo chmod 600 /dev/uhid; fi
+fi
+sudo rm -rf /usr/lib/linuxhello/qml /usr/share/linuxhello/greeter /usr/share/linuxhello/prompt
 # What install.sh --settings added: the System Settings page and the Agent Link in Qt's own folders.
 if [[ -x /usr/lib/qt6/bin/qtpaths ]]; then
   sudo rm -f "$(/usr/lib/qt6/bin/qtpaths --query QT_INSTALL_PLUGINS)/plasma/kcms/systemsettings/kcm_linuxhello.so"
