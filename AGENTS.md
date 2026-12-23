@@ -137,7 +137,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
-cargo audit
+bash scripts/ci/cargo-audit.sh   # every Cargo.lock in the repository
 bash scripts/ci/unsafe-policy.sh
 scripts/ci/fuzz.sh 60          # every cargo-fuzz target, 60 s each, pinned nightly
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
