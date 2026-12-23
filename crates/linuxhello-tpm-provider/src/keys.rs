@@ -62,7 +62,7 @@ use tss_esapi::structures::{
     PublicKeyedHashParameters, RsaExponent, SymmetricDefinition, SymmetricDefinitionObject,
 };
 use tss_esapi::traits::{Marshall, UnMarshall};
-use tss_esapi::utils::create_restricted_decryption_rsa_public;
+use tss_esapi::utils::{create_restricted_decryption_rsa_public, TpmsContext};
 use tss_esapi::{Context, TctiNameConf};
 
 use zeroize::Zeroizing;
@@ -102,11 +102,18 @@ pub enum TpmError {
 }
 
 /// A connection to a TPM, with the storage primary the root keys hang under.
+///
+/// The primary is not kept loaded. The kernel's resource manager saves and restores every loaded
+/// key around each command, which costs far more than the command itself (spike 0154), so a key is
+/// loaded only while a command needs it (`the_storage_primary_is_loaded_only_while_a_command_names_it`).
 pub struct Tpm {
     /// The TSS2 context.
     context: Context,
-    /// The storage primary of the owner hierarchy.
-    primary: KeyHandle,
+    /// The storage primary of the owner hierarchy, as the TPM saved it: encrypted by this TPM, and
+    /// of use to no other.
+    saved_primary: TpmsContext,
+    /// The primary while [`Tpm::with_primary`] has it loaded.
+    loaded_primary: Option<KeyHandle>,
 }
 
 impl Tpm {
@@ -120,20 +127,62 @@ impl Tpm {
     pub fn open(tcti: &str) -> Result<Self, TpmError> {
         let tcti = TctiNameConf::from_str(tcti).map_err(failed)?;
         let mut context = Context::new(tcti).map_err(failed)?;
-        let primary = context
-            .execute_with_nullauth_session(|c| {
-                c.create_primary(
-                    Hierarchy::Owner,
-                    storage_template()?,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            })
-            .map_err(failed)?
-            .key_handle;
-        Ok(Self { context, primary })
+        let primary = make_primary(&mut context).map_err(failed)?;
+        let saved = context.context_save(primary.into());
+        let _ = context.flush_context(primary.into());
+        Ok(Self {
+            context,
+            saved_primary: saved.map_err(failed)?,
+            loaded_primary: None,
+        })
+    }
+
+    /// Runs `step` with the storage primary loaded, and unloads it after. Within `step` a second
+    /// call uses the primary that is loaded already, so it never takes two of the few places a TPM
+    /// has for keys.
+    ///
+    /// A saved primary that the TPM no longer takes is made again, from the same template: the TPM
+    /// forgets what it saved when it is reset, and the same template gives the same key
+    /// (`a_primary_the_tpm_has_forgotten_is_made_again`).
+    fn with_primary<T>(
+        &mut self,
+        step: impl FnOnce(&mut Self, KeyHandle) -> Result<T, TpmError>,
+    ) -> Result<T, TpmError> {
+        if let Some(primary) = self.loaded_primary {
+            return step(self, primary);
+        }
+        let primary = match self.context.context_load(self.saved_primary.clone()) {
+            Ok(handle) => KeyHandle::from(handle),
+            Err(_) => {
+                let made = make_primary(&mut self.context).map_err(classify)?;
+                if let Ok(saved) = self.context.context_save(made.into()) {
+                    self.saved_primary = saved;
+                }
+                made
+            }
+        };
+        self.loaded_primary = Some(primary);
+        let done = step(self, primary);
+        self.loaded_primary = None;
+        let _ = self.context.flush_context(primary.into());
+        done
+    }
+
+    /// Loads a key of the storage primary from its two halves. Loading names no secret, and the
+    /// primary has an empty password that everybody knows, so it is given as it is; a session made
+    /// for it would be two commands more and protect nothing.
+    fn load_under_primary(
+        &mut self,
+        public: Public,
+        private: Private,
+    ) -> Result<KeyHandle, TpmError> {
+        self.with_primary(|tpm, primary| {
+            tpm.context
+                .execute_with_session(Some(AuthSession::Password), |c| {
+                    c.load(primary, private, public)
+                })
+                .map_err(classify)
+        })
     }
 
     /// The limits the TPM reports for wrong authorisations, read from the TPM at each call. Only
@@ -230,15 +279,16 @@ impl Tpm {
     /// [`TpmError`] when the TPM refuses.
     pub fn enrol(&mut self, auth: &[u8; AUTH_BYTES]) -> Result<Blobs, TpmError> {
         let auth = auth_of(auth)?;
-        let primary = self.primary;
         // There is no record yet to name a key to trust, so this one session is salted to the
         // primary, whose public area is the TPM's own answer (R-25, #367).
-        let session = self.encrypted_session(primary)?;
-        let created = self.context.execute_with_session(Some(session), |c| {
-            c.create(primary, storage_template()?, Some(auth), None, None, None)
-        });
-        self.end(session);
-        let created = created.map_err(classify)?;
+        let created = self.with_primary(|tpm, primary| {
+            let session = tpm.encrypted_session(primary)?;
+            let created = tpm.context.execute_with_session(Some(session), |c| {
+                c.create(primary, storage_template()?, Some(auth), None, None, None)
+            });
+            tpm.end(session);
+            created.map_err(classify)
+        })?;
         blobs_of(&created.out_public, &created.out_private)
     }
 
@@ -255,13 +305,14 @@ impl Tpm {
     /// [`TpmError`] when the TPM refuses, or answers with a key that is not of the template.
     pub fn make_agent_key(&mut self, auth: &[u8; AUTH_BYTES]) -> Result<Blobs, TpmError> {
         let auth = auth_of(auth)?;
-        let primary = self.primary;
-        let session = self.encrypted_session(primary)?;
-        let created = self.context.execute_with_session(Some(session), |c| {
-            c.create(primary, agent_key_template()?, Some(auth), None, None, None)
-        });
-        self.end(session);
-        let created = created.map_err(classify)?;
+        let created = self.with_primary(|tpm, primary| {
+            let session = tpm.encrypted_session(primary)?;
+            let created = tpm.context.execute_with_session(Some(session), |c| {
+                c.create(primary, agent_key_template()?, Some(auth), None, None, None)
+            });
+            tpm.end(session);
+            created.map_err(classify)
+        })?;
         check_agent_key_template(&created.out_public)?;
         blobs_of(&created.out_public, &created.out_private)
     }
@@ -340,18 +391,17 @@ impl Tpm {
         new: &[u8; AUTH_BYTES],
         unlock: Option<&Unlock>,
     ) -> Result<Blobs, TpmError> {
-        let key = self.load_root(blobs, unlock)?;
-        let primary = self.primary;
         let old = auth_of(old)?;
         let new = auth_of(new)?;
-        let session = self.encrypted_session(key);
-        let changed = session.and_then(|session| {
-            let changed = self.context.tr_set_auth(key.into(), old).and_then(|()| {
-                self.context.execute_with_session(Some(session), |c| {
+        let key = self.load_root(blobs, unlock)?;
+        let changed = self.with_primary(|tpm, primary| {
+            let session = tpm.encrypted_session(key)?;
+            let changed = tpm.context.tr_set_auth(key.into(), old).and_then(|()| {
+                tpm.context.execute_with_session(Some(session), |c| {
                     c.object_change_auth(key.into(), primary.into(), new)
                 })
             });
-            self.end(session);
+            tpm.end(session);
             changed.map_err(classify)
         });
         let _ = self.context.flush_context(key.into());
@@ -392,22 +442,25 @@ impl Tpm {
             unlock.and_then(|unlock| unlock.match_branch.as_ref()),
         )?;
         let private = Private::try_from(blobs.private.clone()).map_err(failed)?;
-        let primary = self.primary;
-        let loaded = self
-            .context
-            .execute_with_nullauth_session(|c| c.load(primary, private, public));
-        match loaded {
-            Ok(key) => {
-                let _ = self.context.flush_context(key.into());
-                Ok(true)
+        self.with_primary(|tpm, primary| {
+            let loaded = tpm
+                .context
+                .execute_with_session(Some(AuthSession::Password), |c| {
+                    c.load(primary, private, public)
+                });
+            match loaded {
+                Ok(key) => {
+                    let _ = tpm.context.flush_context(key.into());
+                    Ok(true)
+                }
+                Err(tss_esapi::Error::Tss2Error(rc))
+                    if rc.kind() == Some(Tss2ResponseCodeKind::Integrity) =>
+                {
+                    Ok(false)
+                }
+                Err(error) => Err(classify(error)),
             }
-            Err(tss_esapi::Error::Tss2Error(rc))
-                if rc.kind() == Some(Tss2ResponseCodeKind::Integrity) =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(classify(error)),
-        }
+        })
     }
 
     /// The keyed hashes of `inputs`, made in the TPM with the user's *history key* (ADR-0021,
@@ -536,10 +589,7 @@ impl Tpm {
             unlock.and_then(|unlock| unlock.match_branch.as_ref()),
         )?;
         let private = Private::try_from(blobs.private.clone()).map_err(failed)?;
-        let primary = self.primary;
-        self.context
-            .execute_with_nullauth_session(|c| c.load(primary, private, public))
-            .map_err(classify)
+        self.load_under_primary(public, private)
     }
 
     /// Uses the loaded root key as a parent, which needs its authorisation: makes a throwaway child
@@ -567,7 +617,9 @@ impl Tpm {
 
     /// A salted HMAC session whose parameters are encrypted both ways, with AES-128 in CFB mode and
     /// SHA-256. The salt is encrypted to `salt_key`, so the session key cannot be derived from what
-    /// crosses the TPM interface. One session serves one command; [`Self::end`] removes it.
+    /// crosses the TPM interface. One session serves one operation, however many commands that is:
+    /// both sides choose a new nonce for each command, which the encryption and the HMAC depend on.
+    /// [`Self::end`] removes it.
     ///
     /// Which key: a check and a change salt to the root key they loaded from the record, an
     /// enrolment to the primary. The TPM stack encrypts the salt to the public area it holds for the
@@ -604,14 +656,27 @@ impl Tpm {
             )
             .map_err(classify)?
             .ok_or_else(|| TpmError::Failed("the TPM gave no session".to_string()))?;
+        if let Err(error) = self.encrypt(session, question, answer) {
+            self.end(session);
+            return Err(failed(error));
+        }
+        Ok(session)
+    }
+
+    /// Says what the next commands in `session` encrypt: their first parameter if `question`, that
+    /// of the answer if `answer`. Asks the TPM nothing.
+    fn encrypt(
+        &mut self,
+        session: AuthSession,
+        question: bool,
+        answer: bool,
+    ) -> Result<(), tss_esapi::Error> {
         let (attributes, mask) = SessionAttributesBuilder::new()
             .with_decrypt(question)
             .with_encrypt(answer)
             .build();
         self.context
             .tr_sess_set_attributes(session, attributes, mask)
-            .map_err(failed)?;
-        Ok(session)
     }
 
     /// Removes a session that a command did not consume (a refused command leaves it). An error is
@@ -620,6 +685,23 @@ impl Tpm {
         let handle: tss_esapi::handles::SessionHandle = session.into();
         let _ = self.context.flush_context(handle.into());
     }
+}
+
+/// Makes the storage primary. It has an empty password and the owner hierarchy's too, and its
+/// template is public, so no session protects anything here.
+fn make_primary(context: &mut Context) -> Result<KeyHandle, tss_esapi::Error> {
+    context
+        .execute_with_session(Some(AuthSession::Password), |c| {
+            c.create_primary(
+                Hierarchy::Owner,
+                storage_template()?,
+                None,
+                None,
+                None,
+                None,
+            )
+        })
+        .map(|made| made.key_handle)
 }
 
 /// The template of the primary and of the root keys: a restricted RSA 2048 storage key with AES-128

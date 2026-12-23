@@ -10,6 +10,7 @@ use tss_esapi::structures::{
 use tss_esapi::structures::{RsaExponent, SymmetricDefinitionObject};
 
 use super::*;
+use crate::testing::SoftTpm;
 
 /// A public area like the one `enrol` makes, with the attributes `attributes` builds on top of the
 /// standard ones, and an `auth_policy` when asked.
@@ -233,4 +234,25 @@ fn a_restricted_agent_key_is_refused() {
 #[test]
 fn a_root_key_is_not_an_agent_key() {
     assert!(check_agent_key_template(&public_with(false, None)).is_err());
+}
+
+/// The TPM forgets what it saved when it is reset. Here the saved primary is another TPM's, which
+/// this one refuses in the same way.
+#[test]
+fn a_primary_the_tpm_has_forgotten_is_made_again() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let Some(other) = SoftTpm::start() else {
+        return;
+    };
+    let mut tpm = soft.open();
+    let root = tpm.enrol(&[7; AUTH_BYTES]).unwrap();
+    tpm.saved_primary = other.open().saved_primary;
+    assert!(
+        tpm.context.context_load(tpm.saved_primary.clone()).is_err(),
+        "the control: this TPM does not take it"
+    );
+    assert_eq!(tpm.verify(&root, &[7; AUTH_BYTES]), Ok(true));
+    assert_eq!(tpm.verify(&root, &[8; AUTH_BYTES]), Ok(false));
+    let saved = tpm.context.context_load(tpm.saved_primary.clone());
+    assert!(saved.is_ok(), "the new one is saved for the next time");
 }

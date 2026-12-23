@@ -22,7 +22,7 @@ use tss_esapi::constants::tss::{TPM2_RH_NULL, TPM2_ST_HASHCHECK};
 use tss_esapi::constants::SessionType;
 use tss_esapi::handles::{KeyHandle, NvIndexHandle};
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
-use tss_esapi::interface_types::session_handles::PolicySession;
+use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::HashScheme;
 use tss_esapi::structures::{
     Auth, Digest, HashcheckTicket, MaxBuffer, Private, Public, Signature, SignatureScheme,
@@ -39,8 +39,19 @@ use super::{
     AUTH_BYTES,
 };
 
+/// The root key R while one operation uses it.
+pub(super) struct OpenRoot<'a> {
+    /// R, loaded.
+    pub(super) key: KeyHandle,
+    /// The salted session of the operation, which encrypts the parameters of its commands
+    /// ([`Tpm::encrypted_session`]). Its salt went to R, whose public half the record names.
+    pub(super) session: AuthSession,
+    /// What opens R.
+    how: RootAuth<'a>,
+}
+
 /// How each command that uses the root key R is authorised.
-pub(super) enum RootAuth<'a> {
+enum RootAuth<'a> {
     /// With R's password, the PIN, already set on R's handle.
     Pin,
     /// Through R's match branch (ADR-0029, decision 1): U open at `index`, and A's two halves and
@@ -91,12 +102,9 @@ impl Tpm {
         rp_id_hash: &[u8; 32],
     ) -> Result<Option<Credential>, TpmError> {
         let kept = site_key.map(site_key_parts).transpose()?;
-        let r = self.load_root(root, unlock)?;
-        let outcome = self
-            .set_pin(r, pin)
-            .and_then(|()| self.make_credential_under(r, &RootAuth::Pin, kept, rp_id_hash));
-        let _ = self.context.flush_context(r.into());
-        settle(outcome)
+        self.by_pin(root, unlock, pin, |tpm, root| {
+            tpm.make_credential_under(root, kept, rp_id_hash)
+        })
     }
 
     /// [`Tpm::make_credential`] with R opened through its match branch instead of the PIN
@@ -126,8 +134,8 @@ impl Tpm {
         rp_id_hash: &[u8; 32],
     ) -> Result<Option<Credential>, TpmError> {
         let kept = site_key.map(site_key_parts).transpose()?;
-        self.by_match(root, unlock, agent, agent_auth, |tpm, r, how| {
-            tpm.make_credential_under(r, how, kept, rp_id_hash)
+        self.by_match(root, unlock, agent, agent_auth, |tpm, root| {
+            tpm.make_credential_under(root, kept, rp_id_hash)
         })
     }
 
@@ -157,12 +165,9 @@ impl Tpm {
     ) -> Result<Option<[u8; 64]>, TpmError> {
         let site = site_key_parts(site_key)?;
         let credential = credential_parts(key)?;
-        let r = self.load_root(root, unlock)?;
-        let outcome = self.set_pin(r, pin).and_then(|()| {
-            self.sign_under(r, &RootAuth::Pin, site, credential, rp_id_hash, digest)
-        });
-        let _ = self.context.flush_context(r.into());
-        settle(outcome)
+        self.by_pin(root, unlock, pin, |tpm, root| {
+            tpm.sign_under(root, site, credential, rp_id_hash, digest)
+        })
     }
 
     /// [`Tpm::sign_with_credential`] with R opened through its match branch instead of the PIN,
@@ -190,8 +195,8 @@ impl Tpm {
     ) -> Result<Option<[u8; 64]>, TpmError> {
         let site = site_key_parts(site_key)?;
         let credential = credential_parts(key)?;
-        self.by_match(root, unlock, agent, agent_auth, |tpm, r, how| {
-            tpm.sign_under(r, how, site, credential, rp_id_hash, digest)
+        self.by_match(root, unlock, agent, agent_auth, |tpm, root| {
+            tpm.sign_under(root, site, credential, rp_id_hash, digest)
         })
     }
 
@@ -262,18 +267,24 @@ impl Tpm {
         }
     }
 
-    /// [`Tpm::make_credential`] once the root key is loaded at `r`.
+    /// [`Tpm::make_credential`] once the root key is open.
     fn make_credential_under(
         &mut self,
-        r: KeyHandle,
-        how: &RootAuth<'_>,
+        root: &OpenRoot<'_>,
         kept: Option<(Public, Private)>,
         rp_id_hash: &[u8; 32],
     ) -> Result<Credential, Step> {
-        let (site_key, value) = self.site_value(r, how, kept, rp_id_hash)?;
+        let (site_key, value) = self.site_value(root, kept, rp_id_hash)?;
         let password = Auth::try_from(value.to_vec())?;
-        let created = self.with_root(r, how, |c| {
-            c.create(r, credential_template()?, Some(password), None, None, None)
+        let created = self.with_root(root, |c| {
+            c.create(
+                root.key,
+                credential_template()?,
+                Some(password),
+                None,
+                None,
+                None,
+            )
         })?;
         Ok(Credential {
             site_key,
@@ -282,19 +293,18 @@ impl Tpm {
         })
     }
 
-    /// [`Tpm::sign_with_credential`] once the root key is loaded at `r`.
+    /// [`Tpm::sign_with_credential`] once the root key is open.
     fn sign_under(
         &mut self,
-        r: KeyHandle,
-        how: &RootAuth<'_>,
+        root: &OpenRoot<'_>,
         site: (Public, Private),
         (public, private): (Public, Private),
         rp_id_hash: &[u8; 32],
         digest: &[u8; 32],
     ) -> Result<[u8; 64], Step> {
-        let (_, value) = self.site_value(r, how, Some(site), rp_id_hash)?;
-        let key = self.with_root(r, how, |c| c.load(r, private, public))?;
-        let signed = self.sign_with(r, key, &value, digest);
+        let (_, value) = self.site_value(root, Some(site), rp_id_hash)?;
+        let key = self.with_root(root, |c| c.load(root.key, private, public))?;
+        let signed = self.sign_with(root.session, key, &value, digest);
         let _ = self.context.flush_context(key.into());
         signed
     }
@@ -304,7 +314,7 @@ impl Tpm {
     /// another relying party.
     fn sign_with(
         &mut self,
-        r: KeyHandle,
+        session: AuthSession,
         key: KeyHandle,
         value: &[u8; 32],
         digest: &[u8; 32],
@@ -319,7 +329,7 @@ impl Tpm {
         })?;
         // Sign answers with a signature, which is not a sized buffer, so its answer cannot be
         // encrypted; the digest still is.
-        let session = self.salted_session(r, true, false)?;
+        self.encrypt(session, true, false)?;
         let signed = self.context.execute_with_session(Some(session), |c| {
             c.sign(
                 key,
@@ -330,7 +340,6 @@ impl Tpm {
                 ticket,
             )
         });
-        self.end(session);
         let signature = signed.map_err(|error| {
             if is_wrong_auth(&error) {
                 Step::Tpm(TpmError::Failed(
@@ -350,29 +359,28 @@ impl Tpm {
     }
 
     /// The password of a passkey key for `rp_id_hash`: the keyed hash of it made with the site
-    /// key, `kept` or made now under the root key at `r`, authorised as `how` says. Returns the
+    /// key, `kept` or made now under the root key. Returns the
     /// site key's blobs with it. Loading or making the site key needs the root key's
     /// authorisation, so a wrong PIN stops here as [`Step::WrongAuth`]. The value comes back
     /// encrypted in a session salted to the root key, and is wiped when dropped.
     fn site_value(
         &mut self,
-        r: KeyHandle,
-        how: &RootAuth<'_>,
+        root: &OpenRoot<'_>,
         kept: Option<(Public, Private)>,
         rp_id_hash: &[u8; 32],
     ) -> Result<(Blobs, Zeroizing<[u8; 32]>), Step> {
         let (public, private) = match kept {
             Some(pair) => pair,
             None => {
-                let created = self.with_root(r, how, |c| {
-                    c.create(r, proof_template()?, None, None, None, None)
+                let created = self.with_root(root, |c| {
+                    c.create(root.key, proof_template()?, None, None, None, None)
                 })?;
                 (created.out_public, created.out_private)
             }
         };
         let blobs = blobs_of(&public, &private)?;
-        let site = self.with_root(r, how, |c| c.load(r, private, public))?;
-        let mac = self.hmac_with(r, site, rp_id_hash);
+        let site = self.with_root(root, |c| c.load(root.key, private, public))?;
+        let mac = self.hmac_with(root.session, site, rp_id_hash);
         let _ = self.context.flush_context(site.into());
         let mac = mac?;
         let mut value = Zeroizing::new([0_u8; 32]);
@@ -383,47 +391,65 @@ impl Tpm {
         Ok((blobs, value))
     }
 
-    /// Sets `pin` as the password of the root key at `r`, for [`RootAuth::Pin`].
-    pub(super) fn set_pin(&mut self, r: KeyHandle, pin: &[u8; AUTH_BYTES]) -> Result<(), Step> {
-        self.context.tr_set_auth(r.into(), auth_of(pin)?)?;
-        Ok(())
+    /// Runs `operation` under the root key of `root`, opened with `pin`: `Ok(None)` for a wrong
+    /// one. `unlock` is the root key's unlock index when it may have the match branch as its policy.
+    pub(super) fn by_pin<T>(
+        &mut self,
+        root: &Blobs,
+        unlock: Option<&Unlock>,
+        pin: &[u8; AUTH_BYTES],
+        operation: impl FnOnce(&mut Self, &OpenRoot<'_>) -> Result<T, Step>,
+    ) -> Result<Option<T>, TpmError> {
+        let pin = auth_of(pin)?;
+        let key = self.load_root(root, unlock)?;
+        let outcome = self
+            .context
+            .tr_set_auth(key.into(), pin)
+            .map_err(Step::from)
+            .and_then(|()| self.under_root(key, RootAuth::Pin, operation));
+        let _ = self.context.flush_context(key.into());
+        settle(outcome)
     }
 
-    /// Runs `command`, which uses the root key at `r`, authorised as `how` says. Its parameters
-    /// are encrypted in a session salted to R either way. With the PIN, that session authorises R
-    /// too, and a refused PIN is [`Step::WrongAuth`]. Through the match branch, a policy session of
-    /// its own authorises R ([`Tpm::match_session`]), and any refusal is a failure: no password is
+    /// Runs `operation` with R loaded at `key` and opened as `how` says, in one salted session that
+    /// is gone after it. The caller unloads R.
+    fn under_root<T>(
+        &mut self,
+        key: KeyHandle,
+        how: RootAuth<'_>,
+        operation: impl FnOnce(&mut Self, &OpenRoot<'_>) -> Result<T, Step>,
+    ) -> Result<T, Step> {
+        let session = self.encrypted_session(key)?;
+        let done = operation(self, &OpenRoot { key, session, how });
+        self.end(session);
+        done
+    }
+
+    /// Runs `command`, which uses the root key of `root`. Its parameters are encrypted in the
+    /// operation's session either way. With the PIN, that session authorises R too, and a refused
+    /// PIN is [`Step::WrongAuth`]. Through the match branch, a policy session made for this one
+    /// command authorises R ([`Tpm::match_session`]), and any refusal is a failure: no password is
     /// tried.
     pub(super) fn with_root<T>(
         &mut self,
-        r: KeyHandle,
-        how: &RootAuth<'_>,
+        root: &OpenRoot<'_>,
         command: impl FnOnce(&mut Context) -> tss_esapi::Result<T>,
     ) -> Result<T, Step> {
-        match how {
-            RootAuth::Pin => {
-                let session = self.encrypted_session(r)?;
-                let done = self.context.execute_with_session(Some(session), command);
-                self.end(session);
-                Ok(done?)
-            }
+        self.encrypt(root.session, true, true)?;
+        match &root.how {
+            RootAuth::Pin => Ok(self
+                .context
+                .execute_with_session(Some(root.session), command)?),
             RootAuth::Match {
                 index,
                 agent,
                 agent_auth,
             } => {
-                let policy = self.match_session(r, *index, agent.clone(), agent_auth)?;
-                let encrypted = match self.encrypted_session(r) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        self.end(policy.into());
-                        return Err(Step::Tpm(error));
-                    }
-                };
-                let done = self
-                    .context
-                    .execute_with_sessions((Some(policy.into()), Some(encrypted), None), command);
-                self.end(encrypted);
+                let policy = self.match_session(root.key, *index, agent.clone(), agent_auth)?;
+                let done = self.context.execute_with_sessions(
+                    (Some(policy.into()), Some(root.session), None),
+                    command,
+                );
                 self.end(policy.into());
                 done.map_err(|error| Step::Tpm(classify(error)))
             }
@@ -476,7 +502,7 @@ impl Tpm {
         unlock: &Unlock,
         agent: &Blobs,
         agent_auth: &[u8; AUTH_BYTES],
-        operation: impl FnOnce(&mut Self, KeyHandle, &RootAuth<'_>) -> Result<T, Step>,
+        operation: impl FnOnce(&mut Self, &OpenRoot<'_>) -> Result<T, Step>,
     ) -> Result<Option<T>, TpmError> {
         if unlock.match_branch.is_none() {
             return Err(TpmError::Failed(
@@ -497,7 +523,7 @@ impl Tpm {
                     agent: (agent_public, agent_private),
                     agent_auth,
                 };
-                let done = operation(self, r, &how);
+                let done = self.under_root(r, how, operation);
                 self.close_index(index);
                 done
             }
@@ -513,21 +539,19 @@ impl Tpm {
         }
     }
 
-    /// The keyed hash of `rp_id_hash` with the site key loaded at `site`, in a session salted to
-    /// the root key at `r` that encrypts the answer.
+    /// The keyed hash of `rp_id_hash` with the site key loaded at `site`, in the operation's
+    /// `session`, which encrypts the answer.
     fn hmac_with(
         &mut self,
-        r: KeyHandle,
+        session: AuthSession,
         site: KeyHandle,
         rp_id_hash: &[u8; 32],
     ) -> Result<Digest, Step> {
         let input = MaxBuffer::try_from(rp_id_hash.to_vec())?;
-        let session = self.encrypted_session(r)?;
-        let mac = self.context.execute_with_session(Some(session), |c| {
+        self.encrypt(session, true, true)?;
+        Ok(self.context.execute_with_session(Some(session), |c| {
             c.hmac(site.into(), input, HashingAlgorithm::Sha256)
-        });
-        self.end(session);
-        Ok(mac?)
+        })?)
     }
 }
 
@@ -603,7 +627,7 @@ fn credential_parts(blobs: &Blobs) -> Result<(Public, Private), TpmError> {
 }
 
 /// The answer of an operation under the root key: a wrong PIN is `None`.
-pub(super) fn settle<T>(outcome: Result<T, Step>) -> Result<Option<T>, TpmError> {
+fn settle<T>(outcome: Result<T, Step>) -> Result<Option<T>, TpmError> {
     match outcome {
         Ok(done) => Ok(Some(done)),
         Err(Step::WrongAuth) => Ok(None),
