@@ -15,7 +15,6 @@
 //! C4 component: `tpmKeys` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use tss_esapi::attributes::ObjectAttributesBuilder;
-use tss_esapi::handles::KeyHandle;
 use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
 use tss_esapi::structures::{
     Digest, KeyedHashScheme, Private, Public, PublicBuilder, PublicKeyedHashParameters,
@@ -27,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::wire::Password;
 
-use super::credential::{settle, RootAuth};
+use super::credential::OpenRoot;
 use super::{blobs_of, failed, Blobs, Step, Tpm, TpmError, Unlock, AUTH_BYTES};
 
 impl Tpm {
@@ -51,15 +50,12 @@ impl Tpm {
         password: &Password,
     ) -> Result<Option<Blobs>, TpmError> {
         let secret = SensitiveData::try_from(password.as_bytes()).map_err(failed)?;
-        let r = self.load_root(root, unlock)?;
-        let outcome = self.set_pin(r, pin).and_then(|()| {
-            let created = self.with_root(r, &RootAuth::Pin, |c| {
-                c.create(r, sealed_template()?, None, Some(secret), None, None)
+        self.by_pin(root, unlock, pin, |tpm, root| {
+            let created = tpm.with_root(root, |c| {
+                c.create(root.key, sealed_template()?, None, Some(secret), None, None)
             })?;
             Ok(blobs_of(&created.out_public, &created.out_private)?)
-        });
-        let _ = self.context.flush_context(r.into());
-        settle(outcome)
+        })
     }
 
     /// The password sealed in `sealed`, under the root key in `root` opened with `pin`.
@@ -79,12 +75,7 @@ impl Tpm {
         sealed: &Blobs,
     ) -> Result<Option<Password>, TpmError> {
         let parts = sealed_parts(sealed)?;
-        let r = self.load_root(root, unlock)?;
-        let outcome = self
-            .set_pin(r, pin)
-            .and_then(|()| self.unseal_under(r, &RootAuth::Pin, parts));
-        let _ = self.context.flush_context(r.into());
-        settle(outcome)
+        self.by_pin(root, unlock, pin, |tpm, root| tpm.unseal_under(root, parts))
     }
 
     /// [`Tpm::unseal_password`] with the root key opened through its match branch instead of the
@@ -107,29 +98,28 @@ impl Tpm {
         sealed: &Blobs,
     ) -> Result<Option<Password>, TpmError> {
         let parts = sealed_parts(sealed)?;
-        self.by_match(root, unlock, agent, agent_auth, |tpm, r, how| {
-            tpm.unseal_under(r, how, parts)
+        self.by_match(root, unlock, agent, agent_auth, |tpm, root| {
+            tpm.unseal_under(root, parts)
         })
     }
 
-    /// Loads the sealed object of `parts` under the root key at `r`, authorised as `how` says, and
+    /// Loads the sealed object of `parts` under the root key, and
     /// reads the password out of it. The answer comes back encrypted in a session salted to the
     /// root key.
     fn unseal_under(
         &mut self,
-        r: KeyHandle,
-        how: &RootAuth<'_>,
+        root: &OpenRoot<'_>,
         (public, private): (Public, Private),
     ) -> Result<Password, Step> {
-        let object = self.with_root(r, how, |c| c.load(r, private, public))?;
-        let read = self.salted_session(r, false, true).and_then(|session| {
-            let read = self
-                .context
-                .execute_with_session(Some(session), |c| c.unseal(object.into()));
-            self.end(session);
+        let object = self.with_root(root, |c| c.load(root.key, private, public))?;
+        let read = self
+            .encrypt(root.session, false, true)
+            .and_then(|()| {
+                self.context
+                    .execute_with_session(Some(root.session), |c| c.unseal(object.into()))
+            })
             // The PIN was proved when the object was loaded, so a refusal here is never a wrong PIN.
-            read.map_err(super::classify)
-        });
+            .map_err(super::classify);
         let _ = self.context.flush_context(object.into());
         Password::new(Zeroizing::new(read?.value().to_vec()))
             .ok_or_else(|| Step::Tpm(failed("a sealed password of another length")))
