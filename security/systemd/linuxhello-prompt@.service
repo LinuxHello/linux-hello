@@ -28,6 +28,9 @@ User=%i
 # WAYLAND_DISPLAY stays unset, so the Wayland library uses wayland-0 in that directory (spike 0616).
 Environment=XDG_RUNTIME_DIR=/run/user/%i
 Environment=QT_QPA_PLATFORM=wayland
+# Qt paints the window itself. Without this it loads Mesa's OpenGL, which has no graphics card here
+# (DevicePolicy=closed) and more than doubles the time until the window shows (#693).
+Environment=QT_QUICK_BACKEND=software
 CapabilityBoundingSet=
 AmbientCapabilities=
 NoNewPrivileges=yes

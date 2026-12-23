@@ -7,7 +7,7 @@
 # profile gives it what it needs to draw a window and to talk to the Agent, and nothing else: no
 # network, no capability, no ptrace, no home directory, no TPM, nothing of the Agent's state, and no
 # program to start. What a Qt window needs was found by running it in the test VM. The unit hides
-# every device, so Mesa, the graphics library, draws with the processor, and no device is granted.
+# every device, and Qt paints the window itself, without OpenGL (#693), so no device is granted.
 abi <abi/4.0>,
 
 include <tunables/global>
@@ -41,16 +41,13 @@ profile linuxhello-prompt /usr/libexec/linuxhello/linuxhello-prompt flags=(attac
   /usr/share/icons/*/{cursor,index}.theme r,
   /usr/share/icons/*/cursors/{,*} r,
 
-  # Mesa, which draws the window with the processor: which EGL library to load, and its settings. It
-  # also looks for a graphics card and for Vulkan; there is none in the unit, and it does without.
+  # The window is painted by Qt itself (QT_QUICK_BACKEND=software in the unit), so it needs neither a
+  # graphics card nor OpenGL or Vulkan. A library that looks for them all the same does without: the
+  # older Qt of Ubuntu 24.04 asks glvnd for an EGL library, and Mesa would load if it got an answer.
   # Denied without a log line, so that a denial in the log matters.
-  /{etc,usr/share}/glvnd/egl_vendor.d/{,*.json} r,
-  /usr/share/drirc.d/{,*.conf} r,
-  /etc/drirc r,
-  # It counts the processor's cores before it starts its threads.
-  /sys/devices/system/cpu/cpu[0-9]*/cpu_capacity r,
   deny /dev/dri/{,**} rwklx,
   deny /{etc,usr/share}/vulkan/{,**} r,
+  deny /{etc,usr/share}/glvnd/{,**} r,
 
   # The person's compositor, over its socket. Qt shares the picture with it in memory.
   network unix stream,
