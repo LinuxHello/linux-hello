@@ -42,7 +42,7 @@ deny:
 
 audit:
 	@cargo audit --version >/dev/null 2>&1 || { echo "cargo install cargo-audit --version 0.22.2 --locked"; exit 1; }
-	cargo audit
+	bash scripts/ci/cargo-audit.sh
 
 unsafe-policy:
 	bash scripts/ci/unsafe-policy.sh
