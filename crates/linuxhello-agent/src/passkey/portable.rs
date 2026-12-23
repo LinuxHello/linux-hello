@@ -308,7 +308,26 @@ pub struct Signed {
     pub user_name: String,
 }
 
-/// Why no portable passkey signed.
+/// A portable passkey to make.
+pub struct NewPasskey<'a> {
+    /// The website.
+    pub rp_id: &'a str,
+    /// The website's number for the account.
+    pub user_id: &'a [u8],
+    /// The account name; may be empty.
+    pub user_name: &'a str,
+}
+
+/// A portable passkey that is now in the person's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// The number under which the website will ask for it.
+    pub credential_id: Vec<u8>,
+    /// The public key, uncompressed SEC 1.
+    pub public_key: [u8; 65],
+}
+
+/// Why no portable passkey signed, or none was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSignature {
     /// The gesture did not open the person's keys: a wrong PIN, or a closed window.
@@ -339,6 +358,16 @@ pub trait PortableKeys: Send + Sync {
         gesture: &Gesture,
         sign_in: &SignIn<'_>,
     ) -> Result<Signed, NoSignature>;
+
+    /// Whether `uid` has set up a passkey file. Nothing is opened: it may still turn out to be gone.
+    fn has_file(&self, uid: u32) -> bool;
+
+    /// Makes `new` in the file of `uid`, opened with `gesture`.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSignature`]; the file is then unchanged.
+    fn make(&self, uid: u32, gesture: &Gesture, new: &NewPasskey<'_>) -> Result<Made, NoSignature>;
 }
 
 /// The portable passkeys in the persons' passkey files, opened by the KeePassXC bridge.
@@ -371,39 +400,17 @@ impl PortableKeys for PasskeyFile {
     }
 
     /// The bridge is asked twice: which of the passkeys are there, with the flags the website expects,
-    /// and then for the signature. The list is renewed afterwards, also when the passkey is gone.
+    /// and then for the signature.
     fn sign(
         &self,
         uid: u32,
         gesture: &Gesture,
         sign_in: &SignIn<'_>,
     ) -> Result<Signed, NoSignature> {
-        let Ok(Some(sealed)) = self.renewal.records.load_sealed(uid) else {
-            return Err(NoSignature::Failed { opened: false });
-        };
-        let password = match self.keys.unseal(uid, gesture, sealed.clone()) {
-            Ok(Some(password)) => password,
-            Ok(None) => return Err(NoSignature::NotOpened),
-            Err(_) => return Err(NoSignature::Failed { opened: false }),
-        };
-        let password = text(&password).ok_or(NoSignature::Failed { opened: true })?;
-        let ask = |operation| {
-            let request = Request {
-                password: password.clone(),
-                operation,
-            };
-            self.bridge.ask(uid, &request).map_err(|error| match error {
-                BridgeError::Refused(Refusal::NoSuchPasskey | Refusal::NoFile) => NoSignature::Gone,
-                error => {
-                    eprintln!("linuxhello-agent: no portable passkey signed: {error}");
-                    NoSignature::Failed { opened: true }
-                }
-            })
-        };
-        let signed = ask(Operation::List {
-            relying_party: sign_in.rp_id.to_owned(),
-        })
-        .and_then(|answer| {
+        self.with_file(uid, gesture, |ask| {
+            let answer = ask(Operation::List {
+                relying_party: sign_in.rp_id.to_owned(),
+            })?;
             let Answer::Listed(there) = answer else {
                 return Err(NoSignature::Failed { opened: true });
             };
@@ -436,8 +443,70 @@ impl PortableKeys for PasskeyFile {
                 user_id: passkey.user_handle.clone(),
                 user_name: passkey.user_name.clone(),
             })
+        })
+    }
+
+    fn has_file(&self, uid: u32) -> bool {
+        matches!(self.renewal.records.load_sealed(uid), Ok(Some(_)))
+    }
+
+    fn make(&self, uid: u32, gesture: &Gesture, new: &NewPasskey<'_>) -> Result<Made, NoSignature> {
+        self.with_file(uid, gesture, |ask| {
+            let answer = ask(Operation::Create {
+                relying_party: new.rp_id.to_owned(),
+                user_handle: new.user_id.to_vec(),
+                user_name: new.user_name.to_owned(),
+            })?;
+            match answer {
+                Answer::Created {
+                    credential_id,
+                    public_key,
+                } => Ok(Made {
+                    credential_id,
+                    public_key,
+                }),
+                _ => Err(NoSignature::Failed { opened: true }),
+            }
+        })
+    }
+}
+
+impl PasskeyFile {
+    /// Opens the sealed password of `uid` with `gesture` and runs `work`, which asks the bridge with it.
+    /// The list is renewed afterwards, also when the work failed: a passkey may be gone.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSignature`]: that of the gesture, or of `work`.
+    fn with_file<T>(
+        &self,
+        uid: u32,
+        gesture: &Gesture,
+        work: impl FnOnce(&dyn Fn(Operation) -> Result<Answer, NoSignature>) -> Result<T, NoSignature>,
+    ) -> Result<T, NoSignature> {
+        let Ok(Some(sealed)) = self.renewal.records.load_sealed(uid) else {
+            return Err(NoSignature::Failed { opened: false });
+        };
+        let password = match self.keys.unseal(uid, gesture, sealed.clone()) {
+            Ok(Some(password)) => password,
+            Ok(None) => return Err(NoSignature::NotOpened),
+            Err(_) => return Err(NoSignature::Failed { opened: false }),
+        };
+        let password = text(&password).ok_or(NoSignature::Failed { opened: true })?;
+        let done = work(&|operation| {
+            let request = Request {
+                password: password.clone(),
+                operation,
+            };
+            self.bridge.ask(uid, &request).map_err(|error| match error {
+                BridgeError::Refused(Refusal::NoSuchPasskey | Refusal::NoFile) => NoSignature::Gone,
+                error => {
+                    eprintln!("linuxhello-agent: the passkey file was not used: {error}");
+                    NoSignature::Failed { opened: true }
+                }
+            })
         });
         self.renewal.start_with(uid, sealed, password);
-        signed
+        done
     }
 }

@@ -6,9 +6,9 @@
 //! (`bus/ctap.rs`). This back end answers it:
 //!
 //! 1. **Routing** (ADR-0018). The merged policy says which provider serves the relying party. A
-//!    sign-in routed to KeePassXC is answered with a portable passkey (below). A creation there is
-//!    refused for now, without a prompt and without a key call
-//!    (`a_keepassxc_route_is_never_served_from_the_tpm`). So is a request for
+//!    website routed to KeePassXC is served with portable passkeys (below) and never from the TPM
+//!    (`a_keepassxc_route_is_never_served_from_the_tpm`). Refused without a prompt and without a key
+//!    call is a request for
 //!    which the policy asks for two methods, because a request takes one gesture
 //!    (`a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call`).
 //! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent
@@ -66,6 +66,10 @@
 //! counts as for a passkey in the TPM. A website that names no passkey and fits several makes the person
 //! pick the account first, by the names in the list (`a_portable_passkey_is_chosen_by_its_account_name`).
 //!
+//! A creation makes the passkey in the file (#711). A person who has set up no passkey file is refused
+//! before the prompt (`without_a_passkey_file_a_creation_is_refused_before_the_prompt`), and nothing is
+//! ever made in the TPM instead.
+//!
 //! Browsers also send requests that are not a ceremony but a question to the key, a *probe*. None
 //! of them asks the user or uses a key, so one sign-in gives one prompt and one signature
 //! (ADR-0020, point 4; `repeated_assertion_for_one_ceremony_prompts_once`):
@@ -111,13 +115,13 @@ use crate::policy::schema::RpProvider;
 use crate::policy::Policy;
 use crate::webauthn::{
     assertion_auth_data, creation_auth_data, der_signature, encode_credential_id,
-    own_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
+    own_credential_id, rp_id_hash, signed_digest, FLAG_BE, FLAG_BS, FLAG_UP, FLAG_UV,
 };
 
 pub mod portable;
 pub mod window;
 
-use portable::{NoSignature, PortableKeys, SignIn};
+use portable::{NewPasskey, NoSignature, PortableKeys, SignIn};
 
 #[cfg(test)]
 mod tests;
@@ -786,7 +790,76 @@ impl PasskeyBackend {
         }
     }
 
-    /// Answers a sign-in at a website routed to KeePassXC, `methods` of which the policy asks for.
+    /// Answers a creation at a website routed to KeePassXC, for which the policy asks for `methods`
+    /// methods. The window shows `notices` while it asks.
+    #[allow(clippy::too_many_arguments)] // one request, told apart from what the policy adds to it
+    fn portable_creation(
+        &self,
+        uid: u32,
+        request: &Request,
+        rp_hash: &[u8; 32],
+        methods: u32,
+        notices: &[&'static str],
+        cancel: &Cancel,
+        waiting: &dyn Fn(),
+    ) -> Answer {
+        // Without a file there is nowhere to make it, and the TPM is never used in its place.
+        let Some(portable) = self.portable.as_ref().filter(|p| p.has_file(uid)) else {
+            return status(NOT_ALLOWED);
+        };
+        if methods > 1 {
+            return status(OPERATION_DENIED);
+        }
+        if !request.algorithms.contains(&ES256) {
+            return status(UNSUPPORTED_ALGORITHM);
+        }
+        let listed = portable.listed(uid, rp_hash);
+        let excluded = request
+            .exclude_list
+            .iter()
+            .any(|id| listed.iter().any(|named| &named.credential_id == id));
+        waiting();
+        let asked = self
+            .presence
+            .ask_noting(uid, &request.rp_id, notices, cancel);
+        let gesture = match asked {
+            Ok(gesture) => gesture,
+            Err(NoGesture::Refused) => return status(OPERATION_DENIED),
+            Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
+        };
+        if excluded {
+            return self.settled(uid, gesture, status(CREDENTIAL_EXCLUDED), None);
+        }
+        let new = NewPasskey {
+            rp_id: &request.rp_id,
+            user_id: &request.user_id,
+            user_name: request.user_name.as_deref().unwrap_or_default(),
+        };
+        let (answer, opened) = match portable.make(uid, &gesture, &new) {
+            Ok(made) => {
+                // The bridge makes every passkey with both flags set: it may be copied, and counts as copied.
+                let verified = if request.uv { FLAG_UV } else { 0 };
+                let flags = FLAG_UP | verified | FLAG_BE | FLAG_BS;
+                match creation_auth_data(rp_hash, flags, &made.credential_id, &made.public_key) {
+                    Some(auth_data) => {
+                        let mut fields = Fields::new();
+                        fields.insert("fmt".into(), variant("none"));
+                        fields.insert("auth_data".into(), variant(auth_data));
+                        ((ctap_status::OK, fields), Some(true))
+                    }
+                    None => (status(OPERATION_DENIED), Some(true)),
+                }
+            }
+            Err(NoSignature::NotOpened) => (status(OPERATION_DENIED), Some(false)),
+            Err(NoSignature::Gone) => (status(NOT_ALLOWED), Some(true)),
+            Err(NoSignature::Failed { opened }) => {
+                (status(OPERATION_DENIED), opened.then_some(true))
+            }
+        };
+        self.settled(uid, gesture, answer, opened)
+    }
+
+    /// Answers a sign-in at a website routed to KeePassXC, for which the policy asks for `methods` methods.
     fn portable_sign_in(
         &self,
         uid: u32,
@@ -1161,10 +1234,26 @@ impl CtapBackend for PasskeyBackend {
         }
         // 1. Routing, before any prompt or key call.
         let route = (self.routing)(uid, &request.rp_id);
+        // Before the gesture, and also when the exclude list will end the creation: the window tells
+        // nothing about what is known here.
+        let notices: &[&'static str] = if command == Command::MakeCredential && route.remind_second
+        {
+            &[passkey_notice::SECOND_PASSKEY]
+        } else {
+            &[]
+        };
         let answer = match route.provider {
             RpProvider::Keepassxc => {
                 let answer = match command {
-                    Command::MakeCredential => status(NOT_ALLOWED),
+                    Command::MakeCredential => self.portable_creation(
+                        uid,
+                        &request,
+                        &rp_hash,
+                        route.methods,
+                        notices,
+                        cancel,
+                        waiting,
+                    ),
                     Command::GetAssertion => self.portable_sign_in(
                         uid,
                         &request,
@@ -1195,14 +1284,6 @@ impl CtapBackend for PasskeyBackend {
             // A request takes one gesture. It never stands for the two the policy asks for.
             RpProvider::Tpm | RpProvider::Any if route.methods > 1 => status(OPERATION_DENIED),
             RpProvider::Tpm | RpProvider::Any => {
-                // Before the gesture, and also when the exclude list will end the creation: the window
-                // tells nothing about what is known here.
-                let notices: &[&'static str] =
-                    if command == Command::MakeCredential && route.remind_second {
-                        &[passkey_notice::SECOND_PASSKEY]
-                    } else {
-                        &[]
-                    };
                 self.ceremony(command, notices, uid, &request, rp_hash, cancel, waiting)
             }
         };

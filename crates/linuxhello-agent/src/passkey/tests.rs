@@ -1546,7 +1546,8 @@ mod portable {
     use super::*;
     use crate::methods::pin::enrol::{PasskeyFiles, PinEnrolment};
     use crate::passkey::portable::{
-        Bridge, PasskeyFile, PortableKeys, PortablePasskeys, Renewal, SignIn, Signed,
+        Bridge, Made, NewPasskey, PasskeyFile, PortableKeys, PortablePasskeys, Renewal, SignIn,
+        Signed,
     };
     use crate::webauthn::{FLAG_BE, FLAG_BS};
 
@@ -1559,6 +1560,10 @@ mod portable {
         answer: Result<(), NoSignature>,
         /// The IDs and flags of each signature that was asked for.
         asked: Mutex<Vec<(Vec<Vec<u8>>, u8)>>,
+        /// The person has set up a passkey file.
+        file: AtomicBool,
+        /// The website, the account's number and its name of each passkey that was made.
+        made: Mutex<Vec<(String, Vec<u8>, String)>>,
     }
 
     impl PortableKeys for FakePortable {
@@ -1583,6 +1588,29 @@ mod portable {
                 user_name: "ada@home".into(),
             })
         }
+
+        fn has_file(&self, _uid: u32) -> bool {
+            self.file.load(Ordering::SeqCst)
+        }
+
+        fn make(
+            &self,
+            _uid: u32,
+            _gesture: &Gesture,
+            new: &NewPasskey<'_>,
+        ) -> Result<Made, NoSignature> {
+            self.made.lock().unwrap().push((
+                new.rp_id.into(),
+                new.user_id.to_vec(),
+                new.user_name.into(),
+            ));
+            let mut public_key = [6; 65];
+            public_key[0] = 0x04;
+            self.answer.map(|()| Made {
+                credential_id: vec![0x55; 32],
+                public_key,
+            })
+        }
     }
 
     /// The passkey `n` of `github.com` as the list names it.
@@ -1601,6 +1629,8 @@ mod portable {
             listed: listed.iter().map(|n| named(*n)).collect(),
             answer,
             asked: Mutex::default(),
+            file: AtomicBool::new(true),
+            made: Mutex::default(),
         });
         let presence = FakePresence {
             picks: 1,
@@ -1749,6 +1779,99 @@ mod portable {
         }
     }
 
+    #[test]
+    fn a_portable_passkey_is_made_after_one_gesture_and_is_audited() {
+        let (s, portable) = routed(&[1], Ok(()));
+        let mut params = creation(true);
+        params.insert("user_name".into(), variant("ada@home"));
+        let (status, fields) = run(&s, Command::MakeCredential, &params);
+        assert_eq!(status, ctap_status::OK);
+        let auth_data = bytes(&fields, "auth_data");
+        assert_eq!(auth_data[..32], rp_id_hash("github.com"));
+        let flags = FLAG_UP | FLAG_UV | FLAG_AT | FLAG_BE | FLAG_BS;
+        assert_eq!(auth_data[32], flags);
+        assert_eq!(created_id(&auth_data), [0x55; 32]);
+        let made = portable.made.lock().unwrap();
+        let expected = (
+            "github.com".to_string(),
+            vec![9; 16],
+            "ada@home".to_string(),
+        );
+        assert_eq!(*made, [expected]);
+        assert_eq!(prompts(&s), 1);
+        assert_eq!(*s.keys.makes.lock().unwrap(), 0, "nothing in the TPM");
+        let kept = s.kept.0.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].contains(&("LH_PROVIDER", "keepassxc".to_string())));
+    }
+
+    #[test]
+    fn without_a_passkey_file_a_creation_is_refused_before_the_prompt() {
+        let (s, portable) = routed(&[], Ok(()));
+        portable.file.store(false, Ordering::SeqCst);
+        let (status, _) = run(&s, Command::MakeCredential, &creation(true));
+        assert_eq!((status, prompts(&s)), (NOT_ALLOWED, 0));
+        assert!(portable.made.lock().unwrap().is_empty());
+        assert_eq!(*s.keys.makes.lock().unwrap(), 0, "nor in the TPM");
+        // Nor is a key asked for that the bridge cannot make.
+        portable.file.store(true, Ordering::SeqCst);
+        let mut other = creation(true);
+        other.insert("algorithms".into(), variant(vec![-257_i64]));
+        let (status, _) = run(&s, Command::MakeCredential, &other);
+        assert_eq!((status, prompts(&s)), (UNSUPPORTED_ALGORITHM, 0));
+    }
+
+    #[test]
+    fn an_excluded_portable_passkey_is_refused_only_after_the_gesture() {
+        let (s, portable) = routed(&[1, 2], Ok(()));
+        let excluding = creation_excluding(vec![vec![9; 32], vec![2; 32]]);
+        let (status, _) = run(&s, Command::MakeCredential, &excluding);
+        assert_eq!((status, prompts(&s)), (CREDENTIAL_EXCLUDED, 1));
+        assert!(portable.made.lock().unwrap().is_empty());
+        assert_eq!(*s.keys.checks.lock().unwrap(), 1, "the PIN was judged");
+        let (status, _) = run(
+            &s,
+            Command::MakeCredential,
+            &creation_excluding(vec![vec![9; 32]]),
+        );
+        assert_eq!(status, ctap_status::OK);
+    }
+
+    #[test]
+    fn the_reminder_of_a_second_passkey_is_shown_for_a_portable_one_too() {
+        let (one, _) = routed(&[], Ok(()));
+        let route = Route {
+            provider: RpProvider::Keepassxc,
+            methods: 1,
+            remind_second: true,
+        };
+        let mut s = setup_routed(FakePresence::new(Ok(())), FakeKeys::default(), route);
+        s.backend.portable = one.backend.portable;
+        let (status, _) = run(&s, Command::MakeCredential, &creation(true));
+        assert_eq!(status, ctap_status::OK);
+        let noted = s.presence.noted.lock().unwrap();
+        assert_eq!(*noted, [vec![passkey_notice::SECOND_PASSKEY]]);
+    }
+
+    #[test]
+    fn a_creation_that_fails_is_a_refusal_and_only_a_wrong_pin_counts() {
+        for (why, expected, counts) in [
+            (NoSignature::NotOpened, OPERATION_DENIED, true),
+            (NoSignature::Gone, NOT_ALLOWED, false),
+            (
+                NoSignature::Failed { opened: true },
+                OPERATION_DENIED,
+                false,
+            ),
+        ] {
+            let (s, _) = routed(&[], Err(why));
+            let (status, fields) = run(&s, Command::MakeCredential, &creation(true));
+            assert_eq!(status, expected, "{why:?}");
+            assert!(fields.is_empty());
+            assert_eq!(locked_out(&s), counts, "{why:?}");
+        }
+    }
+
     /// The password of the passkey file.
     const PASSWORD: &str = "correct horse";
 
@@ -1756,6 +1879,8 @@ mod portable {
     struct FakeBridge {
         /// The passkey is still in the file.
         there: AtomicBool,
+        /// A second passkey was made.
+        made: AtomicBool,
         /// The name of each operation that was asked for.
         asked: Mutex<Vec<&'static str>>,
     }
@@ -1785,7 +1910,15 @@ mod portable {
                 } => Ok(Answer::Signed(
                     [&authenticator_data[..], client_data_hash].concat(),
                 )),
-                _ => Err(BridgeError::Refused(Refusal::BadRequest)),
+                Operation::Create { user_name, .. } if there => {
+                    assert_eq!(user_name, "ada@home");
+                    self.made.store(true, Ordering::SeqCst);
+                    Ok(Answer::Created {
+                        credential_id: vec![2; 32],
+                        public_key: [4; 65],
+                    })
+                }
+                _ => Err(BridgeError::Refused(Refusal::NoFile)),
             }
         }
     }
@@ -1797,9 +1930,14 @@ mod portable {
 
         fn list(&self, _uid: u32, _password: Zeroizing<String>) -> Option<Vec<Named>> {
             self.asked.lock().unwrap().push("list-all");
-            let one = named(1);
-            let there = self.there.load(Ordering::SeqCst);
-            Some(if there { vec![one] } else { vec![] })
+            let mut all = Vec::new();
+            if self.there.load(Ordering::SeqCst) {
+                all.push(named(1));
+            }
+            if self.made.load(Ordering::SeqCst) {
+                all.push(named(2));
+            }
+            Some(all)
         }
     }
 
@@ -1824,6 +1962,7 @@ mod portable {
     fn real(soft: &SoftKeys) -> (PasskeyFile, Arc<FakeBridge>) {
         let bridge = Arc::new(FakeBridge {
             there: AtomicBool::new(true),
+            made: AtomicBool::new(false),
             asked: Mutex::default(),
         });
         let root = soft.dir.path().join("users");
@@ -1933,6 +2072,33 @@ mod portable {
         let until = Instant::now() + Duration::from_secs(10);
         while !file.listed(1000, &rp_id_hash("github.com")).is_empty() {
             assert!(Instant::now() < until, "still listed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_portable_passkey_that_was_made_joins_the_list() {
+        let Some(soft) = SoftKeys::start(b"1234", false) else {
+            return;
+        };
+        let (file, bridge) = real(&soft);
+        assert!(file.has_file(1000) && !file.has_file(1001));
+        let new = NewPasskey {
+            rp_id: "github.com",
+            user_id: b"ada",
+            user_name: "ada@home",
+        };
+        let wrong = typed(&soft.lock.0, soft.auth(b"9999"));
+        assert_eq!(file.make(1000, &wrong, &new), Err(NoSignature::NotOpened));
+        assert!(bridge.asked.lock().unwrap().is_empty());
+        drop(wrong);
+        let pin = typed(&soft.lock.0, soft.auth(b"1234"));
+        let made = file.make(1000, &pin, &new).unwrap();
+        assert_eq!(made.credential_id, [2; 32]);
+        assert_eq!(bridge.asked_until_the_renewal(), ["create", "list-all"]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while file.listed(1000, &rp_id_hash("github.com")).len() < 2 {
+            assert!(Instant::now() < until, "not listed");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
