@@ -425,6 +425,8 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
     let named = Named {
         relying_party_hash: [2; 32],
         credential_id: vec![1; 32],
+        user_name: "\u{1f511}".into(),
+        created_at: 1_700_000_000,
     };
     for answer in [
         Answer::Listed(vec![]),
@@ -465,29 +467,43 @@ fn made_for(home: &Home, website: &str, account: &str) -> Vec<u8> {
 }
 
 #[test]
-fn the_whole_list_names_every_passkey_by_hash_and_id() {
+fn the_whole_list_names_every_passkey_by_hash_id_account_and_date() {
     let home = Home::new();
     assert_eq!(
         home.ask(Operation::ListAll),
         (Answer::AllListed(vec![]), Outcome::Done("list-all"))
     );
-    let mut expected: Vec<([u8; 32], Vec<u8>)> = [
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_secs()
+    };
+    let started = now();
+    let mut expected: Vec<([u8; 32], Vec<u8>, String)> = [
         (WEBSITE, "ada@home"),
         (WEBSITE, "ada@work"),
         ("bank.example", "ada"),
     ]
     .map(|(website, account)| {
         let hash = Sha256::digest(website.as_bytes()).into();
-        (hash, made_for(&home, website, account))
+        (hash, made_for(&home, website, account), account.to_owned())
     })
     .into();
     let before = std::fs::read(home.path()).unwrap();
     let Answer::AllListed(listed) = home.ask(Operation::ListAll).0 else {
         panic!("no list")
     };
+    for named in &listed {
+        assert!((started..=now()).contains(&named.created_at), "{named:?}");
+    }
     let mut listed: Vec<_> = listed
         .into_iter()
-        .map(|named| (named.relying_party_hash, named.credential_id))
+        .map(|named| {
+            (
+                named.relying_party_hash,
+                named.credential_id,
+                named.user_name,
+            )
+        })
         .collect();
     listed.sort();
     expected.sort();
@@ -500,23 +516,19 @@ fn the_whole_list_names_every_passkey_by_hash_and_id() {
 }
 
 #[test]
-fn the_whole_list_holds_no_website_no_account_and_no_key() {
+fn the_whole_list_holds_no_website_and_no_key() {
     let home = Home::new();
     made_for(&home, "bank.example", "ada@home");
     let (answer, outcome) = exchange(&home.path(), &framed(&home.request(Operation::ListAll)));
-    let said = [answer, format!("{outcome} {outcome:?}").into_bytes()].concat();
-    for secret in ["bank.example", "ada@home", "PRIVATE KEY", &home.password] {
+    // The heading, the hash, an ID of 32 bytes, the name and the date: there is no room for a key.
+    assert_eq!(answer.len(), 4 + 32 + (2 + 32) + (2 + "ada@home".len()) + 8);
+    let logged = format!("{outcome} {outcome:?}").into_bytes();
+    let said = [&answer[..], &logged].concat();
+    for secret in ["bank.example", "PRIVATE KEY", &home.password] {
         assert!(!said.windows(secret.len()).any(|w| w == secret.as_bytes()));
     }
-    // The hash, one ID of 32 bytes and the frame around them: there is no room for a key.
-    assert_eq!(answer_length(&home), 1 + 1 + 2 + 32 + 2 + 32);
-}
-
-/// How long the answer to [`Operation::ListAll`] is.
-fn answer_length(home: &Home) -> usize {
-    exchange(&home.path(), &framed(&home.request(Operation::ListAll)))
-        .0
-        .len()
+    let name = b"ada@home";
+    assert!(!logged.windows(name.len()).any(|w| w == name), "in the log");
 }
 
 #[test]
@@ -524,9 +536,11 @@ fn a_list_that_does_not_fit_is_refused_and_not_cut() {
     let named = |id: usize| Named {
         relying_party_hash: [2; 32],
         credential_id: vec![1; id],
+        user_name: String::new(),
+        created_at: 0,
     };
-    // One byte over the limit, after four bytes of heading and 34 beside each ID.
-    let fits = MAX_ANSWER - 4 - 34;
+    // Up to the limit and one byte over it, after four bytes of heading and 44 beside each ID.
+    let fits = MAX_ANSWER - 4 - 44;
     assert!(encode_answer(&Answer::AllListed(vec![named(fits)])).is_some());
     assert!(encode_answer(&Answer::AllListed(vec![named(fits + 1)])).is_none());
     assert!(encode_answer(&Answer::AllListed(vec![named(32); 1000])).is_none());

@@ -157,3 +157,19 @@ fn a_file_without_its_end_or_with_bytes_behind_it_is_refused() {
     assert_eq!(check(&whole[..whole.len() - 36]), Err(Error::Malformed));
     assert_eq!(check(&[&whole[..], &[0]].concat()), Err(Error::Malformed));
 }
+
+#[test]
+fn a_date_of_the_file_becomes_seconds_since_the_epoch() {
+    for (date, time, expected) in [
+        ([1970, 1, 1], [0, 0, 0], 0),
+        ([1970, 1, 2], [0, 0, 1], 86_401),
+        ([2000, 2, 29], [12, 0, 0], 951_825_600),
+        ([2000, 3, 1], [0, 0, 0], 951_868_800),
+        ([2026, 12, 23], [13, 50, 7], 1_798_033_807),
+        ([2100, 3, 1], [0, 0, 0], 4_107_542_400),
+        ([1969, 12, 31], [23, 59, 59], 0),
+        ([1, 1, 1], [0, 0, 0], 0),
+    ] {
+        assert_eq!(unix_seconds(date, time), expected, "{date:?} {time:?}");
+    }
+}

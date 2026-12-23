@@ -6,7 +6,8 @@
 //! renews the list when the file can be opened anyway, because the person has just typed their PIN.
 //!
 //! The list, `portable-passkeys.toml` next to the PIN record, holds for each passkey the SHA-256 of the
-//! website's name and the credential ID. It has no key and no name (`the_list_holds_no_key_and_no_name`).
+//! website's name and the credential ID, and the account name and the date, so that the person can pick
+//! among several (#708). It has no key and no website name (`the_list_holds_no_key_and_no_website_name`).
 //! It never decides that a signature is made. One that is damaged offers no portable passkey until it is
 //! renewed (`a_damaged_list_offers_no_portable_passkey`); the file is never opened in its place.
 //!
@@ -39,22 +40,38 @@ use crate::methods::pin::enrol::PasskeyFiles;
 use crate::pinrecord::{hex, read_trusted, replace_file, unhex, PinRecordStore, RecordError};
 use crate::webauthn::{assertion_auth_data, rp_id_hash, FLAG_BE, FLAG_BS};
 
-/// The version of the list's format.
-const VERSION: u32 = 1;
+/// The version of the list's format. Version 1 had no account names; it is refused like any list that
+/// cannot be trusted, and the next renewal replaces it.
+const VERSION: u32 = 2;
 /// The name of the list in the user's directory.
 const FILE_NAME: &str = "portable-passkeys.toml";
-/// The largest list that is read: what the bridge can answer, with two digits for each byte and the
-/// punctuation around them.
-const MAX_FILE_BYTES: u64 = 4 * MAX_ANSWER as u64;
+/// The largest list that is read: what the bridge can answer, with two digits or, in a name, an escape of
+/// six characters for each byte, and the words around them (`the_largest_list_of_the_bridge_fits`).
+const MAX_FILE_BYTES: u64 = 8 * MAX_ANSWER as u64;
 
-/// The list as TOML: for each passkey the hash of its website and its credential ID, in hexadecimal.
+/// The list as TOML.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileText {
     /// The version of the format.
     version: u32,
-    /// The passkeys, each as hash and credential ID.
-    passkeys: Vec<(String, String)>,
+    /// The passkeys.
+    #[serde(default)]
+    passkey: Vec<PasskeyText>,
+}
+
+/// One passkey of the list as TOML.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyText {
+    /// The hash of the website's name, in hexadecimal.
+    website: String,
+    /// The credential ID, in hexadecimal.
+    id: String,
+    /// The account name.
+    name: String,
+    /// When the passkey was made, in seconds since the Unix epoch.
+    created_at: u64,
 }
 
 /// The lists of the portable passkeys, one file per person.
@@ -98,12 +115,14 @@ impl PortablePasskeys {
             return Err(RecordError::Untrusted);
         }
         parsed
-            .passkeys
-            .iter()
-            .map(|(hash, id)| {
+            .passkey
+            .into_iter()
+            .map(|passkey| {
                 Some(Named {
-                    relying_party_hash: unhex(hash)?.try_into().ok()?,
-                    credential_id: unhex(id).filter(|id| !id.is_empty())?,
+                    relying_party_hash: unhex(&passkey.website)?.try_into().ok()?,
+                    credential_id: unhex(&passkey.id).filter(|id| !id.is_empty())?,
+                    user_name: passkey.name,
+                    created_at: passkey.created_at,
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -124,9 +143,15 @@ impl PortablePasskeys {
     ) -> io::Result<()> {
         let text = toml::to_string(&FileText {
             version: VERSION,
-            passkeys: passkeys
+            passkey: passkeys
                 .iter()
-                .map(|named| (hex(&named.relying_party_hash), hex(&named.credential_id)))
+                .map(|named| PasskeyText {
+                    website: hex(&named.relying_party_hash),
+                    id: hex(&named.credential_id),
+                    name: named.user_name.clone(),
+                    // TOML has no larger number.
+                    created_at: named.created_at.min(i64::MAX.unsigned_abs()),
+                })
                 .collect(),
         })
         .map_err(io::Error::other)?;
@@ -283,7 +308,26 @@ pub struct Signed {
     pub user_name: String,
 }
 
-/// Why no portable passkey signed.
+/// A portable passkey to make.
+pub struct NewPasskey<'a> {
+    /// The website.
+    pub rp_id: &'a str,
+    /// The website's number for the account.
+    pub user_id: &'a [u8],
+    /// The account name; may be empty.
+    pub user_name: &'a str,
+}
+
+/// A portable passkey that is now in the person's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// The number under which the website will ask for it.
+    pub credential_id: Vec<u8>,
+    /// The public key, uncompressed SEC 1.
+    pub public_key: [u8; 65],
+}
+
+/// Why no portable passkey signed, or none was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSignature {
     /// The gesture did not open the person's keys: a wrong PIN, or a closed window.
@@ -299,9 +343,9 @@ pub enum NoSignature {
 
 /// The portable passkeys of the Agent's users.
 pub trait PortableKeys: Send + Sync {
-    /// The credential IDs of `uid` for a website, from the list alone: the file is not opened. None when
-    /// the list cannot be trusted.
-    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Vec<u8>>;
+    /// The passkeys of `uid` for a website, the newest first, from the list alone: the file is not opened.
+    /// None when the list cannot be trusted.
+    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Named>;
 
     /// Signs `sign_in` with the first of its passkeys that is in the file, opened with `gesture`.
     ///
@@ -314,6 +358,16 @@ pub trait PortableKeys: Send + Sync {
         gesture: &Gesture,
         sign_in: &SignIn<'_>,
     ) -> Result<Signed, NoSignature>;
+
+    /// Whether `uid` has set up a passkey file. Nothing is opened: it may still turn out to be gone.
+    fn has_file(&self, uid: u32) -> bool;
+
+    /// Makes `new` in the file of `uid`, opened with `gesture`.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSignature`]; the file is then unchanged.
+    fn make(&self, uid: u32, gesture: &Gesture, new: &NewPasskey<'_>) -> Result<Made, NoSignature>;
 }
 
 /// The portable passkeys in the persons' passkey files, opened by the KeePassXC bridge.
@@ -338,49 +392,25 @@ impl PasskeyFile {
 }
 
 impl PortableKeys for PasskeyFile {
-    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Vec<u8>> {
-        let passkeys = self.renewal.list.load(uid).unwrap_or_default();
+    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Named> {
+        let mut passkeys = self.renewal.list.load(uid).unwrap_or_default();
+        passkeys.retain(|named| &named.relying_party_hash == rp_id_hash);
+        passkeys.sort_by_key(|named| std::cmp::Reverse(named.created_at));
         passkeys
-            .into_iter()
-            .filter(|named| &named.relying_party_hash == rp_id_hash)
-            .map(|named| named.credential_id)
-            .collect()
     }
 
     /// The bridge is asked twice: which of the passkeys are there, with the flags the website expects,
-    /// and then for the signature. The list is renewed afterwards, also when the passkey is gone.
+    /// and then for the signature.
     fn sign(
         &self,
         uid: u32,
         gesture: &Gesture,
         sign_in: &SignIn<'_>,
     ) -> Result<Signed, NoSignature> {
-        let Ok(Some(sealed)) = self.renewal.records.load_sealed(uid) else {
-            return Err(NoSignature::Failed { opened: false });
-        };
-        let password = match self.keys.unseal(uid, gesture, sealed.clone()) {
-            Ok(Some(password)) => password,
-            Ok(None) => return Err(NoSignature::NotOpened),
-            Err(_) => return Err(NoSignature::Failed { opened: false }),
-        };
-        let password = text(&password).ok_or(NoSignature::Failed { opened: true })?;
-        let ask = |operation| {
-            let request = Request {
-                password: password.clone(),
-                operation,
-            };
-            self.bridge.ask(uid, &request).map_err(|error| match error {
-                BridgeError::Refused(Refusal::NoSuchPasskey | Refusal::NoFile) => NoSignature::Gone,
-                error => {
-                    eprintln!("linuxhello-agent: no portable passkey signed: {error}");
-                    NoSignature::Failed { opened: true }
-                }
-            })
-        };
-        let signed = ask(Operation::List {
-            relying_party: sign_in.rp_id.to_owned(),
-        })
-        .and_then(|answer| {
+        self.with_file(uid, gesture, |ask| {
+            let answer = ask(Operation::List {
+                relying_party: sign_in.rp_id.to_owned(),
+            })?;
             let Answer::Listed(there) = answer else {
                 return Err(NoSignature::Failed { opened: true });
             };
@@ -413,8 +443,70 @@ impl PortableKeys for PasskeyFile {
                 user_id: passkey.user_handle.clone(),
                 user_name: passkey.user_name.clone(),
             })
+        })
+    }
+
+    fn has_file(&self, uid: u32) -> bool {
+        matches!(self.renewal.records.load_sealed(uid), Ok(Some(_)))
+    }
+
+    fn make(&self, uid: u32, gesture: &Gesture, new: &NewPasskey<'_>) -> Result<Made, NoSignature> {
+        self.with_file(uid, gesture, |ask| {
+            let answer = ask(Operation::Create {
+                relying_party: new.rp_id.to_owned(),
+                user_handle: new.user_id.to_vec(),
+                user_name: new.user_name.to_owned(),
+            })?;
+            match answer {
+                Answer::Created {
+                    credential_id,
+                    public_key,
+                } => Ok(Made {
+                    credential_id,
+                    public_key,
+                }),
+                _ => Err(NoSignature::Failed { opened: true }),
+            }
+        })
+    }
+}
+
+impl PasskeyFile {
+    /// Opens the sealed password of `uid` with `gesture` and runs `work`, which asks the bridge with it.
+    /// The list is renewed afterwards, also when the work failed: a passkey may be gone.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSignature`]: that of the gesture, or of `work`.
+    fn with_file<T>(
+        &self,
+        uid: u32,
+        gesture: &Gesture,
+        work: impl FnOnce(&dyn Fn(Operation) -> Result<Answer, NoSignature>) -> Result<T, NoSignature>,
+    ) -> Result<T, NoSignature> {
+        let Ok(Some(sealed)) = self.renewal.records.load_sealed(uid) else {
+            return Err(NoSignature::Failed { opened: false });
+        };
+        let password = match self.keys.unseal(uid, gesture, sealed.clone()) {
+            Ok(Some(password)) => password,
+            Ok(None) => return Err(NoSignature::NotOpened),
+            Err(_) => return Err(NoSignature::Failed { opened: false }),
+        };
+        let password = text(&password).ok_or(NoSignature::Failed { opened: true })?;
+        let done = work(&|operation| {
+            let request = Request {
+                password: password.clone(),
+                operation,
+            };
+            self.bridge.ask(uid, &request).map_err(|error| match error {
+                BridgeError::Refused(Refusal::NoSuchPasskey | Refusal::NoFile) => NoSignature::Gone,
+                error => {
+                    eprintln!("linuxhello-agent: the passkey file was not used: {error}");
+                    NoSignature::Failed { opened: true }
+                }
+            })
         });
         self.renewal.start_with(uid, sealed, password);
-        signed
+        done
     }
 }

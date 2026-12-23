@@ -156,6 +156,8 @@ fn answer(request: Request, path: &Path) -> Result<Answer, Error> {
                 .map(|passkey| Named {
                     relying_party_hash: Sha256::digest(passkey.relying_party.as_bytes()).into(),
                     credential_id: passkey.credential_id,
+                    user_name: passkey.user_name,
+                    created_at: passkey.created_at,
                 })
                 .collect(),
         ),
