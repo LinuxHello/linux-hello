@@ -1,5 +1,5 @@
 //! The calls the prompt window makes for a waiting passkey request, `GetPasskeyRequest`,
-//! `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
+//! `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyNotices`, `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`, and the adapter that starts and stops the window
 //! (ADR-0034; P-75, #639, #642).
 //! The bus is a real private `dbus-daemon`. A test cannot run under the window's AppArmor profile, so
 //! most tests put their own check of the caller in; one uses the real one, which must refuse them.
@@ -289,6 +289,10 @@ fn an_agent_without_a_window_check_denies_every_call() {
         ));
         assert!(is_error(
             &call(&client, "ChoosePasskeyAccount", &(0_u64, 0_u32)).await,
+            DENIED
+        ));
+        assert!(is_error(
+            &call(&client, "GetPasskeyNotices", &(0_u64,)).await,
             DENIED
         ));
     });
@@ -677,6 +681,53 @@ fn only_the_agents_own_window_learns_the_account_names() {
             .expect("announced");
         cancel.fire();
         assert!(asked.join().unwrap().is_err());
+    });
+}
+
+#[test]
+fn only_the_agents_own_window_learns_the_notices() {
+    let daemon = Daemon::start();
+    run(async {
+        let window = connect(&daemon).await;
+        let other = connect(&daemon).await;
+        let desk = Arc::new(Desk::default());
+        let prompt_window = PromptWindow {
+            desk: Arc::clone(&desk),
+            check: check(&window, PromptPeer::Unpinned),
+        };
+        let (_agent, audited) = agent(&daemon, Some(prompt_window)).await;
+        for notices in [&["second-passkey"][..], &[]] {
+            let presence =
+                WindowPresence::new(Arc::clone(&desk), Arc::new(NoUnit), Arc::new(|_| true));
+            let cancel = Cancel::default();
+            let token = cancel.clone();
+            let asked = std::thread::spawn(move || {
+                presence.ask_noting(my_uid(), "example.org", notices, &token)
+            });
+            let until = Instant::now() + Duration::from_secs(10);
+            let request = loop {
+                if let Some(waiting) = desk.waiting(my_uid()) {
+                    break waiting.request;
+                }
+                assert!(Instant::now() < until, "the request never waited");
+                std::thread::yield_now();
+            };
+            let told: Vec<String> = call(&window, "GetPasskeyNotices", &(request,))
+                .await
+                .expect("the notices")
+                .body()
+                .deserialize()
+                .unwrap();
+            assert_eq!(told, notices);
+            let refused = *audited.0.lock().unwrap();
+            for (client, number) in [(&other, request), (&window, request + 1)] {
+                let answer = call(client, "GetPasskeyNotices", &(number,)).await;
+                assert!(is_error(&answer, DENIED));
+            }
+            assert_eq!(*audited.0.lock().unwrap(), refused + 2, "both are audited");
+            cancel.fire();
+            assert!(asked.join().unwrap().is_err());
+        }
     });
 }
 

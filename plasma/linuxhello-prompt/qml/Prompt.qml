@@ -13,8 +13,8 @@ Rectangle {
     id: prompt
     objectName: "prompt"
 
-    // website, phase, fingerprint, pin, accountsJson, chosen; load(), choose(number), askMethods(),
-    // refuse(), sendPin(pin).
+    // website, phase, fingerprint, pin, accountsJson, chosen, secondPasskey; load(), choose(number),
+    // askMethods(), refuse(), sendPin(pin).
     required property var request
 
     // The window must close: nothing waits any more, or the person refused.
@@ -138,6 +138,26 @@ Rectangle {
             width: parent.width
             color: "#fcfcfc"
             font.pixelSize: 15
+        }
+        // A reminder the policy asks for (ADR-0018). It asks for nothing here and stops nothing.
+        Rectangle {
+            objectName: "reminder"
+            visible: prompt.request.secondPasskey
+            width: parent.width
+            height: reminder.implicitHeight + 16
+            color: "#2a3140"
+            border.color: "#3daee9"
+            radius: 3
+            Text {
+                id: reminder
+                objectName: "reminderText"
+                anchors { left: parent.left; right: parent.right; margins: 10; verticalCenter: parent.verticalCenter }
+                text: "Make a second passkey for this website on another device too, such as your phone. If this computer is lost or reset, you can then still sign in."
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: "#fcfcfc"
+                font.pixelSize: 13
+            }
         }
         Text {
             objectName: "hint"

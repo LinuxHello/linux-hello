@@ -465,6 +465,7 @@ impl WholePath {
         let route = Route {
             provider: RpProvider::Tpm,
             methods: 1,
+            remind_second: false,
         };
         let backend = PasskeyBackend::new(
             Arc::new(TpmKeys::new(records(), &tpm_socket)),

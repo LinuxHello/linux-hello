@@ -49,6 +49,10 @@
 //!    one signature (`assertion_tries_at_most_eight_ids_and_stops_at_the_first_signature`). A
 //!    resident answer carries the user id, and the user's names only when this request verified
 //!    the user (`user_names_are_returned_only_with_uv`).
+//!    When a passkey is made for a website whose policy sets `require_second_credential`, the window
+//!    reminds the person to make a second one elsewhere. It is a reminder and stops nothing
+//!    (`a_new_passkey_for_a_website_that_needs_a_second_one_shows_the_reminder`; ADR-0018,
+//!    amendment of 2026-12-23).
 //! 5. **Flags.** `UV` is set only when the request asked for it and this request's gesture
 //!    verified the user (`uv_flag_is_set_only_after_verification_for_this_request`).
 //! 6. **Audit.** One record per ceremony, with the first 8 bytes of the relying party's hash and
@@ -82,7 +86,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use linuxhello_dbus::ctap_status;
+use linuxhello_dbus::{ctap_status, passkey_notice};
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
 use linuxhello_tpm_provider::wire::{Auth, Blobs, MadeCredential, Unlock};
 use zbus::OwnedVariant;
@@ -212,6 +216,23 @@ pub trait Presence: Send + Sync {
     ///
     /// [`NoGesture`] when there is no gesture.
     fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture>;
+
+    /// The same as [`Presence::ask`], and shows the person the notices with the codes `notices`
+    /// ([`passkey_notice`]) while it asks. A check that cannot show them asks as usual, because a
+    /// notice never stops a passkey (ADR-0018, amendment of 2026-12-23).
+    ///
+    /// # Errors
+    ///
+    /// [`NoGesture`] when there is no gesture.
+    fn ask_noting(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        _notices: &[&'static str],
+        cancel: &Cancel,
+    ) -> Result<Gesture, NoGesture> {
+        self.ask(uid, rp_id, cancel)
+    }
 
     /// Asks `uid` to pick one of `accounts` and then for one gesture for it. Returns the gesture and
     /// the place of the picked account in `accounts`. A check that cannot ask this refuses.
@@ -448,6 +469,8 @@ pub struct Route {
     pub provider: RpProvider,
     /// How many methods must succeed for one use.
     pub methods: u32,
+    /// Whether the person is reminded to make a second passkey elsewhere when one is made.
+    pub remind_second: bool,
 }
 
 impl Route {
@@ -460,6 +483,7 @@ impl Route {
         Self {
             provider: decision.provider,
             methods: decision.factors.max(policy.methods_for("session").factors),
+            remind_second: decision.require_second_credential,
         }
     }
 }
@@ -672,10 +696,12 @@ impl PasskeyBackend {
         (ctap_status::OK, fields)
     }
 
-    /// Answers one ceremony; the caller records it.
+    /// Answers one ceremony; the caller records it. The window shows `notices` while it asks.
+    #[allow(clippy::too_many_arguments)] // one request, told apart from what the policy adds to it
     fn ceremony(
         &self,
         command: Command,
+        notices: &[&'static str],
         uid: u32,
         request: &Request,
         rp_hash: [u8; 32],
@@ -726,7 +752,8 @@ impl PasskeyBackend {
                     Ok(gesture)
                 })
         } else {
-            self.presence.ask(uid, &request.rp_id, cancel)
+            self.presence
+                .ask_noting(uid, &request.rp_id, notices, cancel)
         };
         let gesture = match asked {
             Ok(gesture) => gesture,
@@ -987,7 +1014,15 @@ impl CtapBackend for PasskeyBackend {
             // A request takes one gesture. It never stands for the two the policy asks for.
             RpProvider::Tpm | RpProvider::Any if route.methods > 1 => status(OPERATION_DENIED),
             RpProvider::Tpm | RpProvider::Any => {
-                self.ceremony(command, uid, &request, rp_hash, cancel, waiting)
+                // Before the gesture, and also when the exclude list will end the creation: the window
+                // tells nothing about what is known here.
+                let notices: &[&'static str] =
+                    if command == Command::MakeCredential && route.remind_second {
+                        &[passkey_notice::SECOND_PASSKEY]
+                    } else {
+                        &[]
+                    };
+                self.ceremony(command, notices, uid, &request, rp_hash, cancel, waiting)
             }
         };
         self.audit
