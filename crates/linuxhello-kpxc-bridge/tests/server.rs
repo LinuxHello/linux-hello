@@ -324,15 +324,16 @@ fn a_refusal_says_which_kind_it_is() {
 
 #[test]
 fn every_message_has_one_encoding_and_stays_within_its_limit() {
+    let password = random_password();
     for operation in [list(WEBSITE), create(), sign(&[1; 32]), delete(&[1; 32])] {
-        let body = request("secret", operation.clone());
+        let body = request(&password, operation.clone());
         let again = decode_request(&body).unwrap();
         assert_eq!(again.operation, operation);
-        assert_eq!(again.password.as_str(), "secret");
+        assert!(again.password.as_str() == password);
     }
     let sized = |length: usize| {
         encode_request(&Request {
-            password: Zeroizing::new("x".repeat(length)),
+            password: Zeroizing::new(password.repeat(5)[..length].to_owned()),
             operation: list(WEBSITE),
         })
     };
