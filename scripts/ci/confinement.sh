@@ -77,6 +77,8 @@ sudo chmod 644 /etc/linuxhello/policy.d/50-no-camera.toml
 sudo systemctl reload dbus; sudo systemctl daemon-reload
 sudo apt-get install -y --no-install-recommends python3-dbus python3-gi >/dev/null 2>&1
 sudo systemctl stop linuxhello-agent 2>/dev/null; sudo systemctl reset-failed linuxhello-agent 2>/dev/null
+# An earlier run in this machine left the test user's policy layer; the checks below expect none (#728).
+sudo rm -f "/var/lib/linuxhello/users/$(id -u lh)/policy.toml"
 T0=$(date +%s)
 sudo systemctl restart linuxhello-face.socket linuxhello-face-enrol.socket
 sudo systemctl start linuxhello-agent
@@ -152,9 +154,12 @@ check "status_details_are_given_to_root" 'sudo busctl --system call $N $P $N Get
 # The PIN socket (ADR-0021). A client sends one frame (two bytes of length, then the PIN) and closes
 # its writing side; the Agent replies with one byte, 0 accepted and 1 refused. Until the control
 # call exists, every connection is refused, whoever it is.
+# The Agent may refuse and close before the client has sent anything. Sending then fails, but the
+# answer is already there to read (#728); without an answer the client fails.
 pin_client() { sudo -u "$1" python3 -c 'import socket
 s = socket.socket(socket.AF_UNIX); s.connect("/run/linuxhello/pin.sock")
-s.sendall(b"\x00\x040000"); s.shutdown(socket.SHUT_WR)
+try: s.sendall(b"\x00\x040000"); s.shutdown(socket.SHUT_WR)
+except (BrokenPipeError, ConnectionResetError): pass
 print(s.recv(1)[0])'; }
 check "the_pin_socket_is_owned_by_the_agent" '[ "$(stat -c "%U %a" /run/linuxhello)" = "linuxhello 755" ] && [ "$(stat -c "%U" /run/linuxhello/pin.sock)" = linuxhello ]'
 for u in lh nobody; do
@@ -305,6 +310,10 @@ sudo rmdir /lib/security/howdy/models
 # (the Agent's calls for it come later). A stand-in plays Howdy's cli.py: it records only if it runs
 # in the recording unit under its own profile, was asked by SUDO_USER and -U for the name sent, and
 # cannot reach the Agent's state, its sockets, the bus or the network.
+# The models are where the helper looks for them: next to the settings of Howdy 3 when a real one is
+# installed in this machine, else in the folder of Howdy 2 (#728).
+models=/lib/security/howdy/models
+if sudo test -f /etc/howdy/config.ini; then models=/etc/howdy/models; fi
 ask() { sudo python3 -c 'import socket, sys
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode() + b"\n"); s.settimeout(60)
 d = s.recv(1); print(d[0] if d else "none")' "$1" "$2"; }
@@ -316,15 +325,15 @@ printf '%s\n' '#!/usr/bin/python3' 'import json, os, socket, sys' 'def refused(a
   'ok = ok and all(refused(c) for c in [lambda: os.listdir("/var/lib/linuxhello"), lambda: connect("/run/linuxhello-tpm/tpm.sock"),' \
   '    lambda: connect("/run/dbus/system_bus_socket"), lambda: socket.create_connection(("1.1.1.1", 53), timeout=2), lambda: open("/etc/shadow").read()])' \
   'if not ok: print("No face detected, aborting"); sys.exit(1)' \
-  'json.dump([{"id": 0}], open("/lib/security/howdy/models/" + name + ".dat", "w")); print("Scan complete")' \
+  'json.dump([{"id": 0}], open("'"$models"'/" + name + ".dat", "w")); print("Scan complete")' \
   | sudo tee /lib/security/howdy/cli.py >/dev/null
 check "the_recording_socket_belongs_to_root_and_the_agents_group" '[ "$(sudo stat -c "%U %G %a" /run/linuxhello-face/enrol.sock)" = "root linuxhello 660" ]'
 check "another_user_cannot_ask_for_a_recording" '! sudo -u lh python3 -c "import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"/run/linuxhello-face/enrol.sock\")" 2>/dev/null'
-check "the_check_socket_refuses_to_record" '[ "$(ask /run/linuxhello-face/face.sock "add lh")" = none ] && [ ! -e /lib/security/howdy/models/lh.dat ]'
-check "a_recording_runs_in_the_recording_unit_and_writes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "add lh")" = 0 ] && sudo test -s /lib/security/howdy/models/lh.dat'
+check "the_check_socket_refuses_to_record" '[ "$(ask /run/linuxhello-face/face.sock "add lh")" = none ] && ! sudo test -e $models/lh.dat'
+check "a_recording_runs_in_the_recording_unit_and_writes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "add lh")" = 0 ] && sudo test -s $models/lh.dat'
 check "has_says_the_user_has_a_face_model" '[ "$(ask /run/linuxhello-face/face.sock "has lh")" = 0 ]'
 check "the_recording_socket_refuses_to_check" '[ "$(ask /run/linuxhello-face/enrol.sock "check lh")" = none ]'
-check "clearing_deletes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "clear lh")" = 0 ] && [ ! -e /lib/security/howdy/models/lh.dat ] && [ "$(ask /run/linuxhello-face/face.sock "has lh")" = 1 ]'
+check "clearing_deletes_the_users_model" '[ "$(ask /run/linuxhello-face/enrol.sock "clear lh")" = 0 ] && ! sudo test -e $models/lh.dat && [ "$(ask /run/linuxhello-face/face.sock "has lh")" = 1 ]'
 sudo rm -rf /lib/security/howdy
 store_layer "$POLICY"
 check "the_user_can_neither_read_nor_write_its_layer_file_past_the_agent" '! sudo -u lh cat /var/lib/linuxhello/users/$LHUID/policy.toml >/dev/null 2>&1 && ! sudo -u lh sh -c "echo x >> /var/lib/linuxhello/users/$LHUID/policy.toml" 2>/dev/null'

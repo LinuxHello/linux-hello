@@ -2,10 +2,14 @@
 //!
 //! It claims `io.github.LinuxHello.Agent1` and exports the object of ADR-0012 and ADR-0014. The
 //! bus policy decides who may own the name, so a start by any user but the Agent's own fails.
-//! It reads no configuration yet: the prompt hosts that may read any prompt are none, and the
-//! TPM and the policy engine are not wired in. Users can store and read their own policy layer
-//! (`GetUserPolicy`, `SetUserPolicy`). It binds the PIN socket of ADR-0021, and `ExpectPin` announces a PIN to it. `Api::policy_of` loads the admin layers and the user's layer
-//! and audits a fall back to PIN-only; no method of the API answers from it yet.
+//! It puts the parts together: the sign-in methods (PIN, fingerprint and face), the passkey back
+//! end, the PIN socket of ADR-0021 and the virtual key that follows the session. Each asks the
+//! user's merged policy (`Api::policy_of`: the defaults, the admin layers and the user's layer),
+//! and a layer that cannot be trusted leaves the PIN alone and is audited. The Agent opens no TPM:
+//! it calls the TPM provider over its socket.
+//!
+//! Its own configuration is one variable that the unit sets, `LINUXHELLO_PROMPT_HOSTS`: the
+//! accounts, such as the login screen's, that may read any prompt.
 //!
 //! C4 container: `agent` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
