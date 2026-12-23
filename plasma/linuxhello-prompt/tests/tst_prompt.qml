@@ -21,6 +21,7 @@ TestCase {
             property bool pin: false
             property string accountsJson: ""
             property int chosen: -1
+            property bool secondPasskey: false
             property var calls: []
             property int asked: 0
             function choose(number) { calls.push("choose " + number); }
@@ -152,6 +153,19 @@ TestCase {
         var prompt = show({ accountsJson: JSON.stringify(two) });
         prompt.refuse();
         compare(prompt.request.calls, ["refuse"]);
+    }
+
+    function test_the_reminder_of_a_second_passkey_is_shown_and_stops_nothing() {
+        verify(!findChild(show({ pin: true }), "reminder").visible);
+        var prompt = show({ pin: true, secondPasskey: true });
+        wait(50);
+        verify(findChild(prompt, "reminder").visible);
+        var text = findChild(prompt, "reminderText");
+        verify(text.text.indexOf("second passkey") > 0);
+        verify(text.contentWidth <= text.width && text.contentHeight <= text.parent.height);
+        findChild(prompt, "field").text = "246810";
+        prompt.submit();
+        compare(prompt.request.calls, ["pin 246810"]);
     }
 
     function test_an_empty_pin_is_not_sent() {

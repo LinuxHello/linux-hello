@@ -34,4 +34,4 @@ reverify_after = "8h"
 match = ["*.bank.example"]
 provider = "tpm"
 factors = 2
-require_second_credential = true
+require_second_credential = true  # a reminder in the window when a passkey is made; checks nothing

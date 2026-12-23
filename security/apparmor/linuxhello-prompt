@@ -61,7 +61,7 @@ profile linuxhello-prompt /usr/libexec/linuxhello/linuxhello-prompt flags=(attac
   # of the person answers there. Denied without a log line, so that a denial in the log matters.
   deny @{run}/user/*/bus rw,
 
-  # The system bus: the six members of the Agent that the window uses, answered only by the Agent's
+  # The system bus: the seven members of the Agent that the window uses, answered only by the Agent's
   # profile. The window owns no name and receives no call. Ubuntu 26.04 starts a unit under a stack
   # of its profile and `unconfined` (kernel.apparmor_restrict_unprivileged_unconfined), and a rule
   # that names the profile alone does not match that.
@@ -71,7 +71,7 @@ profile linuxhello-prompt /usr/libexec/linuxhello/linuxhello-prompt flags=(attac
        peer=(name=org.freedesktop.DBus),
   dbus send bus=system path=/io/github/LinuxHello/Agent1
        interface=io.github.LinuxHello.Agent1
-       member={GetPasskeyRequest,GetPasskeyAccounts,ChoosePasskeyAccount,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin}
+       member={GetPasskeyRequest,GetPasskeyAccounts,ChoosePasskeyAccount,GetPasskeyNotices,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin}
        peer=(name=io.github.LinuxHello.Agent1 label="linuxhello-agent{,//&unconfined}"),
 
   # The Agent's PIN socket (ADR-0021).
