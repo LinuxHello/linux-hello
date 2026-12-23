@@ -30,19 +30,19 @@ use rustix::fs::AtFlags;
 use crate::policy::{fail_with, open_state_root, open_user_directory_in, resolve_user, LAYER_FILE};
 
 /// The name of the PIN record in a user's directory (`FILE_NAME` in the Agent's `pinrecord.rs`,
-/// which is private there).
+/// which is private there; `the_file_names_are_the_agents` compares them).
 const PIN_RECORD_FILE: &str = "pin-root.toml";
 
 /// The name of the sealed password of the passkey file (`FILE_NAME` in the Agent's
-/// `pinrecord/sealed.rs`, which is private there).
+/// `pinrecord/sealed.rs`, which is private there; `the_file_names_are_the_agents` compares them).
 const SEALED_PASSWORD_FILE: &str = "passkey-file.toml";
 
 /// The name of the list of portable passkeys (`FILE_NAME` in the Agent's `passkey/portable.rs`, which is
-/// private there).
+/// private there; `the_file_names_are_the_agents` compares them).
 const PORTABLE_LIST_FILE: &str = "portable-passkeys.toml";
 
 /// The name of the Credential Index, the list of the user's passkeys (`FILE_NAME` in the Agent's
-/// `credindex.rs`, which is private there; `the_index_name_is_the_agents` compares them).
+/// `credindex.rs`, which is private there; `the_file_names_are_the_agents` compares them).
 const INDEX_FILE: &str = "credentials.toml";
 
 /// The usage line printed on every usage error.
@@ -156,9 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn the_index_name_is_the_agents() {
-        let index = linuxhello_agent::credindex::CredentialIndex::new("/x", 0);
-        assert_eq!(index.path(1000), Path::new("/x/1000").join(INDEX_FILE));
+    fn the_file_names_are_the_agents() {
+        use linuxhello_agent::{
+            credindex::CredentialIndex, passkey::portable::PortablePasskeys,
+            pinrecord::PinRecordStore,
+        };
+        let dir = Path::new("/x/1000");
+        let records = PinRecordStore::new("/x", 0);
+        assert_eq!(records.path(1000), dir.join(PIN_RECORD_FILE));
+        assert_eq!(records.sealed_path(1000), dir.join(SEALED_PASSWORD_FILE));
+        let portable = PortablePasskeys::new("/x", 0);
+        assert_eq!(portable.path(1000), dir.join(PORTABLE_LIST_FILE));
+        let index = CredentialIndex::new("/x", 0);
+        assert_eq!(index.path(1000), dir.join(INDEX_FILE));
     }
 
     /// Stores a layer, a PIN record and a list of passkeys for `uid` under `root`, each holding
