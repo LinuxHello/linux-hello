@@ -23,7 +23,9 @@
 //! in `fingerProgress` (`each_touch_of_a_finger_recording_reaches_the_page`);
 //! `deleteFinger(finger)` calls `DeleteFingerprint`. "I forgot my PIN" is `reset()`: `Reset` on a
 //! prompt, which makes polkit ask the person for the account password (ADR-0003, ADR-0027 point 5);
-//! no PIN is sent (`a_reset_sends_no_pin`).
+//! no PIN is sent (`a_reset_sends_no_pin`). So that the page can name what a reset takes away,
+//! `refresh()` also asks `ListPasskeyWebsites` (ADR-0027, amendment of 2026-12-22); a list that
+//! cannot be read is `null`, never empty (`a_website_list_that_cannot_be_read_is_null_never_empty`).
 //!
 //! Every call runs on a thread of its own and hands its answer to Qt's thread; the page never waits
 //! on the bus. It starts no program (ADR-0026).
@@ -85,6 +87,9 @@ pub struct AgentSettingsRust {
     /// The enrolled fingers by `fprintd`'s names, `["right-index-finger", …]`; `null` when the
     /// Agent cannot say (no fingerprint reader or no `fprintd`), and the finger section is hidden.
     pub(crate) fingers_json: QString,
+    /// The websites for which the person has a passkey in the TPM, by name, `["bank.example", …]`;
+    /// `null` when the Agent cannot say, which is not the same as none.
+    pub(crate) websites_json: QString,
     /// The last finger action: empty, `recording`, `deleting`, then `recorded`, `deleted`, or why
     /// it failed (`failure: duplicate`, …).
     pub(crate) finger_result: QString,
@@ -115,6 +120,8 @@ pub(crate) struct Snapshot {
     pub(crate) face: String,
     /// See [`AgentSettingsRust::fingers_json`]; a refusal here is not a page error either.
     pub(crate) fingers: String,
+    /// See [`AgentSettingsRust::websites_json`]; a refusal here is not a page error either.
+    pub(crate) websites: String,
     /// The name of the first error, or empty.
     pub(crate) error: String,
 }
@@ -210,6 +217,10 @@ pub(crate) async fn read_all(connection: &Connection) -> Snapshot {
     };
     snapshot.fingers = match read::<Vec<String>>(connection, "ListFingerprints").await {
         Ok(fingers) => json!(fingers).to_string(),
+        Err(_) => "null".to_string(),
+    };
+    snapshot.websites = match read::<Vec<String>>(connection, "ListPasskeyWebsites").await {
+        Ok(websites) => json!(websites).to_string(),
         Err(_) => "null".to_string(),
     };
     snapshot
@@ -552,6 +563,7 @@ impl AgentSettings {
                         user_policy: String::new(),
                         face: "null".into(),
                         fingers: "null".into(),
+                        websites: "null".into(),
                         error: "Unavailable".into(),
                     },
                 }
@@ -574,6 +586,9 @@ impl AgentSettings {
                 object
                     .as_mut()
                     .set_fingers_json(QString::from(&snapshot.fingers));
+                object
+                    .as_mut()
+                    .set_websites_json(QString::from(&snapshot.websites));
                 object.as_mut().set_error(QString::from(&snapshot.error));
             });
         });

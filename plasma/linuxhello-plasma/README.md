@@ -32,8 +32,9 @@ It listens on a thread of its own and reads only signals whose sender is the Age
 
 | | What it does |
 | :-- | :-- |
-| `refresh()` | Reads the conditions (`GetStatus`), whether a PIN is set (`GetPinState`), the PIN rules (`GetPinRules`), the policy in force with what the administrator manages (`GetEffectivePolicy`) and the user's own layer (`GetUserPolicy`) |
+| `refresh()` | Reads the conditions (`GetStatus`), whether a PIN is set (`GetPinState`), the PIN rules (`GetPinRules`), the policy in force with what the administrator manages (`GetEffectivePolicy`) the user's own layer (`GetUserPolicy`), and the websites for which the person has a passkey in the TPM (`ListPasskeyWebsites`) |
 | `statusJson`, `pinJson`, `rulesJson`, `policyJson`, `userPolicy` | What `refresh()` read, as JSON for QML (`null` when one could not be read) and the user's layer as TOML text |
+| `websitesJson` | The names of those websites, which the page shows because a reset deletes their passkeys; `null` when the Agent could not say, which is not the same as none |
 | `setUserPolicyText(text)` | Writes the user's own layer (`SetUserPolicy`); the Agent refuses what the administrator forbids |
 | `setPin(newPin)`, `changePin(currentPin, newPin)` | Sets or changes the PIN as `linuxhello-ctl pin` does: the PIN goes over the Agent's PIN socket, never as a D-Bus message (ADR-0021), and is wiped from Linux Hello's own memory after it is sent |
 | `pinResult` | How the last PIN change ended: `running`, `success`, or why not |

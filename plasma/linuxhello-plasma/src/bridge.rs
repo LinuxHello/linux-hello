@@ -54,6 +54,7 @@ pub mod qobject {
         #[qproperty(QString, face_json)]
         #[qproperty(QString, face_result)]
         #[qproperty(QString, fingers_json)]
+        #[qproperty(QString, websites_json)]
         #[qproperty(QString, finger_result)]
         #[qproperty(QString, finger_progress)]
         #[qproperty(QString, reset_result)]
