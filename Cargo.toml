@@ -31,3 +31,9 @@ undocumented_unsafe_blocks = "deny"
 # commit until a 7.x release carries it; then this section goes and the version in linuxhello-tpm-provider is raised.
 [patch.crates-io]
 tss-esapi = { git = "https://github.com/parallaxsecond/rust-tss-esapi", rev = "7aef5686763906dcac05525de8eb09e430944483" }
+# TEMPORARY: keepass 0.18.9 needs chrono, which has no maintainer (RUSTSEC-2026-0543). The
+# maintainer chose to patch it (#660, option B). This is 0.18.9 with jiff in place of chrono, offered
+# upstream in sseemayer/keepass-rs#414. When a keepass release no longer needs chrono, remove this
+# line, the same one in crates/linuxhello-kpxc-bridge/fuzz/Cargo.toml and the source in deny.toml,
+# and raise the version in both manifests.
+keepass = { git = "https://github.com/atterdag/keepass-rs", rev = "77be46d7a53a4a0198e414c084bf6e46735e76dc" }

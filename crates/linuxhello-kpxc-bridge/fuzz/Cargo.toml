@@ -14,6 +14,11 @@ cargo-fuzz = true
 
 [workspace]
 
+# TEMPORARY: the same patched keepass as in the Cargo.toml of the repository root, which says why
+# and when it goes (#660). A workspace does not take over the patches of another one.
+[patch.crates-io]
+keepass = { git = "https://github.com/atterdag/keepass-rs", rev = "77be46d7a53a4a0198e414c084bf6e46735e76dc" }
+
 [dependencies]
 getrandom = "0.4"
 keepass = { version = "0.18.9", default-features = false, features = ["save_kdbx4"] }
