@@ -1,0 +1,23 @@
+// Lets the Linux Hello Agent start and stop the socket for a person's portable passkeys, on Ubuntu
+// 24.04 only.
+//
+// It allows the same actions as ../52-linuxhello-kpxc-bridge.rules, which every other release installs
+// and which explains them. It recognises the Agent by its account alone, because the polkit of Ubuntu
+// 24.04 does not tell a rule in which service a process runs; 51-linuxhello-prompt.rules beside this
+// file says more (decided on LinuxHello/linux-hello#666). On a newer polkit the service must be the
+// Agent's, so a rule left behind after an upgrade allows no other
+// (the_bridge_rules_for_ubuntu_24_04_allow_what_the_strict_rule_allows_to_the_account_alone).
+// Install on Ubuntu 24.04, in place of the strict rule, as
+// /etc/polkit-1/rules.d/52-linuxhello-kpxc-bridge.rules.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "linuxhello" &&
+        ((subject.no_new_privileges === undefined && !subject.system_unit) ||
+         subject.system_unit == "linuxhello-agent.service") &&
+        action.id == "org.freedesktop.systemd1.manage-units" &&
+        (action.lookup("verb") == "start" || action.lookup("verb") == "stop")) {
+        var instance = /^linuxhello-kpxc-bridge@([1-9][0-9]*)\.socket$/.exec(action.lookup("unit"));
+        if (instance !== null && Number(instance[1]) >= 1000) {
+            return polkit.Result.YES;
+        }
+    }
+});

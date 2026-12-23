@@ -1,0 +1,71 @@
+# The KeePassXC bridge, which answers one request from one person's passkey file (ADR-0035, amendment
+# of 2026-12-22; #674). Install as /usr/lib/systemd/system/linuxhello-kpxc-bridge@.service. The
+# instance name is the person's uid. linuxhello-kpxc-bridge@.socket starts it when the Agent connects;
+# it takes one connection, answers and ends, and systemd starts it again for the next.
+#
+# It is a system unit, although it runs as the person whose file it opens, so that no program of that
+# person can move into it, start it or change what it runs.
+# Fails closed: the unit does not start unless the AppArmor profile is loaded in enforce mode
+# (AGENTS.md invariant 3), and the bridge checks it again.
+[Unit]
+Description=Linux Hello portable passkeys of user %i
+Documentation=https://github.com/LinuxHello/linux-hello
+CollectMode=inactive-or-failed
+# One sign-in takes several requests, and each is a start.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=+/bin/sh -c 'grep -qx "linuxhello-kpxc-bridge (enforce)" /sys/kernel/security/apparmor/profiles'
+ExecStart=/usr/libexec/linuxhello/linuxhello-kpxc-bridge
+AppArmorProfile=linuxhello-kpxc-bridge
+# The listening socket as standard input.
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+# The person. systemd also sets HOME from this account, and the bridge finds the file below it.
+User=%i
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Opening a file whose key derivation takes the most time the bridge allows, twice for a change.
+RuntimeMaxSec=90
+# The password and the private keys of the file are in memory: nothing of it goes to swap or a core
+# file. The bridge refuses a file that asks for more than 1 GiB to open.
+MemoryMax=1536M
+MemorySwapMax=0
+TasksMax=80
+LimitNOFILE=64
+LimitCORE=0
+UMask=0077
+
+DevicePolicy=closed
+# Everything is read-only but the home directories, of which the profile grants one directory. The
+# unit cannot name that one: %h is root's home in a system unit, whatever User= says.
+ProtectSystem=strict
+ReadWritePaths=-/home
+InaccessiblePaths=-/root -/run/user -/run/dbus -/run/linuxhello -/run/linuxhello-tpm -/var/lib/linuxhello -/etc/linuxhello
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# No RemoveIPC=: the unit runs as the person, and it would delete that person's IPC objects.
+PrivateIPC=yes
+KeyringMode=private
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM

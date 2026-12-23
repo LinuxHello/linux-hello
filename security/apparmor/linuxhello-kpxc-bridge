@@ -1,0 +1,51 @@
+# AppArmor profile of the KeePassXC bridge, which opens a person's passkey file and signs with the
+# passkeys in it (ADR-0035, amendment of 2026-12-22; #674). Install as
+# /etc/apparmor.d/linuxhello-kpxc-bridge and load in enforce mode; the unit
+# linuxhello-kpxc-bridge@.service refuses to start otherwise, and the bridge checks it again
+# (AGENTS.md invariant 3).
+#
+# The bridge runs as the person, so file permissions would let it read everything that person has. The
+# profile grants one directory of the home directory, ~/.local/share/linuxhello, and in it the passkey
+# file and the new file that replaces it. It grants no network, no capability, no ptrace, no bus, no
+# TPM, nothing of the Agent's, and no program to start.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile linuxhello-kpxc-bridge /usr/libexec/linuxhello/linuxhello-kpxc-bridge flags=(attach_disconnected) {
+  include <abstractions/base>
+
+  # The binary itself, and its own confinement, which it checks when it starts.
+  /usr/libexec/linuxhello/linuxhello-kpxc-bridge mr,
+  @{PROC}/@{pid}/attr/{,apparmor/}current r,
+
+  # The Agent's connection, taken from the socket systemd passes in. No socket is made or connected to.
+  network unix stream,
+  deny unix (connect, send) peer=(addr=@**),
+  deny unix (listen) addr=@**,
+
+  # The passkey file, the new file written beside it before it replaces the old one, and the directory,
+  # which is synced so that the replacement survives a power failure. Nothing else in a home directory
+  # is granted. It is not denied by name: a deny rule would win over these three.
+  owner @{HOMEDIRS}/*/.local/share/linuxhello/ r,
+  owner @{HOMEDIRS}/*/.local/share/linuxhello/passkeys.kdbx rw,
+  owner @{HOMEDIRS}/*/.local/share/linuxhello/.tmp* rw,
+
+  # No tracing of or by the bridge, and no reading of other processes' memory.
+  deny ptrace,
+  deny @{PROC}/*/mem rw,
+  deny @{PROC}/kcore r,
+
+  # No network, no bus and no capability.
+  deny network inet,
+  deny network inet6,
+  deny dbus,
+  deny capability,
+
+  # No TPM, and nothing of the Agent's.
+  deny /root/** rwklx,
+  deny /dev/tpm* rwklx,
+  deny /var/lib/linuxhello/** rwklx,
+  deny /run/linuxhello/** rwklx,
+  deny /run/linuxhello-tpm/** rwklx,
+}

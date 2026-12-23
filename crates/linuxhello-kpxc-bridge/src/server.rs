@@ -2,10 +2,11 @@
 //!
 //! C4 component: `kpxcProviderApi`
 //!
-//! systemd owns the listening socket and starts the bridge once for each connection. The bridge runs
-//! as the person, and a socket it made itself could be replaced by any program of that person, which
-//! would then be sent the password (ADR-0035, amendment of 2026-12-22). So nothing here listens:
-//! [`serve`] gets a connection, reads one request within a time limit, and ends after one answer.
+//! systemd makes the listening socket and hands it to the bridge. The bridge runs as the person, and a
+//! socket it made itself could be replaced by any program of that person, which would then be sent the
+//! password (ADR-0035, amendment of 2026-12-22). So nothing here makes a socket: [`take_connection`]
+//! takes one connection from systemd's, and [`serve`] reads one request from it within a time limit
+//! and ends after one answer.
 //!
 //! The file is always [`FILE`] in the person's home directory. No request can name another (P-84).
 //!
@@ -15,7 +16,8 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::net::UnixStream;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,21 @@ impl Read for Deadline<'_> {
         self.stream.set_read_timeout(Some(left))?;
         self.stream.read(buffer)
     }
+}
+
+/// Takes one connection from `socket`, the listening socket systemd passes in. Whoever waits behind it
+/// is served by the next start of the bridge.
+///
+/// # Errors
+/// [`ErrorKind::InvalidInput`] when `socket` is not a listening socket, and the error of taking the
+/// connection.
+pub fn take_connection(socket: OwnedFd) -> io::Result<UnixStream> {
+    if !rustix::net::sockopt::socket_acceptconn(&socket).unwrap_or(false) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let (connection, _) = UnixListener::from(socket).accept()?;
+    connection.set_nonblocking(false)?;
+    Ok(connection)
 }
 
 /// Reads one request from `stream` within `limit`, carries it out on the passkey file at `path` and

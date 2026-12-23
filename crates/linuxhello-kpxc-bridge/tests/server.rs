@@ -1,5 +1,5 @@
 //! The bridge's service: one request on a connection, answered from the passkey file (ADR-0035,
-//! #659). The connection is a pair of sockets, as systemd would pass one of; the program itself
+//! #659). The connection is mostly a pair of sockets; the program itself
 //! refuses to start here, without its AppArmor profile (P-24), so its log line is taken from the
 //! [`Outcome`] it prints.
 
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use keepass::config::{DatabaseConfig, KdfConfig};
 use keepass::{Database, DatabaseKey};
 use linuxhello_kpxc_bridge::database::Error;
-use linuxhello_kpxc_bridge::server::{file_of, serve, Outcome};
+use linuxhello_kpxc_bridge::server::{file_of, serve, take_connection, Outcome};
 use linuxhello_kpxc_bridge::wire::{
     decode_answer, decode_request, encode_answer, encode_request, read_frame, write_frame, Answer,
     Listed, Operation, Refusal, Request, MAX_ANSWER, MAX_PASSWORD, MAX_REQUEST,
@@ -369,4 +369,25 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
     }
     assert_eq!(decode_answer(&[7]), None, "an unknown status");
     assert_eq!(encode_answer(&Answer::Listed(vec![passkey; 2000])), None);
+}
+
+#[test]
+fn one_start_takes_one_connection_and_leaves_the_next_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bridge.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let mut first = UnixStream::connect(&path).unwrap();
+    let mut second = UnixStream::connect(&path).unwrap();
+    first.write_all(b"1").unwrap();
+    second.write_all(b"2").unwrap();
+    for expected in [b"1", b"2"] {
+        let mut taken = take_connection(listener.try_clone().unwrap().into()).unwrap();
+        let mut byte = [0];
+        taken.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, expected);
+    }
+    // A connection instead of the socket, or a file, is not what the unit passes.
+    let (one, _other) = UnixStream::pair().unwrap();
+    assert!(take_connection(one.into()).is_err());
+    assert!(take_connection(std::fs::File::open("/dev/null").unwrap().into()).is_err());
 }
