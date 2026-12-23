@@ -40,7 +40,7 @@ use super::{
 };
 
 /// How each command that uses the root key R is authorised.
-enum RootAuth<'a> {
+pub(super) enum RootAuth<'a> {
     /// With R's password, the PIN, already set on R's handle.
     Pin,
     /// Through R's match branch (ADR-0029, decision 1): U open at `index`, and A's two halves and
@@ -319,7 +319,7 @@ impl Tpm {
         })?;
         // Sign answers with a signature, which is not a sized buffer, so its answer cannot be
         // encrypted; the digest still is.
-        let session = self.salted_session(r, false)?;
+        let session = self.salted_session(r, true, false)?;
         let signed = self.context.execute_with_session(Some(session), |c| {
             c.sign(
                 key,
@@ -384,7 +384,7 @@ impl Tpm {
     }
 
     /// Sets `pin` as the password of the root key at `r`, for [`RootAuth::Pin`].
-    fn set_pin(&mut self, r: KeyHandle, pin: &[u8; AUTH_BYTES]) -> Result<(), Step> {
+    pub(super) fn set_pin(&mut self, r: KeyHandle, pin: &[u8; AUTH_BYTES]) -> Result<(), Step> {
         self.context.tr_set_auth(r.into(), auth_of(pin)?)?;
         Ok(())
     }
@@ -394,7 +394,7 @@ impl Tpm {
     /// too, and a refused PIN is [`Step::WrongAuth`]. Through the match branch, a policy session of
     /// its own authorises R ([`Tpm::match_session`]), and any refusal is a failure: no password is
     /// tried.
-    fn with_root<T>(
+    pub(super) fn with_root<T>(
         &mut self,
         r: KeyHandle,
         how: &RootAuth<'_>,
@@ -470,7 +470,7 @@ impl Tpm {
     /// Runs `operation` under the root key of `root`, opened through the match branch of `unlock`
     /// with A from `agent`: `Ok(None)`, with nothing sent to open R, when the window is closed.
     /// A refusal is an error, never `None`: `None` says only that the window is closed.
-    fn by_match<T>(
+    pub(super) fn by_match<T>(
         &mut self,
         root: &Blobs,
         unlock: &Unlock,
@@ -603,7 +603,7 @@ fn credential_parts(blobs: &Blobs) -> Result<(Public, Private), TpmError> {
 }
 
 /// The answer of an operation under the root key: a wrong PIN is `None`.
-fn settle<T>(outcome: Result<T, Step>) -> Result<Option<T>, TpmError> {
+pub(super) fn settle<T>(outcome: Result<T, Step>) -> Result<Option<T>, TpmError> {
     match outcome {
         Ok(done) => Ok(Some(done)),
         Err(Step::WrongAuth) => Ok(None),

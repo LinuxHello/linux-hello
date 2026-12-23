@@ -73,6 +73,30 @@ pub struct Unlock {
 /// An authorisation value, wiped when dropped.
 pub type Auth = Zeroizing<[u8; AUTH_BYTES]>;
 
+/// The longest password the TPM seals, in bytes: `MAX_SYM_DATA` of the TPM 2.0 specification, tried
+/// in spike 0658.
+pub const MAX_PASSWORD: usize = 128;
+
+/// The password of the person's passkey file (ADR-0035), as it travels between the Agent and the
+/// provider: from 1 to [`MAX_PASSWORD`] bytes, wiped when dropped. It has no `Debug` and no
+/// `PartialEq`, so it cannot end up in a log line or a failed assertion.
+pub struct Password(Zeroizing<Vec<u8>>);
+
+impl Password {
+    /// `bytes` as a password; `None` when they are none or more than [`MAX_PASSWORD`]
+    /// (`a_password_of_no_bytes_or_more_than_128_is_refused`). What is refused is wiped too.
+    pub fn new(bytes: Zeroizing<Vec<u8>>) -> Option<Self> {
+        (1..=MAX_PASSWORD)
+            .contains(&bytes.len())
+            .then_some(Self(bytes))
+    }
+
+    /// The bytes of the password.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// What the TPM says about its own dictionary-attack lockout: the limits it enforces on wrong
 /// authorisations, for every key at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +305,47 @@ pub enum Request {
         /// What to sign.
         digest: [u8; DIGEST_BYTES],
     },
+    /// Seal the password of the person's passkey file under the root key opened with the PIN
+    /// (ADR-0035, amendment of 2026-12-22; #673). The answer carries the sealed copy as blobs, for
+    /// the Agent to keep. [`STATUS_WRONG`] for a wrong PIN, which counts in the TPM's lockout.
+    SealPassword {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index, for a root key that may have the match branch as its policy.
+        unlock: Option<Unlock>,
+        /// The stretched PIN.
+        pin: Auth,
+        /// The password to seal.
+        password: Password,
+    },
+    /// Give back the password sealed in `sealed`, with the root key opened with the PIN (#673). The
+    /// answer is [`encode_password`]'s. [`STATUS_WRONG`] for a wrong PIN, which counts in the TPM's
+    /// lockout.
+    UnsealPassword {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index, for a root key that may have the match branch as its policy.
+        unlock: Option<Unlock>,
+        /// The stretched PIN.
+        pin: Auth,
+        /// The sealed copy.
+        sealed: Blobs,
+    },
+    /// [`Request::UnsealPassword`] with the root key opened through its match branch, as a
+    /// fingerprint or face match does (#673). [`STATUS_WRONG`] when the window is not open; nothing
+    /// counts in the TPM's lockout.
+    UnsealPasswordByMatch {
+        /// The root key.
+        root: Blobs,
+        /// Its unlock index.
+        unlock: Unlock,
+        /// The Agent's key A.
+        agent: Blobs,
+        /// A's password.
+        agent_auth: Auth,
+        /// The sealed copy.
+        sealed: Blobs,
+    },
 }
 
 /// A passkey key as it goes back over the socket: the answer to [`Request::MakeCredential`] and
@@ -350,6 +415,12 @@ const OP_SIGN_WITH_CREDENTIAL: u8 = 17;
 const OP_MAKE_CREDENTIAL_BY_MATCH: u8 = 18;
 /// The operation byte of [`Request::SignWithCredentialByMatch`].
 const OP_SIGN_WITH_CREDENTIAL_BY_MATCH: u8 = 19;
+/// The operation byte of [`Request::SealPassword`].
+const OP_SEAL_PASSWORD: u8 = 20;
+/// The operation byte of [`Request::UnsealPassword`].
+const OP_UNSEAL_PASSWORD: u8 = 21;
+/// The operation byte of [`Request::UnsealPasswordByMatch`].
+const OP_UNSEAL_PASSWORD_BY_MATCH: u8 = 22;
 
 /// The bytes of a passkey key's public point: `0x04`, then x and y.
 const POINT_BYTES: usize = 65;
@@ -382,6 +453,11 @@ impl<'a> Reader<'a> {
     fn auth(&mut self) -> Option<Auth> {
         let bytes: [u8; AUTH_BYTES] = self.field()?.try_into().ok()?;
         Some(Zeroizing::new(bytes))
+    }
+
+    /// The next field as a password; it must have from 1 to [`MAX_PASSWORD`] bytes.
+    fn password(&mut self) -> Option<Password> {
+        Password::new(Zeroizing::new(self.field()?.to_vec()))
     }
 
     /// The next two fields as the blobs of a key.
@@ -566,6 +642,25 @@ fn request_length(request: &Request) -> usize {
                 + blobs(key)
                 + 2 * hash
         }
+        Request::SealPassword {
+            root,
+            unlock,
+            password,
+            ..
+        } => blobs(root) + optional_unlock(unlock) + secret + field(password.as_bytes()),
+        Request::UnsealPassword {
+            root,
+            unlock,
+            sealed,
+            ..
+        } => blobs(root) + optional_unlock(unlock) + secret + blobs(sealed),
+        Request::UnsealPasswordByMatch {
+            root,
+            unlock,
+            agent,
+            sealed,
+            ..
+        } => blobs(root) + unlock_length(unlock) + blobs(agent) + secret + blobs(sealed),
         Request::Limits => 0,
         Request::Loads { blobs, unlock } => {
             field(&blobs.public) + field(&blobs.private) + unlock.as_ref().map_or(0, unlock_length)
@@ -838,6 +933,44 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
             put(&mut body, rp_id_hash)?;
             put(&mut body, digest)?;
         }
+        Request::SealPassword {
+            root,
+            unlock,
+            pin,
+            password,
+        } => {
+            body.push(OP_SEAL_PASSWORD);
+            put_blobs(&mut body, root)?;
+            put_optional_unlock(&mut body, unlock.as_ref())?;
+            put(&mut body, &**pin)?;
+            put(&mut body, password.as_bytes())?;
+        }
+        Request::UnsealPassword {
+            root,
+            unlock,
+            pin,
+            sealed,
+        } => {
+            body.push(OP_UNSEAL_PASSWORD);
+            put_blobs(&mut body, root)?;
+            put_optional_unlock(&mut body, unlock.as_ref())?;
+            put(&mut body, &**pin)?;
+            put_blobs(&mut body, sealed)?;
+        }
+        Request::UnsealPasswordByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            sealed,
+        } => {
+            body.push(OP_UNSEAL_PASSWORD_BY_MATCH);
+            put_blobs(&mut body, root)?;
+            put_unlock(&mut body, unlock)?;
+            put_blobs(&mut body, agent)?;
+            put(&mut body, &**agent_auth)?;
+            put_blobs(&mut body, sealed)?;
+        }
     }
     Some(body)
 }
@@ -962,6 +1095,25 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             key: reader.blobs()?,
             rp_id_hash: reader.digest()?,
             digest: reader.digest()?,
+        },
+        OP_SEAL_PASSWORD => Request::SealPassword {
+            root: reader.blobs()?,
+            unlock: reader.optional(Reader::unlock)?,
+            pin: reader.auth()?,
+            password: reader.password()?,
+        },
+        OP_UNSEAL_PASSWORD => Request::UnsealPassword {
+            root: reader.blobs()?,
+            unlock: reader.optional(Reader::unlock)?,
+            pin: reader.auth()?,
+            sealed: reader.blobs()?,
+        },
+        OP_UNSEAL_PASSWORD_BY_MATCH => Request::UnsealPasswordByMatch {
+            root: reader.blobs()?,
+            unlock: reader.unlock()?,
+            agent: reader.blobs()?,
+            agent_auth: reader.auth()?,
+            sealed: reader.blobs()?,
         },
         _ => return None,
     };
@@ -1093,6 +1245,33 @@ pub fn decode_signature(body: &[u8]) -> Option<Result<[u8; SIGNATURE_BYTES], u8>
             let mut reader = Reader(rest);
             let signature = reader.field()?.try_into().ok()?;
             reader.done().then_some(Ok(signature))
+        }
+        _ => None,
+    }
+}
+
+/// The body of an answer to [`Request::UnsealPassword`] or [`Request::UnsealPasswordByMatch`] that
+/// gave the password back: [`STATUS_OK`] and the password as one field, in a buffer that is sized
+/// before anything is written, so that it never moves, and is wiped when dropped.
+pub fn encode_password(password: &Password) -> Zeroizing<Vec<u8>> {
+    let bytes = password.as_bytes();
+    let mut body = Zeroizing::new(Vec::with_capacity(1 + 2 + bytes.len()));
+    body.push(STATUS_OK);
+    // A field of at most `MAX_PASSWORD` bytes always fits its two-byte length.
+    let _ = put(&mut body, bytes);
+    body
+}
+
+/// The answer to [`Request::UnsealPassword`] or [`Request::UnsealPasswordByMatch`] in `body`: the
+/// password, or the status when it is a refusal. `None` for anything that is not exactly one such
+/// answer.
+pub fn decode_password(body: &[u8]) -> Option<Result<Password, u8>> {
+    match body {
+        [status @ (STATUS_WRONG | STATUS_LOCKED | STATUS_FAILED)] => Some(Err(*status)),
+        [STATUS_OK, rest @ ..] => {
+            let mut reader = Reader(rest);
+            let password = reader.password()?;
+            reader.done().then_some(Ok(password))
         }
         _ => None,
     }
