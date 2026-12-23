@@ -89,6 +89,7 @@ fn answers(answer: &Answer, operation: &Operation) -> bool {
     matches!(
         (answer, operation),
         (Answer::Ready, Operation::SetUp)
+            | (Answer::AllListed(_), Operation::ListAll)
             | (Answer::Listed(_), Operation::List { .. })
             | (Answer::Created { .. }, Operation::Create { .. })
             | (Answer::Signed(_), Operation::Sign { .. })

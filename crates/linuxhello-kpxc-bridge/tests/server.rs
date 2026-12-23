@@ -15,7 +15,7 @@ use linuxhello_kpxc_bridge::database::Error;
 use linuxhello_kpxc_bridge::server::{file_of, serve, take_connection, Outcome};
 use linuxhello_kpxc_bridge::wire::{
     decode_answer, decode_request, encode_answer, encode_request, read_frame, write_frame, Answer,
-    Listed, Operation, Refusal, Request, MAX_ANSWER, MAX_PASSWORD, MAX_REQUEST,
+    Listed, Named, Operation, Refusal, Request, MAX_ANSWER, MAX_PASSWORD, MAX_REQUEST,
 };
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
@@ -392,6 +392,7 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
     let password = random_password();
     for operation in [
         Operation::SetUp,
+        Operation::ListAll,
         list(WEBSITE),
         create(),
         sign(&[1; 32]),
@@ -421,9 +422,15 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
         backup_eligible: true,
         backup_state: false,
     };
+    let named = Named {
+        relying_party_hash: [2; 32],
+        credential_id: vec![1; 32],
+    };
     for answer in [
         Answer::Listed(vec![]),
         Answer::Listed(vec![passkey.clone(), passkey.clone()]),
+        Answer::AllListed(vec![]),
+        Answer::AllListed(vec![named.clone(), named.clone()]),
         Answer::Created {
             credential_id: vec![1; 32],
             public_key: [4; 65],
@@ -442,6 +449,87 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
     }
     assert_eq!(decode_answer(&[7]), None, "an unknown status");
     assert_eq!(encode_answer(&Answer::Listed(vec![passkey; 2000])), None);
+}
+
+/// Makes a passkey for `website` and returns its credential ID.
+fn made_for(home: &Home, website: &str, account: &str) -> Vec<u8> {
+    let (answer, _) = home.ask(Operation::Create {
+        relying_party: website.into(),
+        user_handle: account.as_bytes().to_vec(),
+        user_name: account.into(),
+    });
+    let Answer::Created { credential_id, .. } = answer else {
+        panic!("{answer:?}")
+    };
+    credential_id
+}
+
+#[test]
+fn the_whole_list_names_every_passkey_by_hash_and_id() {
+    let home = Home::new();
+    assert_eq!(
+        home.ask(Operation::ListAll),
+        (Answer::AllListed(vec![]), Outcome::Done("list-all"))
+    );
+    let mut expected: Vec<([u8; 32], Vec<u8>)> = [
+        (WEBSITE, "ada@home"),
+        (WEBSITE, "ada@work"),
+        ("bank.example", "ada"),
+    ]
+    .map(|(website, account)| {
+        let hash = Sha256::digest(website.as_bytes()).into();
+        (hash, made_for(&home, website, account))
+    })
+    .into();
+    let before = std::fs::read(home.path()).unwrap();
+    let Answer::AllListed(listed) = home.ask(Operation::ListAll).0 else {
+        panic!("no list")
+    };
+    let mut listed: Vec<_> = listed
+        .into_iter()
+        .map(|named| (named.relying_party_hash, named.credential_id))
+        .collect();
+    listed.sort();
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert_eq!(
+        std::fs::read(home.path()).unwrap(),
+        before,
+        "nothing is written"
+    );
+}
+
+#[test]
+fn the_whole_list_holds_no_website_no_account_and_no_key() {
+    let home = Home::new();
+    made_for(&home, "bank.example", "ada@home");
+    let (answer, outcome) = exchange(&home.path(), &framed(&home.request(Operation::ListAll)));
+    let said = [answer, format!("{outcome} {outcome:?}").into_bytes()].concat();
+    for secret in ["bank.example", "ada@home", "PRIVATE KEY", &home.password] {
+        assert!(!said.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+    // The hash, one ID of 32 bytes and the frame around them: there is no room for a key.
+    assert_eq!(answer_length(&home), 1 + 1 + 2 + 32 + 2 + 32);
+}
+
+/// How long the answer to [`Operation::ListAll`] is.
+fn answer_length(home: &Home) -> usize {
+    exchange(&home.path(), &framed(&home.request(Operation::ListAll)))
+        .0
+        .len()
+}
+
+#[test]
+fn a_list_that_does_not_fit_is_refused_and_not_cut() {
+    let named = |id: usize| Named {
+        relying_party_hash: [2; 32],
+        credential_id: vec![1; id],
+    };
+    // One byte over the limit, after four bytes of heading and 34 beside each ID.
+    let fits = MAX_ANSWER - 4 - 34;
+    assert!(encode_answer(&Answer::AllListed(vec![named(fits)])).is_some());
+    assert!(encode_answer(&Answer::AllListed(vec![named(fits + 1)])).is_none());
+    assert!(encode_answer(&Answer::AllListed(vec![named(32); 1000])).is_none());
 }
 
 #[test]
