@@ -351,6 +351,7 @@ dependencies = [
  "async-io",
  "futures-lite",
  "linuxhello-dbus",
+ "linuxhello-kpxc-bridge",
  "linuxhello-tpm-provider",
  "rustix",
  "serde",
@@ -375,6 +376,15 @@ name = "linuxhello-dbus"
 version = "0.0.0"
 dependencies = [
  "sha2",
+]
+
+[[package]]
+name = "linuxhello-kpxc-bridge"
+version = "0.0.0"
+dependencies = [
+ "linuxhello-dbus",
+ "rustix",
+ "zeroize",
 ]
 
 [[package]]
