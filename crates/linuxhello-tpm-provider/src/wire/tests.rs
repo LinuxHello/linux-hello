@@ -259,6 +259,11 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
             agent: blobs(),
             agent_auth: auth(4),
         },
+        seal(None),
+        seal(Some(unlock(true))),
+        unseal(None),
+        unseal(Some(unlock(false))),
+        unseal_by_match(),
     ] {
         let reserved = request_length(&request);
         let body = encode_request(&request).unwrap();
@@ -968,4 +973,137 @@ fn the_passkey_seeds_decode_as_their_names_say() {
         decode_signature(seed!("response", "signature_leftover_byte")),
         None
     );
+}
+
+/// A password of `length` bytes.
+fn password(length: usize) -> Password {
+    Password::new(Zeroizing::new(vec![0x70; length])).unwrap()
+}
+
+/// A request to seal a password.
+fn seal(unlock: Option<Unlock>) -> Request {
+    Request::SealPassword {
+        root: blobs(),
+        unlock,
+        pin: auth(3),
+        password: password(20),
+    }
+}
+
+/// A request for a sealed password with the PIN.
+fn unseal(unlock: Option<Unlock>) -> Request {
+    Request::UnsealPassword {
+        root: blobs(),
+        unlock,
+        pin: auth(3),
+        sealed: blobs(),
+    }
+}
+
+/// A request for a sealed password with a match.
+fn unseal_by_match() -> Request {
+    Request::UnsealPasswordByMatch {
+        root: blobs(),
+        unlock: unlock(true),
+        agent: blobs(),
+        agent_auth: auth(4),
+        sealed: blobs(),
+    }
+}
+
+#[test]
+fn a_password_of_no_bytes_or_more_than_128_is_refused() {
+    for (length, taken) in [(0, false), (1, true), (128, true), (129, false)] {
+        let bytes = Zeroizing::new(vec![0x70; length]);
+        assert_eq!(Password::new(bytes).is_some(), taken, "{length} bytes");
+    }
+    // The same limits hold for what comes over the socket: the last field is the password.
+    let good = encode_request(&seal(None)).unwrap();
+    let before = &good[..good.len() - 22];
+    for (length, taken) in [(0_u16, false), (1, true), (128, true), (129, false)] {
+        let mut body = before.to_vec();
+        body.extend_from_slice(&length.to_be_bytes());
+        body.extend(vec![0x70; usize::from(length)]);
+        assert_eq!(decode_request(&body).is_some(), taken, "{length} bytes");
+    }
+}
+
+#[test]
+fn each_password_request_survives_the_wire_and_is_exactly_one_request() {
+    for request in [
+        seal(None),
+        seal(Some(unlock(true))),
+        unseal(None),
+        unseal(Some(unlock(true))),
+        unseal_by_match(),
+    ] {
+        let body = encode_request(&request).unwrap();
+        let again = decode_request(&body).expect("one request");
+        assert_eq!(
+            std::mem::discriminant(&again),
+            std::mem::discriminant(&request)
+        );
+        assert_eq!(encode_request(&again).unwrap(), body);
+        for length in 0..body.len() {
+            assert!(decode_request(&body[..length]).is_none(), "cut at {length}");
+        }
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert!(decode_request(&longer).is_none(), "a byte too many");
+    }
+    match decode_request(&encode_request(&seal(None)).unwrap()) {
+        Some(Request::SealPassword { password, .. }) => {
+            assert_eq!(password.as_bytes(), [0x70; 20])
+        }
+        _ => panic!("another request"),
+    }
+}
+
+#[test]
+fn a_password_answer_survives_the_wire_and_a_bad_one_is_refused() {
+    for length in [1, MAX_PASSWORD] {
+        let body = encode_password(&password(length));
+        // The buffer was sized up front, so no copy of the password was left behind.
+        assert_eq!(body.len(), body.capacity());
+        match decode_password(&body) {
+            Some(Ok(given)) => assert_eq!(given.as_bytes(), vec![0x70; length]),
+            _ => panic!("a password of {length} bytes"),
+        }
+        assert!(decode_password(&body[..body.len() - 1]).is_none());
+        let mut longer = body.to_vec();
+        longer.push(0);
+        assert!(decode_password(&longer).is_none());
+    }
+    for status in [STATUS_WRONG, STATUS_LOCKED, STATUS_FAILED] {
+        assert!(matches!(decode_password(&[status]), Some(Err(s)) if s == status));
+        assert!(decode_password(&[status, 0, 1, 0x70]).is_none());
+    }
+    assert!(decode_password(&[]).is_none());
+    assert!(decode_password(&[STATUS_OK]).is_none(), "no password");
+    assert!(
+        decode_password(&[STATUS_OK, 0, 0]).is_none(),
+        "an empty one"
+    );
+}
+
+#[test]
+fn the_password_seeds_decode_as_their_names_say() {
+    for (body, op) in [
+        (seed!("request", "seal_password"), OP_SEAL_PASSWORD),
+        (seed!("request", "unseal_password"), OP_UNSEAL_PASSWORD),
+        (
+            seed!("request", "unseal_password_by_match"),
+            OP_UNSEAL_PASSWORD_BY_MATCH,
+        ),
+    ] {
+        assert_eq!(body[0], op);
+        let request = decode_request(body).expect("a valid seed decodes");
+        assert_eq!(&encode_request(&request).unwrap()[..], body);
+    }
+    assert!(decode_request(seed!("request", "seal_password_129_bytes")).is_none());
+    assert!(matches!(
+        decode_password(seed!("response", "password")),
+        Some(Ok(_))
+    ));
+    assert!(decode_password(seed!("response", "password_129_bytes")).is_none());
 }

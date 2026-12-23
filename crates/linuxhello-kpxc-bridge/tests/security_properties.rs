@@ -1,8 +1,7 @@
 //! Tests for the security properties that the KeePassXC provider bridge (C4 container `kpxcBridge`) owns.
 //!
-//! Each test is named after its property in `docs/security/properties.md`. The one that is
-//! `#[ignore]`d is a placeholder with the reason it cannot be written yet. A placeholder is not a
-//! passing test: it panics if it is run.
+//! Each test is named after its property in `docs/security/properties.md`. The tests of the service
+//! are in `server.rs`.
 //!
 //! The databases here are written with the `keepass` library in the way KeePassXC writes them. No
 //! KeePassXC runs in these tests; spike 0598 tried the two together.
@@ -14,6 +13,7 @@ use linuxhello_kpxc_bridge::database::{Error, Limits, NewPasskey, OpenDatabase, 
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -389,9 +389,26 @@ fn a_passkey_for_an_impossible_request_is_not_made() {
     }
 }
 
-/// P-24: see `docs/security/properties.md`.
+/// P-24: the bridge, started here without its AppArmor profile, refuses to start and says why, before
+/// it reads the request that waits for it.
 #[test]
-#[ignore = "placeholder, blocked: the bridge's start-up code does not exist yet"]
 fn kpxc_bridge_refuses_to_start_without_enforced_apparmor_profile() {
-    unimplemented!("P-24: write this test when it is unblocked");
+    let (mut agent, bridge) = std::os::unix::net::UnixStream::pair().unwrap();
+    agent.write_all(b"a request").unwrap();
+    let waiting = bridge.try_clone().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_linuxhello-kpxc-bridge"))
+        .env_clear()
+        .env("HOME", "/nonexistent")
+        .stdin(std::os::fd::OwnedFd::from(bridge))
+        .output()
+        .expect("run the bridge");
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("refusing to start") && said.contains("AppArmor"),
+        "{said}"
+    );
+    let mut unread = [0; 9];
+    (&waiting).read_exact(&mut unread).unwrap();
+    assert_eq!(&unread, b"a request");
 }

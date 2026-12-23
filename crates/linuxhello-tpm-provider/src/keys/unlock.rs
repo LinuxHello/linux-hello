@@ -696,7 +696,7 @@ impl Tpm {
             .map_err(failed)?;
         // Sign answers with a signature, which is not a sized buffer, so its answer cannot be
         // encrypted; the command's first parameter, the digest, still is.
-        let session = self.salted_session(r, false)?;
+        let session = self.salted_session(r, true, false)?;
         let signed = self.context.execute_with_session(Some(session), |c| {
             c.sign(
                 a,

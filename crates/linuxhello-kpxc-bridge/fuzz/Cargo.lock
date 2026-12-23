@@ -608,6 +608,7 @@ dependencies = [
  "keepass",
  "linuxhello-dbus",
  "p256",
+ "rustix",
  "sha2",
  "tempfile",
  "zeroize",

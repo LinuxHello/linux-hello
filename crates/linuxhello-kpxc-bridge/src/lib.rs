@@ -7,9 +7,13 @@
 //! (ADR-0035). KeePassXC cannot sign for a security key, so this container opens the file and signs
 //! itself. Nothing outside it ever receives a private key (P-10).
 //!
-//! What exists today is [`database`], the part that reads and writes the file and signs. The program
-//! that serves it to the Agent is not built yet (#659), so no website is answered with it.
+//! [`database`] reads and writes the file and signs. [`wire`] is what the Agent and the program say to
+//! each other, and [`server`] answers one request on a connection. The program `linuxhello-kpxc-bridge`
+//! puts them together; systemd starts it, confined by its AppArmor profile. The Agent does not ask it
+//! yet (#580), so no website is answered with it today.
 
 #![forbid(unsafe_code)]
 
 pub mod database;
+pub mod server;
+pub mod wire;

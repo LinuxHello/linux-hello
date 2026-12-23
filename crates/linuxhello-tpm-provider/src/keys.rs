@@ -37,6 +37,9 @@
 //! relying party with the user's site key, so the TPM refuses it for any other relying party, and
 //! signs with it (spike 0119, P-03; the nested module `credential`).
 //!
+//! And it seals the password of the person's passkey file under the root key, and gives it back with
+//! the PIN or, in the unlock window, for a match (ADR-0035; the nested module `sealed`).
+//!
 //! Not here yet: persistent handles (the blobs are kept on disk, so a primary is made again,
 //! identically, from the owner hierarchy's seed, when needed).
 //!
@@ -71,6 +74,7 @@ pub use credential::Credential;
 pub use unlock::Unlock;
 
 mod credential;
+mod sealed;
 mod unlock;
 
 /// How many wrong tries before its limit the TPM is left alone: the provider never spends the last
@@ -575,17 +579,18 @@ impl Tpm {
     /// exists, open to that
     /// (`a_check_and_a_change_salt_their_session_to_the_key_the_record_names`, R-25, #367).
     fn encrypted_session(&mut self, salt_key: KeyHandle) -> Result<AuthSession, TpmError> {
-        self.salted_session(salt_key, true)
+        self.salted_session(salt_key, true, true)
     }
 
-    /// A salted HMAC session as [`Self::encrypted_session`], whose command parameter is encrypted
-    /// and whose answer is encrypted only when `answer_too`: a command whose answer does not start
-    /// with a sized buffer (`Sign` answers with a signature) is refused by the TPM when asked to
-    /// encrypt it.
+    /// A salted HMAC session as [`Self::encrypted_session`], which encrypts the command's first
+    /// parameter only when `question` and the answer's only when `answer`. The TPM refuses to
+    /// encrypt what is not a sized buffer: `Sign` answers with a signature, and `Unseal` has no
+    /// parameter to encrypt.
     fn salted_session(
         &mut self,
         salt_key: KeyHandle,
-        answer_too: bool,
+        question: bool,
+        answer: bool,
     ) -> Result<AuthSession, TpmError> {
         let session = self
             .context
@@ -600,8 +605,8 @@ impl Tpm {
             .map_err(classify)?
             .ok_or_else(|| TpmError::Failed("the TPM gave no session".to_string()))?;
         let (attributes, mask) = SessionAttributesBuilder::new()
-            .with_decrypt(true)
-            .with_encrypt(answer_too)
+            .with_decrypt(question)
+            .with_encrypt(answer)
             .build();
         self.context
             .tr_sess_set_attributes(session, attributes, mask)

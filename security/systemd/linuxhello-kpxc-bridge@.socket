@@ -1,0 +1,22 @@
+# The socket on which the Agent asks for one person's portable passkeys (ADR-0035, amendment of
+# 2026-12-22; #674). Install as /usr/lib/systemd/system/linuxhello-kpxc-bridge@.socket. The instance
+# name is the person's uid. It is not enabled: the Agent starts it when a request needs it (polkit
+# rule 52-linuxhello-kpxc-bridge.rules).
+#
+# systemd makes the socket, and not the bridge, because the bridge runs as the person. The Agent sends
+# the password of the passkey file here, so no program of that person may put a socket of its own in
+# this place: the directory belongs to root. Only root and the Agent's group may connect.
+[Unit]
+Description=Linux Hello portable passkeys of user %i, socket
+Documentation=https://github.com/LinuxHello/linux-hello
+
+[Socket]
+ListenStream=/run/linuxhello-kpxc/%i.sock
+SocketUser=root
+SocketGroup=linuxhello
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+# The service gets this socket and takes one connection from it. With Accept=yes systemd would name
+# the service after the connection, and the uid, which says whose file to open, would be lost.
+Accept=no

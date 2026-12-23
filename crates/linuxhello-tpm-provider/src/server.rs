@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 pub mod watchdog;
 
+use zeroize::Zeroizing;
+
 use crate::keys::{Credential, Tpm, TpmError};
 use crate::wire::{
-    decode_request, encode_credential, encode_enrolled, encode_limits, encode_response,
-    encode_signature, read_frame, write_frame, Blobs, MadeCredential, Request, Response,
-    STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
+    decode_request, encode_credential, encode_enrolled, encode_limits, encode_password,
+    encode_response, encode_signature, read_frame, write_frame, Blobs, MadeCredential, Password,
+    Request, Response, STATUS_FAILED, STATUS_LOCKED, STATUS_OK, STATUS_WRONG,
 };
 
 /// How long a client may take to send its whole request: a slow or silent one is dropped. It is a
@@ -281,6 +283,10 @@ impl Server {
             let _ = write_frame(&mut stream, &body);
             return;
         }
+        if let Some(body) = self.password(&request) {
+            let _ = write_frame(&mut stream, &body);
+            return;
+        }
         let answer = self.answer(request);
         if let Some(body) = encode_response(&answer) {
             let _ = write_frame(&mut stream, &body);
@@ -299,6 +305,8 @@ impl Server {
                 | Request::OpenWindow { .. }
                 | Request::MakeCredential { .. }
                 | Request::SignWithCredential { .. }
+                | Request::SealPassword { .. }
+                | Request::UnsealPassword { .. }
         ) && matches!(self.tpm.has_headroom(), Ok(false));
         if held {
             eprintln!(
@@ -418,6 +426,60 @@ impl Server {
         })
     }
 
+    /// The answer to a request for the password of the passkey file (ADR-0035, #673), in a buffer
+    /// that is wiped when dropped, or `None` for any other request. Refusals are as for a passkey
+    /// request, and the request with a match counts nothing.
+    fn password(&mut self, request: &Request) -> Option<Zeroizing<Vec<u8>>> {
+        if !matches!(
+            request,
+            Request::UnsealPassword { .. } | Request::UnsealPasswordByMatch { .. }
+        ) {
+            return None;
+        }
+        if self.held_back(request) {
+            self.health.note(false);
+            return Some(Zeroizing::new(vec![STATUS_FAILED]));
+        }
+        let outcome: Result<Option<Password>, TpmError> = match request {
+            Request::UnsealPassword {
+                root,
+                unlock,
+                pin,
+                sealed,
+            } => self.tpm.unseal_password(root, unlock.as_ref(), pin, sealed),
+            Request::UnsealPasswordByMatch {
+                root,
+                unlock,
+                agent,
+                agent_auth,
+                sealed,
+            } => self
+                .tpm
+                .unseal_password_by_match(root, unlock, agent, agent_auth, sealed),
+            _ => return None,
+        };
+        Some(match outcome {
+            Ok(Some(password)) => {
+                self.health.note(false);
+                encode_password(&password)
+            }
+            Ok(None) => {
+                self.health.note(false);
+                Zeroizing::new(vec![STATUS_WRONG])
+            }
+            Err(TpmError::Locked) => {
+                self.health.note(false);
+                Zeroizing::new(vec![STATUS_LOCKED])
+            }
+            Err(TpmError::Failed(text)) => {
+                // The text is the TPM stack's own and carries no PIN and no password.
+                eprintln!("linuxhello-tpm-provider: the TPM refused a request: {text}");
+                self.health.note(true);
+                Zeroizing::new(vec![STATUS_FAILED])
+            }
+        })
+    }
+
     /// What the TPM says to a request.
     fn answer(&mut self, request: Request) -> Response {
         // The TPM keeps one counter of wrong tries for the whole machine and a lockout needs an
@@ -479,6 +541,18 @@ impl Server {
             | Request::SignWithCredentialByMatch { .. } => Err(TpmError::Failed(
                 "a passkey request is answered elsewhere".into(),
             )),
+            Request::UnsealPassword { .. } | Request::UnsealPasswordByMatch { .. } => Err(
+                TpmError::Failed("a request for the password is answered elsewhere".into()),
+            ),
+            Request::SealPassword {
+                root,
+                unlock,
+                pin,
+                password,
+            } => self
+                .tpm
+                .seal_password(&root, unlock.as_ref(), &pin, &password)
+                .map(|sealed| (status_of(sealed.is_some()), sealed, Vec::new())),
             Request::VerifyBound { root, unlock, auth } => self
                 .tpm
                 .verify_bound(&root, &auth, Some(&unlock))

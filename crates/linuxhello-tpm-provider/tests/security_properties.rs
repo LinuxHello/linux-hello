@@ -9,9 +9,9 @@ use linuxhello_tpm_provider::keys::{Credential, Tpm, Unlock};
 use linuxhello_tpm_provider::server::Server;
 use linuxhello_tpm_provider::testing::SoftTpm;
 use linuxhello_tpm_provider::wire::{
-    decode_credential, decode_enrolled, decode_limits, decode_response, decode_signature,
-    encode_request, read_frame, write_frame, Auth, Blobs, Request, AUTH_BYTES, STATUS_FAILED,
-    STATUS_OK, STATUS_WRONG,
+    decode_credential, decode_enrolled, decode_limits, decode_password, decode_response,
+    decode_signature, encode_request, read_frame, write_frame, Auth, Blobs, Password, Request,
+    AUTH_BYTES, STATUS_FAILED, STATUS_OK, STATUS_WRONG,
 };
 use tss_esapi::structures::Public;
 use tss_esapi::traits::UnMarshall;
@@ -23,6 +23,8 @@ const PIN: [u8; AUTH_BYTES] = [7; AUTH_BYTES];
 const AGENT: [u8; AUTH_BYTES] = [9; AUTH_BYTES];
 /// The hash of the relying party id the passkeys are made for.
 const RP: [u8; 32] = [1; 32];
+/// The password of the passkey file.
+const FILE_PASSWORD: &[u8] = b"the password of the passkey file";
 /// The digest to sign.
 const DIGEST: [u8; 32] = [0x5a; 32];
 
@@ -95,10 +97,12 @@ enum Parts {
     Passkey,
     /// A signature.
     Signature,
+    /// The password of the passkey file, which this operation exists to give back. It is no key.
+    Password,
 }
 
 /// How many operations [`operation`] tells apart.
-const OPERATIONS: usize = 17;
+const OPERATIONS: usize = 20;
 
 /// The number of the operation `request` asks for, and what it may return. There is no wildcard, so
 /// a new operation does not compile until someone says here what it returns; raise [`OPERATIONS`]
@@ -122,6 +126,9 @@ fn operation(request: &Request) -> (usize, Parts) {
         Request::SignWithCredential { .. } => (14, Parts::Signature),
         Request::MakeCredentialByMatch { .. } => (15, Parts::Passkey),
         Request::SignWithCredentialByMatch { .. } => (16, Parts::Signature),
+        Request::SealPassword { .. } => (17, Parts::Key),
+        Request::UnsealPassword { .. } => (18, Parts::Password),
+        Request::UnsealPasswordByMatch { .. } => (19, Parts::Password),
     }
 }
 
@@ -220,10 +227,24 @@ fn no_interface_returns_private_key_material() {
                 assert_wrapped(name, &made.key);
             }
             Parts::Signature => assert!(decode_signature(&answer).unwrap().is_ok()),
+            Parts::Password => {
+                let Some(Ok(given)) = decode_password(&answer) else {
+                    panic!("operation {name}: not exactly a password")
+                };
+                assert!(given.as_bytes() == FILE_PASSWORD, "operation {name}");
+            }
         }
         assert!(
             !holds_a_plain_private_area(&answer),
             "operation {name} returned a private area in the clear"
+        );
+        // The password of the passkey file comes back only from the operations that exist for it.
+        assert!(
+            matches!(operation(&request).1, Parts::Password)
+                || !answer
+                    .windows(FILE_PASSWORD.len())
+                    .any(|part| part == FILE_PASSWORD),
+            "operation {name} returned the password of the passkey file"
         );
         for secret in [PIN, new_pin, AGENT, typed, typed_before] {
             assert!(
@@ -321,6 +342,27 @@ fn no_interface_returns_private_key_material() {
         rp_id_hash: RP,
     });
     done(sign_by_match());
+    let sealed = key(done(Request::SealPassword {
+        root: root.clone(),
+        unlock: Some(unlock.clone()),
+        pin: auth(PIN),
+        password: Password::new(Zeroizing::new(FILE_PASSWORD.to_vec())).unwrap(),
+    }));
+    let unseal = |pin: [u8; AUTH_BYTES]| Request::UnsealPassword {
+        root: root.clone(),
+        unlock: Some(unlock.clone()),
+        pin: auth(pin),
+        sealed: sealed.clone(),
+    };
+    let unseal_by_match = || Request::UnsealPasswordByMatch {
+        root: root.clone(),
+        unlock: unlock.clone(),
+        agent: agent.clone(),
+        agent_auth: auth(AGENT),
+        sealed: sealed.clone(),
+    };
+    done(unseal(PIN));
+    done(unseal_by_match());
     done(Request::CloseWindow {
         root: root.clone(),
         unlock: unlock.clone(),
@@ -331,6 +373,7 @@ fn no_interface_returns_private_key_material() {
     // Refusals: a closed window, a wrong PIN and a root key that does not load.
     assert_eq!(ask(&path, &sign_by_match()), [STATUS_WRONG]);
     assert_eq!(ask(&path, &sign(new_pin)), [STATUS_WRONG]);
+    assert_eq!(ask(&path, &unseal_by_match()), [STATUS_WRONG]);
     let mut damaged = root.clone();
     *damaged.private.last_mut().unwrap() ^= 0xff;
     let refused = Request::MakeCredential {
