@@ -6,6 +6,8 @@
 <file alias="FaceSection.qml">ui/FaceSection.qml</file>
 <file alias="FingerprintSection.qml">ui/FingerprintSection.qml</file>
 <file alias="ResetSection.qml">ui/ResetSection.qml</file>
+<file alias="PasskeyFileSection.qml">ui/PasskeyFileSection.qml</file>
+<file alias="passkeyfile.js">ui/passkeyfile.js</file>
 <file alias="status.js">ui/status.js</file>
 <file alias="pin.js">ui/pin.js</file>
 <file alias="methods.js">ui/methods.js</file>
