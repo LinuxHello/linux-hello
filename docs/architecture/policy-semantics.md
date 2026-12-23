@@ -95,6 +95,7 @@ The Agent stores a user layer only if it parses with this schema, is at most 64 
 - **Biometrics off means PIN only.** If `biometrics_allowed` is false, `fingerprint` and `face` are removed from every context.
 - **Two factors need two methods.** A context with `factors` 2 and only `pin` left keeps `factors` 2 and is unsatisfiable until a biometric method is enrolled; the engine reports it, it does not lower the factor count.
 - **A passkey that needs two factors is refused for now.** The number of methods for a passkey is the larger `factors` of `[context.session]` and of the relying-party class that matches the website. The Agent can take only one gesture for a request today: one touch of the fingerprint reader, or one PIN. If the policy asks for two, it therefore refuses the request before any window opens, and the website gets no passkey. An administrator who sets `factors = 2` for `bank.example` thus stops passkeys for that site until the Agent can take two gestures; the setting is never lowered to one (`a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call`).
+- **A second passkey is not asked for yet.** `require_second_credential` is read, merged and shown, and has no effect: a passkey is made as usual. Linux Hello cannot see which other passkeys a website knows, so what the setting should do is an open decision (#684).
 
 ## Fail closed
 
