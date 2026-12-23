@@ -9,6 +9,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import io.github.LinuxHello.AgentLink
+import "pin.js" as Pin
 
 KCM.SimpleKCM {
     id: page
@@ -42,6 +43,9 @@ KCM.SimpleKCM {
         PinSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
         // Also after a reset, when no PIN is set: it then says what is lost.
         ResetSection { Layout.fillWidth: true; settings: settings; visible: link.reachable && (pinSet || settings.resetResult === "reset") }
+        // Only with a PIN: the Agent asks for it before it takes the password.
+        Kirigami.Heading { text: "Passkeys you can copy"; level: 3; visible: passkeyFile.visible }
+        PasskeyFileSection { id: passkeyFile; Layout.fillWidth: true; settings: settings; visible: link.reachable && Pin.isSet(settings.pinJson) === true }
         Kirigami.Heading { text: "Fingers"; level: 3; visible: link.reachable && fingers.visible }
         FingerprintSection { id: fingers; Layout.fillWidth: true; settings: settings; visible: link.reachable && enrolled !== null }
         Kirigami.Heading { text: "Face"; level: 3; visible: link.reachable && face.visible }

@@ -7,9 +7,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use linuxhello_agent::bus::{serve_with_extras, Extras, PinChange};
-use linuxhello_agent::methods::pin::enrol::PinEnrolment;
+use linuxhello_agent::methods::pin::enrol::{PasskeyFiles, PinEnrolment};
 use linuxhello_agent::methods::pin::tpm::EnrolError;
-use linuxhello_agent::methods::pin::PinInbox;
+use linuxhello_agent::methods::pin::{PinInbox, PinVerifier, VerifyError};
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinsocket::PinSocket;
@@ -73,6 +73,36 @@ impl PinEnrolment for Memory {
             None => Err(EnrolError::NotEnrolled),
         }
     }
+
+    fn seal_file_password(
+        &self,
+        _uid: u32,
+        _pin: &[u8],
+        _password: linuxhello_tpm_provider::wire::Password,
+    ) -> Result<(), EnrolError> {
+        Ok(())
+    }
+}
+
+impl PinVerifier for Memory {
+    fn available(&self, uid: u32) -> bool {
+        self.has_pin(uid)
+    }
+
+    fn verify(&self, uid: u32, pin: &[u8]) -> Result<bool, VerifyError> {
+        Ok(self.0.lock().unwrap().get(&uid).is_some_and(|p| p == pin))
+    }
+}
+
+/// A stand-in for the KeePassXC bridge: the password of the one file, once there is one.
+#[derive(Default)]
+struct OneFile(Mutex<Option<String>>);
+
+impl PasskeyFiles for OneFile {
+    fn set_up(&self, _uid: u32, password: Zeroizing<String>) -> bool {
+        let mut file = self.0.lock().unwrap();
+        *file.get_or_insert_with(|| password.to_string()) == *password
+    }
 }
 
 impl linuxhello_agent::methods::pin::KeyProbe for Memory {
@@ -101,8 +131,9 @@ struct World {
     client: Connection,
     socket: std::path::PathBuf,
     memory: Arc<Memory>,
+    file: Arc<OneFile>,
     uid: u32,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 fn world() -> World {
@@ -131,6 +162,7 @@ fn world_with(probe: bool) -> World {
             },
         ));
         let memory = Arc::new(Memory::default());
+        let file = Arc::new(OneFile::default());
         let agent = serve_with_extras(
             zbus::connection::Builder::address(daemon.address.as_str()),
             Config::new(vec![]),
@@ -142,6 +174,8 @@ fn world_with(probe: bool) -> World {
                     inbox,
                     enrolment: Arc::clone(&memory) as Arc<dyn PinEnrolment>,
                 }),
+                pin_verifier: Some(Arc::clone(&memory) as Arc<dyn PinVerifier>),
+                passkey_files: Some(Arc::clone(&file) as Arc<dyn PasskeyFiles>),
                 key_probe: probe.then(|| {
                     Arc::clone(&memory) as Arc<dyn linuxhello_agent::methods::pin::KeyProbe>
                 }),
@@ -160,8 +194,9 @@ fn world_with(probe: bool) -> World {
             client,
             socket: socket_path,
             memory,
+            file,
             uid,
-            _dir: dir,
+            dir,
         }
     })
 }
@@ -421,4 +456,82 @@ fn a_pin_longer_than_the_agent_accepts_is_refused_not_cut() {
     let mut longer = vec![b'7'; PIN_BYTES + 1];
     longer.push(b'\n');
     assert_eq!(typed(&longer), None);
+}
+
+/// Runs `passkey-file` with `typed`; the file itself is there only when `there`.
+fn passkey_file(w: &World, there: bool, typed: Vec<&'static [u8]>) -> (u8, String) {
+    let file = w.dir.path().join("passkeys.kdbx");
+    if there {
+        std::fs::write(&file, "a file").unwrap();
+    }
+    let mut out = Vec::new();
+    let mut script = Script(typed);
+    let code = run_passkey_file(&w.client, &w.socket, w.uid, &file, &mut script, &mut out);
+    assert!(script.0.is_empty(), "asked for too little: {out:?}");
+    (code, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn a_new_file_asks_for_the_password_twice_and_an_existing_one_once() {
+    let w = world_with(true);
+    w.memory.set(w.uid, b"123456").unwrap();
+    let (code, said) = passkey_file(&w, false, vec![b"123456", b"a password", b"a password"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("There is no passkey file yet"), "{said}");
+    assert!(
+        said.contains("passkeys.kdbx") && said.contains("Done."),
+        "{said}"
+    );
+    assert_eq!(w.file.0.lock().unwrap().as_deref(), Some("a password"));
+
+    let (code, said) = passkey_file(&w, true, vec![b"123456", b"a password"]);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("Your passkey file is"), "{said}");
+}
+
+#[test]
+fn a_mistyped_or_too_long_password_is_refused_here_and_not_sent() {
+    let w = world_with(true);
+    w.memory.set(w.uid, b"123456").unwrap();
+    for (typed, expected) in [
+        (vec![&b"123456"[..], b"one", b"two"], "not the same"),
+        (vec![b"123456", &[b'a'; 129]], "1 to 128 bytes"),
+        (vec![b"123456", b""], "1 to 128 bytes"),
+        (vec![b"123456"], "No password was read"),
+        (vec![], "No PIN was read"),
+    ] {
+        let (code, said) = passkey_file(&w, false, typed);
+        assert_eq!(code, 1);
+        assert!(said.contains(expected), "{said}");
+    }
+    assert_eq!(*w.file.0.lock().unwrap(), None);
+}
+
+#[test]
+fn a_wrong_pin_and_a_wrong_password_are_told_apart() {
+    let w = world_with(true);
+    w.memory.set(w.uid, b"123456").unwrap();
+    *w.file.0.lock().unwrap() = Some("a password".into());
+    let (code, said) = passkey_file(&w, true, vec![b"000000", b"a password"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("The PIN is wrong."), "{said}");
+    let (code, said) = passkey_file(&w, true, vec![b"123456", b"another"]);
+    assert_eq!(code, 1);
+    assert!(said.contains("Your PIN was right"), "{said}");
+}
+
+#[test]
+fn without_a_pin_the_command_says_to_set_one() {
+    // With GetPinState nothing is asked; without it the Agent's refusal is put in words.
+    for probe in [true, false] {
+        let w = world_with(probe);
+        let typed: Vec<&[u8]> = if probe {
+            vec![]
+        } else {
+            vec![b"1", b"a", b"a"]
+        };
+        let (code, said) = passkey_file(&w, false, typed);
+        assert_eq!(code, 1);
+        assert!(said.contains("linuxhello-ctl pin set"), "{probe}: {said}");
+    }
 }

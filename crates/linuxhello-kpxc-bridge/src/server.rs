@@ -15,12 +15,14 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::client::Deadline;
 use crate::database::{Error, NewPasskey, PasskeyFile};
 use crate::wire::{
     decode_request, encode_answer, read_frame, write_frame, Answer, Listed, Operation, Refusal,
@@ -70,25 +72,6 @@ impl fmt::Display for Outcome {
             Self::NothingCame(kind) => write!(f, "no request came: {kind}"),
             Self::NotSent(name, kind) => write!(f, "{name}: the answer was not sent: {kind}"),
         }
-    }
-}
-
-/// A connection read against one deadline: before each read the time left becomes its timeout.
-struct Deadline<'a> {
-    /// The connection.
-    stream: &'a UnixStream,
-    /// When the time is up.
-    until: Instant,
-}
-
-impl Read for Deadline<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let left = self.until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buffer)
     }
 }
 
@@ -160,6 +143,10 @@ pub fn serve(stream: &mut UnixStream, path: &Path, limit: Duration) -> Outcome {
 fn answer(request: Request, path: &Path) -> Result<Answer, Error> {
     let file = PasskeyFile::new(path, request.password);
     Ok(match request.operation {
+        Operation::SetUp => {
+            set_up(&file, path)?;
+            Answer::Ready
+        }
         Operation::List { relying_party } => Answer::Listed(
             file.open()?
                 .passkeys(&relying_party)
@@ -207,4 +194,32 @@ fn answer(request: Request, path: &Path) -> Result<Answer, Error> {
             Answer::Deleted
         }
     })
+}
+
+/// Makes the passkey file at `path` when there is none, or checks that the password opens the one
+/// that is there. A file is never replaced: one that appears in between is opened like any other
+/// (`a_passkey_file_is_made_only_where_there_is_none`).
+///
+/// Only the last directory is made, for the person alone; the bridge's profile grants nothing above
+/// it.
+///
+/// # Errors
+/// The database's; [`Error::Write`] when the directory cannot be made.
+fn set_up(file: &PasskeyFile, path: &Path) -> Result<(), Error> {
+    match file.open() {
+        Err(Error::Read(ErrorKind::NotFound)) => {}
+        opened => return opened.map(|_| ()),
+    }
+    if let Some(directory) = path.parent() {
+        match std::fs::DirBuilder::new().mode(0o700).create(directory) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                return Err(Error::Write(error.kind()));
+            }
+            _ => {}
+        }
+    }
+    match file.create() {
+        Err(Error::Write(ErrorKind::AlreadyExists)) => file.open().map(|_| ()),
+        created => created,
+    }
 }

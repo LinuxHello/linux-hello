@@ -25,6 +25,12 @@ TestCase {
         compare(Pin.problem("246810", "246810", rules), "");
     }
 
+    function test_an_emoji_in_a_pin_is_one_character() {
+        var key = "\ud83d\udd11";
+        compare(Pin.problem("1234" + key, "1234" + key, rules), "The new PIN is too short: it needs at least 6 characters.");
+        compare(Pin.problem("12345" + key, "12345" + key, rules), "");
+    }
+
     function test_a_refusal_shows_its_reason() {
         compare(Pin.resultText("failure: not-recognised"), "The current PIN is not right. Nothing was changed.");
         compare(Pin.resultText("Unavailable"), "Linux Hello did not answer. Nothing was changed.");

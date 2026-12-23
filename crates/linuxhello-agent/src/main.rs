@@ -23,7 +23,7 @@ use linuxhello_agent::bus::logind::{
     watch, watch_sessions, LogindFront, LogindProbe, LogindSessions,
 };
 use linuxhello_agent::bus::polkit::Polkit;
-use linuxhello_agent::bus::systemd::{window_check, SystemdWindow};
+use linuxhello_agent::bus::systemd::{window_check, SystemdBridge, SystemdWindow};
 use linuxhello_agent::bus::{
     bus_alive, serve_with_extras, Extras, Faces, Fingerprints, PinChange, PromptWindow,
 };
@@ -51,6 +51,7 @@ use linuxhello_agent::unlock::{Closer, UnlockEvent, UnlockState};
 use linuxhello_agent::vkey::{CtapHelper, HeldKeys, VirtualKeys};
 use linuxhello_dbus::notify::{watchdog_interval, Notifier};
 use linuxhello_dbus::CTAP_ACCOUNT;
+use linuxhello_kpxc_bridge::client::SOCKET_DIRECTORY;
 use linuxhello_tpm_provider::client::TpmClient;
 use zbus::connection::Builder;
 use zbus::Connection;
@@ -451,6 +452,12 @@ async fn run() -> zbus::Result<()> {
             }),
         }),
         polkit: Some(Polkit::default()),
+        // The file of portable passkeys, which only the KeePassXC bridge opens (ADR-0035, #675). On a
+        // connection of its own, like the prompt window's.
+        passkey_files: Some(Arc::new(SystemdBridge::new(
+            Connection::system().await?,
+            SOCKET_DIRECTORY,
+        ))),
         // A `sudo` or `session` caller must be at this machine for a sensor to start (ADR-0023,
         // amendment of 2026-11-23; R-04, #347): logind is asked on the system bus.
         session_probe: Some(Arc::new(LogindProbe::system())),

@@ -62,6 +62,8 @@ sudo systemctl disable --now linuxhello-agent linuxhello-tpm-provider linuxhello
 # Stopping the sockets does not end a face check or recording that is already running. Stop every
 # instance of the face units too, and leave the profiles loaded if one is still active: unloading
 # them would leave a root helper and Howdy running unconfined.
+# The bridge's sockets and a bridge that is answering; the person's passkey file stays where it is.
+sudo systemctl stop 'linuxhello-kpxc-bridge@*.socket' 'linuxhello-kpxc-bridge@*.service' >/dev/null 2>&1 || true
 sudo systemctl stop 'linuxhello-face@*.service' 'linuxhello-face-enrol@*.service' >/dev/null 2>&1 || true
 if [[ -n $(systemctl list-units --state=active,activating,deactivating --no-legend --plain 'linuxhello-face@*.service' 'linuxhello-face-enrol@*.service') ]]; then
   echo "a face check is still running; stopped before unloading the AppArmor profiles. Run this script again." >&2
@@ -77,10 +79,13 @@ for models in /lib/security/howdy/models /etc/howdy/models; do
     sudo setfacl -R -x u:linuxhello "$models" 2>/dev/null || true
   fi
 done
-sudo apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol 2>/dev/null || true
+sudo apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-kpxc-bridge /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol 2>/dev/null || true
 sudo rm -f /usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so \
   /usr/libexec/linuxhello/linuxhello-agent /usr/libexec/linuxhello/linuxhello-tpm-provider \
   /usr/libexec/linuxhello/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-helper \
+  /usr/libexec/linuxhello/linuxhello-kpxc-bridge /etc/apparmor.d/linuxhello-kpxc-bridge \
+  /etc/polkit-1/rules.d/52-linuxhello-kpxc-bridge.rules \
+  /usr/lib/systemd/system/linuxhello-kpxc-bridge@.socket /usr/lib/systemd/system/linuxhello-kpxc-bridge@.service \
   /etc/apparmor.d/linuxhello-face-enrol \
   /usr/lib/systemd/system/linuxhello-face.socket /usr/lib/systemd/system/linuxhello-face@.service \
   /usr/lib/systemd/system/linuxhello-face-enrol.socket /usr/lib/systemd/system/linuxhello-face-enrol@.service \

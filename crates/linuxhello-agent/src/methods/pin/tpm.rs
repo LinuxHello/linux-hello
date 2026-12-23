@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
-use linuxhello_tpm_provider::wire::{Auth, Unlock};
+use linuxhello_tpm_provider::wire::{Auth, Password, Unlock};
 use zeroize::Zeroizing;
 
 use super::enrol::PinEnrolment;
@@ -495,8 +495,37 @@ impl PinEnrolment for TpmVerifier {
         self.change_pin(uid, old, new, history)
     }
 
+    /// The sealed password of the passkey file goes first: when that fails, the PIN stays and a second
+    /// reset starts from the same place (`a_reset_deletes_the_sealed_password`).
     fn forget(&self, uid: u32) -> Result<(), EnrolError> {
-        self.records.delete(uid).map_err(|_| EnrolError::Record)
+        self.records
+            .delete_sealed(uid)
+            .and_then(|()| self.records.delete(uid))
+            .map_err(|_| EnrolError::Record)
+    }
+
+    fn seal_file_password(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        password: Password,
+    ) -> Result<(), EnrolError> {
+        let record = match self.records.load(uid) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Err(EnrolError::NotEnrolled),
+            Err(RecordError::Untrusted) => return Err(EnrolError::Record),
+        };
+        let auth =
+            authorisation(pin, &record.salt, &record.params, uid).map_err(EnrolError::BadPin)?;
+        let unlock = record.unlock.map(|kept| kept.unlock);
+        let sealed = self
+            .client
+            .seal_password(record.blobs, unlock, auth, password)
+            .map_err(EnrolError::Tpm)?
+            .ok_or(EnrolError::WrongPin)?;
+        self.records
+            .save_sealed(uid, &sealed)
+            .map_err(|_| EnrolError::Record)
     }
 }
 

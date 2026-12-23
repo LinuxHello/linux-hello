@@ -115,7 +115,7 @@ fn the_bridge_opens_no_other_file_of_the_person() {
         [
             "/usr/libexec/linuxhello/linuxhello-kpxc-bridge mr",
             "@{PROC}/@{pid}/attr/{,apparmor/}current r",
-            "owner @{HOMEDIRS}/*/.local/share/linuxhello/ r",
+            "owner @{HOMEDIRS}/*/.local/share/linuxhello/ rw",
             "owner @{HOMEDIRS}/*/.local/share/linuxhello/passkeys.kdbx rw",
             "owner @{HOMEDIRS}/*/.local/share/linuxhello/.tmp* rw",
         ]
@@ -141,6 +141,21 @@ fn the_bridge_opens_no_other_file_of_the_person() {
     ] {
         assert!(denied.iter().any(|r| r == rule), "{rule} is missing");
     }
+}
+
+/// ADR-0035, decision 4: only the bridge opens the passkey file, so the Agent has no code for it.
+#[test]
+fn the_agent_links_no_code_that_opens_the_passkey_file() {
+    let tree = Command::new(env!("CARGO"))
+        .args(["tree", "--package", "linuxhello-agent", "--offline"])
+        .args(["--edges", "normal,build", "--prefix", "none"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo tree");
+    assert!(tree.status.success(), "{tree:?}");
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    assert!(tree.contains("linuxhello-kpxc-bridge "), "{tree}");
+    assert!(!tree.contains("keepass"), "{tree}");
 }
 
 #[test]

@@ -90,6 +90,7 @@ pub const CAPABILITIES: &[&str] = &[
     "PromptStarted",
     "RefusePasskeyRequest",
     "Reset",
+    "SetPasskeyFile",
     "SetPin",
     "SetUserPolicy",
     "TestFace",

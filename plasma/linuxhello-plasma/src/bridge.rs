@@ -59,6 +59,8 @@ pub mod qobject {
         #[qproperty(QString, finger_progress)]
         #[qproperty(QString, reset_result)]
         #[qproperty(QString, policy_result)]
+        #[qproperty(QString, passkey_file_json)]
+        #[qproperty(QString, passkey_file_result)]
         type AgentSettings = super::AgentSettingsRust;
 
         #[qinvokable]
@@ -72,6 +74,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn change_pin(self: Pin<&mut AgentSettings>, current_pin: &QString, new_pin: &QString);
+
+        #[qinvokable]
+        fn set_passkey_file(self: Pin<&mut AgentSettings>, pin: &QString, password: &QString);
 
         #[qinvokable]
         fn enrol_face(self: Pin<&mut AgentSettings>, pin: &QString);

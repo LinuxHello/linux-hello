@@ -20,6 +20,7 @@ use std::io::{self, Read, Write};
 
 use zeroize::Zeroizing;
 
+#[cfg(feature = "database")]
 use crate::database::Error;
 
 /// The largest request, in bytes. A longer one is refused unread.
@@ -37,6 +38,9 @@ const CREATE: u8 = 2;
 const SIGN: u8 = 3;
 /// The operation byte of [`Operation::Delete`].
 const DELETE: u8 = 4;
+
+/// The operation byte of [`Operation::SetUp`].
+const SET_UP: u8 = 5;
 
 /// The status byte of an answer that carries a result.
 const DONE: u8 = 0;
@@ -58,6 +62,9 @@ pub struct Request {
 /// What the Agent asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
+    /// Make the passkey file with the password, or check that the password opens the one that is
+    /// there (ADR-0021, amendment of 2026-12-23, point 4). It has no field of its own.
+    SetUp,
     /// Name the passkeys of a website that can sign.
     List {
         /// The website, such as `example.org`.
@@ -97,6 +104,7 @@ impl Operation {
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
+            Self::SetUp => "set-up",
             Self::List { .. } => "list",
             Self::Create { .. } => "create",
             Self::Sign { .. } => "sign",
@@ -154,6 +162,7 @@ impl Refusal {
     }
 }
 
+#[cfg(feature = "database")]
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         match error {
@@ -196,6 +205,8 @@ pub enum Answer {
     Signed(Vec<u8>),
     /// The passkey is gone.
     Deleted,
+    /// There is a passkey file, and the password opens it.
+    Ready,
     /// Nothing was done.
     Refused(Refusal),
 }
@@ -256,6 +267,7 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
         return None;
     }
     let (operation, fields): (u8, Vec<&[u8]>) = match &request.operation {
+        Operation::SetUp => (SET_UP, Vec::new()),
         Operation::List { relying_party } => (LIST, vec![relying_party.as_bytes()]),
         Operation::Create {
             relying_party,
@@ -306,6 +318,12 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
     let password = Zeroizing::new(reader.text()?);
     if !(1..=MAX_PASSWORD).contains(&password.len()) {
         return None;
+    }
+    if operation == SET_UP {
+        return reader.finished(Request {
+            password,
+            operation: Operation::SetUp,
+        });
     }
     let relying_party = reader.text()?;
     let operation = match operation {
@@ -364,6 +382,7 @@ pub fn encode_answer(answer: &Answer) -> Option<Vec<u8>> {
             put(&mut body, signature)?;
         }
         Answer::Deleted => body.push(DELETE),
+        Answer::Ready => body.push(SET_UP),
     }
     (body.len() <= MAX_ANSWER).then_some(body)
 }
@@ -410,6 +429,7 @@ pub fn decode_answer(body: &[u8]) -> Option<Answer> {
         }
         SIGN => Answer::Signed(reader.field()?.to_vec()),
         DELETE => Answer::Deleted,
+        SET_UP => Answer::Ready,
         _ => return None,
     };
     reader.finished(answer)

@@ -18,6 +18,10 @@
 //! `a_pin_that_breaks_a_rule_is_refused_by_name_and_not_sent`). When the Agent cannot answer these
 //! questions the command goes on without them, and the Agent decides as before.
 //!
+//! `linuxhello-ctl passkey-file` works the same way with other secrets (ADR-0021, amendment of
+//! 2026-12-23): it sets up the caller's passkey file, the KeePassXC file that holds the portable
+//! passkeys, with the PIN and then the file's password.
+//!
 //! C4 component: `cliAgentClient` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::io::{Read, Write};
@@ -34,6 +38,13 @@ use zeroize::Zeroizing;
 /// How long to wait for the outcome after the last PIN was sent. A change stretches two PINs and
 /// asks the TPM, which takes well under a second; a lockout reply is as quick.
 const OUTCOME_WAIT: Duration = Duration::from_secs(20);
+
+/// How long to wait for the outcome of `passkey-file`. The bridge opens the file twice when it makes it,
+/// which is slow on purpose, and the Agent gives it up to 40 seconds.
+const FILE_OUTCOME_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest password of a passkey file, in bytes: the most the TPM keeps (ADR-0035).
+const PASSWORD_BYTES: usize = 128;
 
 /// The reply byte of the PIN socket for an accepted PIN (`REPLY_ACCEPTED` of the Agent).
 const REPLY_ACCEPTED: u8 = 0;
@@ -408,7 +419,11 @@ pub fn run(
         let _ = writeln!(out, "{broken} Nothing was changed.");
         return 1;
     }
-    match futures_lite::future::block_on(flow(connection, socket, uid, change, current, new)) {
+    let mut secrets = Vec::new();
+    secrets.extend(current);
+    secrets.push(new);
+    let job = if change { CHANGE_PIN } else { SET_PIN };
+    match futures_lite::future::block_on(flow(connection, socket, uid, &job, &secrets)) {
         Ok((result, reason, seconds)) => {
             let (text, code) = describe(&result, &reason, seconds, facts.rules.is_some());
             let _ = writeln!(out, "{text}");
@@ -421,14 +436,142 @@ pub fn run(
     }
 }
 
-/// The steps with the Agent; returns the prompt's `(result, reason, seconds)`.
+/// Says that there is a file already, or that one is made, and asks for its password: twice for a new
+/// file, because a typing mistake would lock the person out of it. `Err` is what the person is told.
+fn file_password(
+    file: &Path,
+    pins: &mut dyn Pins,
+    out: &mut dyn Write,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let shown = file.display();
+    let is_there = file.exists();
+    let _ = if is_there {
+        writeln!(out, "Your passkey file is {shown}. Type its password.")
+    } else {
+        writeln!(
+            out,
+            "There is no passkey file yet, so {shown} is made. Choose a password for it, and keep \
+             it somewhere safe: without it nobody can open the file, not even with your PIN."
+        )
+    };
+    let nothing_read = || "No password was read. Nothing was changed.".to_string();
+    let password = pins
+        .read("Password of the passkey file")
+        .ok_or_else(nothing_read)?;
+    if !(1..=PASSWORD_BYTES).contains(&password.len()) {
+        return Err(format!(
+            "The password needs 1 to {PASSWORD_BYTES} bytes; an accented letter counts as two. \
+             Nothing was changed."
+        ));
+    }
+    if !is_there {
+        let again = pins.read("The password again").ok_or_else(nothing_read)?;
+        if *password != *again {
+            return Err("The two passwords are not the same. Nothing was changed.".to_string());
+        }
+    }
+    Ok(password)
+}
+
+/// What the person is told when `passkey-file` ends, and the exit code.
+fn describe_file(result: &str, reason: &str, seconds: u32, uid: u32) -> (String, u8) {
+    match (result, reason) {
+        ("success", _) => (
+            "Done. Linux Hello can open the file with your PIN.".to_string(),
+            0,
+        ),
+        ("failure", "not-recognised") => ("The PIN is wrong.".to_string(), 1),
+        ("locked-out", _) | ("failure", "timeout") => describe(result, reason, seconds, true),
+        _ => (
+            format!(
+                "The passkey file was not set up. Your PIN was right, so either the password does not \
+                 open the file, the file holds something besides passkeys, or the KeePassXC bridge did \
+                 not run. An administrator can read the reason with \
+                 `journalctl -u linuxhello-kpxc-bridge@{uid}.service`."
+            ),
+            1,
+        ),
+    }
+}
+
+/// Sets up the passkey file of the user `uid` through the Agent on `connection`: asks `pins` for the
+/// PIN and the password of `file` and sends them on `socket`. `file` is only named and looked for here;
+/// the bridge makes and opens it. Writes what happened to `out` and returns the exit code.
+pub fn run_passkey_file(
+    connection: &Connection,
+    socket: &Path,
+    uid: u32,
+    file: &Path,
+    pins: &mut dyn Pins,
+    out: &mut dyn Write,
+) -> u8 {
+    if futures_lite::future::block_on(facts(connection)).has_pin == Some(false) {
+        let _ = writeln!(out, "{HAS_NO_PIN}");
+        return 1;
+    }
+    // Both are read first, so that a typing mistake costs no prompt and no wrong-PIN count.
+    let Some(pin) = pins.read("Current PIN") else {
+        let _ = writeln!(out, "No PIN was read.");
+        return 1;
+    };
+    let password = match file_password(file, pins, out) {
+        Ok(password) => password,
+        Err(text) => {
+            let _ = writeln!(out, "{text}");
+            return 1;
+        }
+    };
+    let secrets = [pin, password];
+    let done =
+        futures_lite::future::block_on(flow(connection, socket, uid, &SET_PASSKEY_FILE, &secrets));
+    let (text, code) = match done {
+        Ok((result, reason, seconds)) => describe_file(&result, &reason, seconds, uid),
+        Err(text) => (text, 1),
+    };
+    let _ = writeln!(out, "{text}");
+    code
+}
+
+/// A job of the Agent that takes secrets on the PIN socket.
+struct Job {
+    /// The member that starts it.
+    member: &'static str,
+    /// What is said when the Agent refuses it as an invalid argument, which here means that the
+    /// account has a PIN, or has none.
+    refused: &'static str,
+    /// How long its outcome may take.
+    wait: Duration,
+}
+
+/// Sets the first PIN.
+const SET_PIN: Job = Job {
+    member: "SetPin",
+    refused: HAS_A_PIN,
+    wait: OUTCOME_WAIT,
+};
+
+/// Changes the PIN.
+const CHANGE_PIN: Job = Job {
+    member: "ChangePin",
+    refused: HAS_NO_PIN,
+    wait: OUTCOME_WAIT,
+};
+
+/// Sets up the passkey file.
+const SET_PASSKEY_FILE: Job = Job {
+    member: "SetPasskeyFile",
+    refused: HAS_NO_PIN,
+    wait: FILE_OUTCOME_WAIT,
+};
+
+/// The steps of `job` with the Agent, which gets `secrets` in their order; returns the prompt's
+/// `(result, reason, seconds)`.
 async fn flow(
     connection: &Connection,
     socket: &Path,
     uid: u32,
-    change: bool,
-    current: Option<Zeroizing<Vec<u8>>>,
-    new: Zeroizing<Vec<u8>>,
+    job: &Job,
+    secrets: &[Zeroizing<Vec<u8>>],
 ) -> Result<(String, String, u32), String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -451,25 +594,16 @@ async fn flow(
     call(connection, "OpenPrompt", &(id, i64::from(uid))).await?;
     let outcome = async {
         call(connection, "Subscribe", &(id,)).await?;
-        call(
-            connection,
-            if change { "ChangePin" } else { "SetPin" },
-            &(id,),
-        )
-        .await
-        .map_err(|text| {
-            // The Agent refuses a set where a PIN exists, and a change where none does, as an
+        call(connection, job.member, &(id,)).await.map_err(|text| {
+            // The Agent refuses a set where a PIN exists, and the other jobs where none does, as an
             // invalid argument; say which in words when GetPinState could not.
             if text.contains("io.github.LinuxHello.Error.InvalidArgument") {
-                if change { HAS_NO_PIN } else { HAS_A_PIN }.to_string()
+                job.refused.to_string()
             } else {
                 text
             }
         })?;
-        let mut to_send = Vec::new();
-        to_send.extend(current);
-        to_send.push(new);
-        for pin in &to_send {
+        for pin in secrets {
             call(connection, "ExpectPin", &(id,)).await?;
             if !send_pin(socket, pin)? {
                 return Err("The Agent did not accept the PIN.".to_string());
@@ -490,7 +624,7 @@ async fn flow(
             None
         };
         let timeout = async {
-            async_io::Timer::after(OUTCOME_WAIT).await;
+            async_io::Timer::after(job.wait).await;
             None
         };
         futures_lite::future::or(waiting, timeout)

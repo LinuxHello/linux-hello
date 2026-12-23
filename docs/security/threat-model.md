@@ -22,7 +22,7 @@ What Linux Hello protects, from whom, across which boundaries, and which securit
 | :-- | :-- | :-- | :-- |
 | A1 | The per-user TPM root key and its PIN authorisation | Every device-bound passkey hangs off it ([ADR-0003](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0003-destructive-reset.md)) | TPM 2.0; used by the TPM provider and the Agent |
 | A2 | Device-bound passkey private keys | Signing with one is logging in as the user | TPM, as children of A1 |
-| A3 | Portable passkeys | Same, and they sync | A KeePassXC database that holds only passkeys, opened by the KeePassXC bridge under the PIN (the bridge is built; the Agent does not use it yet) |
+| A3 | Portable passkeys | Same, and they sync | A KeePassXC database that holds only passkeys, opened by the KeePassXC bridge under the PIN (the Agent can have the bridge make the file, and keeps its password sealed in the TPM; it does not sign with these passkeys yet) |
 | A4 | The PIN | The root secret the user types | The user's head; briefly in the PAM module or a prompt |
 | A5 | Biometric templates | Cannot be changed if stolen | Howdy and fprintd; Linux Hello never copies them |
 | A6 | The unlock state of a session | Proof that this session may use A2 without asking again | Agent, backed by a TPM policy session |

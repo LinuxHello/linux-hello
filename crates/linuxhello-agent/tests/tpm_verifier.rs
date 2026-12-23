@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 
+use linuxhello_agent::methods::pin::enrol::PinEnrolment;
 use linuxhello_agent::methods::pin::tpm::{EnrolError, TpmVerifier};
 use linuxhello_agent::methods::pin::{KeyProbe, PinInbox, PinMethod, PinVerifier, VerifyError};
 use linuxhello_agent::orchestrator::{Cancel, Method, MethodEnd};
@@ -13,11 +14,13 @@ use linuxhello_agent::passkey::TpmKeys;
 use linuxhello_agent::pinkdf::Params;
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
-use linuxhello_agent::pinrecord::PinRecordStore;
+use linuxhello_agent::pinrecord::{PinRecordStore, RecordError};
 use linuxhello_agent::pinsocket::PinTarget;
 use linuxhello_tpm_provider::client::TpmClient;
 use linuxhello_tpm_provider::server::Server;
 use linuxhello_tpm_provider::testing::SoftTpm;
+use linuxhello_tpm_provider::wire::Password;
+use zeroize::Zeroizing;
 
 /// The user id of this test: "the Agent", who owns every file.
 fn me() -> u32 {
@@ -1137,4 +1140,131 @@ fn an_agent_without_its_key_or_with_another_holds_no_window() {
     let other = with_agent(&s, &later, &Notes::default());
     assert!(other.holders().is_empty(), "an earlier Agent key's index");
     assert!(other.close(1000).is_err());
+}
+
+/// The password of the passkey file in the tests below.
+const FILE_PASSWORD: &str = "correct horse battery";
+
+fn file_password(text: &str) -> Password {
+    Password::new(Zeroizing::new(text.as_bytes().to_vec())).unwrap()
+}
+
+impl Stack {
+    fn store(&self) -> PinRecordStore {
+        PinRecordStore::new(&self.records, me())
+    }
+
+    /// Whether the kept copy gives back `expected` with `pin`; `None` when the TPM calls the PIN wrong.
+    fn gives_back(&self, pin: &[u8], expected: &str) -> Option<bool> {
+        let record = self.store().load(1000).unwrap().unwrap();
+        let sealed = self.store().load_sealed(1000).unwrap().unwrap();
+        let auth = self.verifier.stretched(1000, pin).unwrap();
+        let unlock = record.unlock.map(|kept| kept.unlock);
+        TpmClient::new(&self.socket)
+            .unseal_password(record.blobs, unlock, auth, sealed)
+            .unwrap()
+            .map(|password| password.as_bytes() == expected.as_bytes())
+    }
+}
+
+/// P-87: see `docs/security/properties.md`.
+#[test]
+fn the_sealed_password_opens_with_the_pin_and_survives_a_pin_change() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    assert_eq!(s.store().load_sealed(1000), Ok(None), "nothing set up yet");
+    s.verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    assert_eq!(s.gives_back(b"1234", FILE_PASSWORD), Some(true));
+    assert_eq!(s.gives_back(b"4321", FILE_PASSWORD), None, "a wrong PIN");
+
+    s.verifier.change_pin(1000, b"1234", b"5678", 0).unwrap();
+    assert_eq!(s.gives_back(b"5678", FILE_PASSWORD), Some(true));
+    assert_eq!(s.gives_back(b"1234", FILE_PASSWORD), None, "the old PIN");
+}
+
+#[test]
+fn a_wrong_pin_seals_nothing_and_keeps_the_earlier_copy() {
+    let Some(s) = stack() else { return };
+    let seal = |pin: &[u8], text| {
+        s.verifier
+            .seal_file_password(1000, pin, file_password(text))
+    };
+    assert_eq!(seal(b"1234", "a"), Err(EnrolError::NotEnrolled));
+    s.verifier.enrol(1000, b"1234").unwrap();
+    seal(b"1234", FILE_PASSWORD).unwrap();
+    let kept = s.store().load_sealed(1000).unwrap();
+    assert_eq!(seal(b"9999", "another"), Err(EnrolError::WrongPin));
+    assert_eq!(s.store().load_sealed(1000).unwrap(), kept);
+    // One wrong PIN alone: near the TPM's own limit the provider asks it nothing more
+    // (ADR-0021, amendment of 2026-11-23).
+    seal(b"1234", "another").unwrap();
+    assert_eq!(s.gives_back(b"1234", "another"), Some(true));
+}
+
+#[test]
+fn a_reset_deletes_the_sealed_password() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    s.verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    s.verifier.forget(1000).unwrap();
+    assert!(!s.store().sealed_path(1000).exists());
+    assert!(!s.store().path(1000).exists());
+    s.verifier.forget(1000).unwrap();
+}
+
+#[test]
+fn the_file_of_the_sealed_password_does_not_hold_the_password() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    s.verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    let path = s.store().sealed_path(1000);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let in_hex: String = FILE_PASSWORD.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(!text.contains(FILE_PASSWORD) && !text.contains(&in_hex));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_sealed_password_others_can_read_is_not_trusted() {
+    let directory = private_tempdir();
+    let store = PinRecordStore::new(directory.path(), me());
+    let blobs = linuxhello_tpm_provider::wire::Blobs {
+        public: vec![1; 8],
+        private: vec![2; 8],
+    };
+    store.save_sealed(1000, &blobs).unwrap();
+    assert_eq!(store.load_sealed(1000), Ok(Some(blobs)));
+    let path = store.sealed_path(1000);
+    let good = std::fs::read_to_string(&path).unwrap();
+    for bad in [
+        String::new(),
+        good.replace("version = 1", "version = 2"),
+        good.replace("0101", "zz01"),
+        format!("{good}more = 1\n"),
+        good.lines().take(2).collect::<Vec<_>>().join("\n"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(store.load_sealed(1000), Err(RecordError::Untrusted));
+    }
+    std::fs::write(&path, &good).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(store.load_sealed(1000), Err(RecordError::Untrusted));
+}
+
+#[test]
+fn a_wrong_pin_before_any_set_up_leaves_no_sealed_password() {
+    let Some(s) = stack() else { return };
+    s.verifier.enrol(1000, b"1234").unwrap();
+    let sealed = s
+        .verifier
+        .seal_file_password(1000, b"9999", file_password(FILE_PASSWORD));
+    assert_eq!(sealed, Err(EnrolError::WrongPin));
+    assert!(!s.store().sealed_path(1000).exists());
 }

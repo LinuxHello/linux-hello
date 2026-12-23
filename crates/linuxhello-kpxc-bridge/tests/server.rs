@@ -4,6 +4,7 @@
 //! [`Outcome`] it prints.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -322,10 +323,80 @@ fn a_refusal_says_which_kind_it_is() {
     assert!(!home.path().exists(), "a request does not make the file");
 }
 
+/// The permission bits of `path`.
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// See `docs/security/properties.md`.
+#[test]
+fn a_passkey_file_is_made_only_where_there_is_none() {
+    let home = Home::new();
+    let directory = home.path().parent().unwrap().to_owned();
+    std::fs::remove_dir_all(&directory).unwrap();
+    let made = home.ask(Operation::SetUp);
+    assert_eq!(made, (Answer::Ready, Outcome::Done("set-up")));
+    assert_eq!((mode(&directory), mode(&home.path())), (0o700, 0o600));
+    assert_eq!(home.ask(list(WEBSITE)).0, Answer::Listed(vec![]));
+
+    // Once there is a file, setting up again changes no byte of it, passkeys included.
+    home.ask(create());
+    let before = std::fs::read(home.path()).unwrap();
+    assert_eq!(home.ask(Operation::SetUp).0, Answer::Ready);
+    assert_eq!(std::fs::read(home.path()).unwrap(), before);
+}
+
+#[test]
+fn a_password_that_does_not_open_the_file_is_refused_and_changes_nothing() {
+    let home = Home::new();
+    let before = std::fs::read(home.path()).unwrap();
+    let bytes = framed(&request(&random_password(), Operation::SetUp));
+    let (answer, outcome) = exchange(&home.path(), &bytes);
+    assert_eq!(answer, [Refusal::WrongPassword as u8]);
+    assert_eq!(outcome, Outcome::Refused("set-up", Error::WrongPassword));
+    assert_eq!(std::fs::read(home.path()).unwrap(), before);
+}
+
+/// P-79 for setting up: see `docs/security/properties.md`.
+#[test]
+fn a_file_with_something_besides_passkeys_is_not_set_up() {
+    let home = Home::new();
+    let mut config = DatabaseConfig::default();
+    config.kdf_config = KdfConfig::Aes { rounds: 1 };
+    let mut database = Database::with_config(config);
+    database
+        .root_mut()
+        .add_entry()
+        .set_protected("Password", "a password of the person");
+    let mut bytes = Vec::new();
+    let key = DatabaseKey::new().with_password(&home.password);
+    database.save(&mut bytes, key).unwrap();
+    std::fs::write(home.path(), &bytes).unwrap();
+    let refused = Answer::Refused(Refusal::NotOnlyPasskeys);
+    assert_eq!(home.ask(Operation::SetUp).0, refused);
+    assert_eq!(std::fs::read(home.path()).unwrap(), bytes);
+}
+
+#[test]
+fn nothing_above_the_files_own_directory_is_made() {
+    let home = Home::new();
+    let share = home.path().ancestors().nth(2).unwrap().to_owned();
+    std::fs::remove_dir_all(&share).unwrap();
+    let refused = Answer::Refused(Refusal::Failed);
+    assert_eq!(home.ask(Operation::SetUp).0, refused);
+    assert!(!share.exists());
+}
+
 #[test]
 fn every_message_has_one_encoding_and_stays_within_its_limit() {
     let password = random_password();
-    for operation in [list(WEBSITE), create(), sign(&[1; 32]), delete(&[1; 32])] {
+    for operation in [
+        Operation::SetUp,
+        list(WEBSITE),
+        create(),
+        sign(&[1; 32]),
+        delete(&[1; 32]),
+    ] {
         let body = request(&password, operation.clone());
         let again = decode_request(&body).unwrap();
         assert_eq!(again.operation, operation);
@@ -359,6 +430,7 @@ fn every_message_has_one_encoding_and_stays_within_its_limit() {
         },
         Answer::Signed(vec![0x30; 70]),
         Answer::Deleted,
+        Answer::Ready,
         Answer::Refused(Refusal::Failed),
     ] {
         let body = encode_answer(&answer).unwrap();
