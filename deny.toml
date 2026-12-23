@@ -4,14 +4,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-  # Decided by the maintainer (LinuxHello/linux-hello#660, option A). chrono has no maintainer
-  # since September 2026; the notice names no fault in it. It comes in only through keepass, which
-  # the KeePassXC bridge reads the passkey database with (ADR-0035). Every other notice still
-  # blocks, a later one about a fault in chrono included. Remove this entry once keepass no longer
-  # depends on chrono.
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; only keepass uses it (#660)" },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -51,4 +44,11 @@ unknown-git = "deny"
 # parallaxsecond/rust-tss-esapi#707 into its 7.x.y branch. Only this repository is allowed; every
 # other git source is still refused. Remove this line together with the pin once a 7.x release
 # carries the backport.
-allow-git = ["https://github.com/parallaxsecond/rust-tss-esapi"]
+#
+# TEMPORARY: the patched keepass without chrono in Cargo.toml (#660, option B), offered upstream in
+# sseemayer/keepass-rs#414. cargo-deny does not match a notice about keepass against a git source;
+# scripts/ci/cargo-audit.sh does. Remove this line together with the pin.
+allow-git = [
+  "https://github.com/parallaxsecond/rust-tss-esapi",
+  "https://github.com/atterdag/keepass-rs",
+]
