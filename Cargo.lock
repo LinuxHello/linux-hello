@@ -770,6 +770,7 @@ dependencies = [
  "futures-lite",
  "linuxhello-agent",
  "linuxhello-dbus",
+ "linuxhello-tpm-provider",
  "rustix",
  "serde",
  "tempfile",

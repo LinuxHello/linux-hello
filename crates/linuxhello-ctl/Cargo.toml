@@ -21,6 +21,8 @@ zbus = "6.2"
 zeroize = "1"
 
 [dev-dependencies]
+# The stand-in for the TPM in the tests takes the type of a password to seal.
+linuxhello-tpm-provider = { path = "../linuxhello-tpm-provider", default-features = false }
 tempfile = "3.27.0"
 
 [lints]
