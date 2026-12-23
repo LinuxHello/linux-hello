@@ -115,7 +115,7 @@ fn the_bridge_opens_no_other_file_of_the_person() {
         [
             "/usr/libexec/linuxhello/linuxhello-kpxc-bridge mr",
             "@{PROC}/@{pid}/attr/{,apparmor/}current r",
-            "owner @{HOMEDIRS}/*/.local/share/linuxhello/ r",
+            "owner @{HOMEDIRS}/*/.local/share/linuxhello/ rw",
             "owner @{HOMEDIRS}/*/.local/share/linuxhello/passkeys.kdbx rw",
             "owner @{HOMEDIRS}/*/.local/share/linuxhello/.tmp* rw",
         ]

@@ -25,9 +25,10 @@ profile linuxhello-kpxc-bridge /usr/libexec/linuxhello/linuxhello-kpxc-bridge fl
   deny unix (listen) addr=@**,
 
   # The passkey file, the new file written beside it before it replaces the old one, and the directory,
-  # which is synced so that the replacement survives a power failure. Nothing else in a home directory
+  # which is synced so that the replacement survives a power failure and is made when the person sets up
+  # the file for the first time (#699). Nothing else in a home directory
   # is granted. It is not denied by name: a deny rule would win over these three.
-  owner @{HOMEDIRS}/*/.local/share/linuxhello/ r,
+  owner @{HOMEDIRS}/*/.local/share/linuxhello/ rw,
   owner @{HOMEDIRS}/*/.local/share/linuxhello/passkeys.kdbx rw,
   owner @{HOMEDIRS}/*/.local/share/linuxhello/.tmp* rw,
 
