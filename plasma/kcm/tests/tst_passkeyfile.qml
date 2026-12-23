@@ -36,7 +36,7 @@ TestCase {
 
     function test_the_introduction_says_what_does_not_work_yet() {
         [none, there].forEach(function (file) {
-            verify(PasskeyFile.introduction(file).indexOf("not possible yet") > 0);
+            verify(PasskeyFile.introduction(file).indexOf("cannot make a passkey in the file yet") > 0);
         });
         verify(PasskeyFile.introduction(there).indexOf("You have such a file") > 0);
     }

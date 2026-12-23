@@ -58,6 +58,10 @@ pub const FLAG_UP: u8 = 0x01;
 pub const FLAG_UV: u8 = 0x04;
 /// Flag bit: attested credential data follows.
 pub const FLAG_AT: u8 = 0x40;
+/// The authenticator data flag `BE`: the passkey may be copied to another computer.
+pub const FLAG_BE: u8 = 0x08;
+/// The authenticator data flag `BS`: the passkey is copied.
+pub const FLAG_BS: u8 = 0x10;
 
 /// The AAGUID: zero, which WebAuthn allows with the attestation format "none".
 const AAGUID: [u8; 16] = [0; 16];

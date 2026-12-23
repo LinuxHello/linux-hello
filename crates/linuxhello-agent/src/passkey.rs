@@ -6,8 +6,9 @@
 //! (`bus/ctap.rs`). This back end answers it:
 //!
 //! 1. **Routing** (ADR-0018). The merged policy says which provider serves the relying party. A
-//!    relying party routed to KeePassXC is refused for now, without a prompt and without a key
-//!    call (`a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call`). So is a request for
+//!    sign-in routed to KeePassXC is answered with a portable passkey (below). A creation there is
+//!    refused for now, without a prompt and without a key call
+//!    (`a_keepassxc_route_is_never_served_from_the_tpm`). So is a request for
 //!    which the policy asks for two methods, because a request takes one gesture
 //!    (`a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call`).
 //! 2. **Allow list.** A sign-in names the credential IDs the site knows. Only IDs this Agent
@@ -58,6 +59,15 @@
 //! 6. **Audit.** One record per ceremony, with the first 8 bytes of the relying party's hash and
 //!    never its name (`the_audit_record_carries_the_rp_hash_prefix_and_no_rp_text`).
 //!
+//! **Portable passkeys** (ADR-0035, #580) are in the person's passkey file, and only the KeePassXC bridge
+//! opens it. Before the gesture the Agent knows them from its list alone, so no website can make it open
+//! the file (`the_passkey_file_is_never_opened_for_a_silent_probe`). After the gesture the TPM gives back
+//! the file's password, and the bridge looks in the file and signs ([`portable::PasskeyFile`]). The gesture
+//! counts as for a passkey in the TPM. The list has no account names, so a website that names no passkey
+//! and fits several is answered "no credentials" before the prompt
+//! (`a_website_with_several_portable_passkeys_is_refused_before_the_prompt`; the maintainer decides in
+//! #708 what the window may show).
+//!
 //! Browsers also send requests that are not a ceremony but a question to the key, a *probe*. None
 //! of them asks the user or uses a key, so one sign-in gives one prompt and one signature
 //! (ADR-0020, point 4; `repeated_assertion_for_one_ceremony_prompts_once`):
@@ -88,7 +98,7 @@ use std::sync::Arc;
 
 use linuxhello_dbus::{ctap_status, passkey_notice};
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
-use linuxhello_tpm_provider::wire::{Auth, Blobs, MadeCredential, Unlock};
+use linuxhello_tpm_provider::wire::{Auth, Blobs, MadeCredential, Password, Unlock};
 use zbus::OwnedVariant;
 
 use crate::agentkey::AgentKey;
@@ -105,7 +115,10 @@ use crate::webauthn::{
     own_credential_id, rp_id_hash, signed_digest, FLAG_UP, FLAG_UV,
 };
 
+pub mod portable;
 pub mod window;
+
+use portable::{NoSignature, PortableKeys, SignIn};
 
 #[cfg(test)]
 mod tests;
@@ -356,6 +369,41 @@ impl TpmKeys {
         (agent.blobs.public == unlock.agent_public).then_some((&unlock.unlock, agent))
     }
 
+    /// The password in `sealed`, opened with `gesture`. `Ok(None)` when the gesture does not open the root
+    /// key; a wrong PIN counts in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the provider or the TPM did not do it.
+    pub fn unseal(
+        &self,
+        uid: u32,
+        gesture: &Gesture,
+        sealed: Blobs,
+    ) -> Result<Option<Password>, ClientError> {
+        let record = self.record(uid)?;
+        match gesture {
+            Gesture::Pin(pin) => self.client.unseal_password(
+                record.blobs,
+                record.unlock.map(|kept| kept.unlock),
+                pin.auth.clone(),
+                sealed,
+            ),
+            Gesture::Match => {
+                let Some((unlock, agent)) = self.openable(&record) else {
+                    return Ok(None);
+                };
+                self.client.unseal_password_by_match(
+                    record.blobs.clone(),
+                    unlock.clone(),
+                    agent.blobs.clone(),
+                    agent.password(),
+                    sealed,
+                )
+            }
+        }
+    }
+
     /// Whether a match would open the root key of `uid` now, which only the TPM knows (ADR-0029).
     /// It makes and uses no passkey key. `false` when the window is closed and for every failure
     /// (`the_agent_asks_the_tpm_whether_a_match_would_open_the_root_key`). The window can close
@@ -491,7 +539,7 @@ impl Route {
 /// The route of a relying party for a uid, from the user's merged policy.
 pub type Routing = Arc<dyn Fn(u32, &str) -> Route + Send + Sync>;
 
-/// The back end that serves TPM passkeys.
+/// The back end that serves the passkeys of the TPM and the portable ones.
 pub struct PasskeyBackend {
     /// The provider calls.
     keys: Arc<dyn PasskeyKeys>,
@@ -503,6 +551,8 @@ pub struct PasskeyBackend {
     audit: Arc<Audit>,
     /// The resident passkeys; without it the back end serves non-resident passkeys only.
     index: Option<Arc<CredentialIndex>>,
+    /// The portable passkeys; without them a website routed to KeePassXC finds none.
+    portable: Option<Arc<dyn PortableKeys>>,
 }
 
 /// The fields of one request, read once.
@@ -563,6 +613,19 @@ fn status(status: u8) -> Answer {
     (status, Fields::new())
 }
 
+/// The answer to a silent probe for the passkey `id`, which is known: no flag, and a signature that
+/// verifies under no key.
+fn known_to_a_probe(id: Vec<u8>, rp_hash: &[u8; 32]) -> Answer {
+    let mut fields = Fields::new();
+    fields.insert("credential_id".into(), variant(id));
+    fields.insert(
+        "auth_data".into(),
+        variant(assertion_auth_data(rp_hash, 0).to_vec()),
+    );
+    fields.insert("signature".into(), variant(der_signature(&NEVER_VERIFIES)));
+    (ctap_status::OK, fields)
+}
+
 /// `value` as a field of an answer.
 fn variant<T>(value: T) -> OwnedVariant
 where
@@ -588,6 +651,7 @@ impl PasskeyBackend {
             routing,
             audit,
             index: None,
+            portable: None,
         }
     }
 
@@ -595,6 +659,13 @@ impl PasskeyBackend {
     #[must_use]
     pub fn with_index(mut self, index: Arc<CredentialIndex>) -> Self {
         self.index = Some(index);
+        self
+    }
+
+    /// The same back end, serving the portable passkeys `portable` for the websites routed to KeePassXC.
+    #[must_use]
+    pub fn with_portable(mut self, portable: Arc<dyn PortableKeys>) -> Self {
+        self.portable = Some(portable);
         self
     }
 
@@ -686,14 +757,100 @@ impl PasskeyBackend {
         let Some(candidate) = known else {
             return status(ctap_status::NO_CREDENTIALS);
         };
-        let mut fields = Fields::new();
-        fields.insert("credential_id".into(), variant(candidate.id()));
-        fields.insert(
-            "auth_data".into(),
-            variant(assertion_auth_data(rp_hash, 0).to_vec()),
-        );
-        fields.insert("signature".into(), variant(der_signature(&NEVER_VERIFIES)));
-        (ctap_status::OK, fields)
+        known_to_a_probe(candidate.id(), rp_hash)
+    }
+
+    /// Settles the PIN of `gesture`, if it is one, and returns `answer`. `opened` says whether the gesture
+    /// opened the root key; when no key operation told, the PIN is checked on its own. Nothing but
+    /// "denied" leaves here before the TPM has accepted the PIN.
+    fn settled(&self, uid: u32, gesture: Gesture, answer: Answer, opened: Option<bool>) -> Answer {
+        match gesture {
+            Gesture::Match => answer,
+            Gesture::Pin(pin) => {
+                let right = opened.or_else(|| self.keys.pin_opens(uid, &pin).ok());
+                if pin.settle(right) {
+                    answer
+                } else {
+                    status(OPERATION_DENIED)
+                }
+            }
+        }
+    }
+
+    /// Answers a sign-in at a website routed to KeePassXC, `methods` of which the policy asks for.
+    fn portable_sign_in(
+        &self,
+        uid: u32,
+        request: &Request,
+        rp_hash: &[u8; 32],
+        methods: u32,
+        cancel: &Cancel,
+        waiting: &dyn Fn(),
+    ) -> Answer {
+        let Some(portable) = &self.portable else {
+            return status(ctap_status::NO_CREDENTIALS);
+        };
+        // From the list alone: nobody has proved who they are yet.
+        let mut ids = portable.listed(uid, rp_hash);
+        if !request.allow_list.is_empty() {
+            let mut allowed = request.allow_list.clone();
+            allowed.retain(|id| ids.contains(id));
+            allowed.truncate(MAX_ALLOW_TRIES);
+            ids = allowed;
+        }
+        let Some(first) = ids.first() else {
+            return status(ctap_status::NO_CREDENTIALS);
+        };
+        if !request.up {
+            // Without an allow list the answer would tell that there is a passkey for this website.
+            return if request.allow_list.is_empty() {
+                status(ctap_status::NO_CREDENTIALS)
+            } else {
+                known_to_a_probe(first.clone(), rp_hash)
+            };
+        }
+        if request.allow_list.is_empty() && ids.len() > 1 {
+            return status(ctap_status::NO_CREDENTIALS);
+        }
+        // A request takes one gesture. It never stands for the two the policy asks for.
+        if methods > 1 {
+            return status(OPERATION_DENIED);
+        }
+        waiting();
+        let gesture = match self.presence.ask(uid, &request.rp_id, cancel) {
+            Ok(gesture) => gesture,
+            Err(NoGesture::Refused) => return status(OPERATION_DENIED),
+            Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
+        };
+        let verified = if request.uv { FLAG_UV } else { 0 };
+        let sign_in = SignIn {
+            rp_id: &request.rp_id,
+            ids: &ids,
+            flags: FLAG_UP | verified,
+            client_data_hash: &request.client_data_hash,
+        };
+        let (answer, opened) = match portable.sign(uid, &gesture, &sign_in) {
+            Ok(signed) => {
+                let mut fields = Fields::new();
+                fields.insert("credential_id".into(), variant(signed.credential_id));
+                fields.insert("auth_data".into(), variant(signed.auth_data));
+                fields.insert("signature".into(), variant(signed.signature));
+                // The names only when this request verified the user, as for a passkey in the TPM.
+                if !signed.user_id.is_empty() {
+                    fields.insert("user_id".into(), variant(signed.user_id));
+                    if request.uv && !signed.user_name.is_empty() {
+                        fields.insert("user_name".into(), variant(signed.user_name));
+                    }
+                }
+                ((ctap_status::OK, fields), Some(true))
+            }
+            Err(NoSignature::NotOpened) => (status(OPERATION_DENIED), Some(false)),
+            Err(NoSignature::Gone) => (status(ctap_status::NO_CREDENTIALS), Some(true)),
+            Err(NoSignature::Failed { opened }) => {
+                (status(OPERATION_DENIED), opened.then_some(true))
+            }
+        };
+        self.settled(uid, gesture, answer, opened)
     }
 
     /// Answers one ceremony; the caller records it. The window shows `notices` while it asks.
@@ -765,18 +922,7 @@ impl PasskeyBackend {
         } else {
             self.use_key(command, uid, request, rp_hash, &gesture, candidates)
         };
-        match gesture {
-            Gesture::Match => answer,
-            // Nothing but "denied" leaves here before the TPM has accepted the PIN.
-            Gesture::Pin(pin) => {
-                let right = opened.or_else(|| self.keys.pin_opens(uid, &pin).ok());
-                if pin.settle(right) {
-                    answer
-                } else {
-                    status(OPERATION_DENIED)
-                }
-            }
-        }
+        self.settled(uid, gesture, answer, opened)
     }
 
     /// Makes the passkey `request` asks for, or signs with the first of `candidates` that can.
@@ -995,8 +1141,19 @@ impl CtapBackend for PasskeyBackend {
             RpProvider::Keepassxc => {
                 let answer = match command {
                     Command::MakeCredential => status(NOT_ALLOWED),
-                    Command::GetAssertion => status(ctap_status::NO_CREDENTIALS),
+                    Command::GetAssertion => self.portable_sign_in(
+                        uid,
+                        &request,
+                        &rp_hash,
+                        route.methods,
+                        cancel,
+                        waiting,
+                    ),
                 };
+                if command == Command::GetAssertion && !request.up && answer.0 == ctap_status::OK {
+                    // No key was used: a record would read as a sign-in.
+                    return Ok(answer);
+                }
                 self.audit
                     .record(Event::passkey(uid, command, answer.0, "keepassxc", prefix));
                 return Ok(answer);

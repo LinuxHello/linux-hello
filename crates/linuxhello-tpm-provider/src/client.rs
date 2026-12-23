@@ -475,13 +475,40 @@ impl TpmClient {
         pin: Auth,
         sealed: Blobs,
     ) -> Result<Option<Password>, ClientError> {
-        let request = Request::UnsealPassword {
+        self.unsealed(&Request::UnsealPassword {
             root,
             unlock,
             pin,
             sealed,
-        };
-        match decode_password(&self.exchange(&request)?) {
+        })
+    }
+
+    /// [`TpmClient::unseal_password`] with the root key opened through its match branch, as a
+    /// fingerprint or face match does (#673). `Ok(None)` when the window is not open (P-06).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] for a refusal, such as a copy sealed under another root key.
+    pub fn unseal_password_by_match(
+        &self,
+        root: Blobs,
+        unlock: Unlock,
+        agent: Blobs,
+        agent_auth: Auth,
+        sealed: Blobs,
+    ) -> Result<Option<Password>, ClientError> {
+        self.unsealed(&Request::UnsealPasswordByMatch {
+            root,
+            unlock,
+            agent,
+            agent_auth,
+            sealed,
+        })
+    }
+
+    /// The answer to a request that gives the password back.
+    fn unsealed(&self, request: &Request) -> Result<Option<Password>, ClientError> {
+        match decode_password(&self.exchange(request)?) {
             Some(Ok(password)) => Ok(Some(password)),
             Some(Err(STATUS_WRONG)) => Ok(None),
             Some(Err(STATUS_LOCKED)) => Err(ClientError::Locked),

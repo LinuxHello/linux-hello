@@ -22,11 +22,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::client::Deadline;
 use crate::database::{Error, NewPasskey, PasskeyFile};
 use crate::wire::{
-    decode_request, encode_answer, read_frame, write_frame, Answer, Listed, Operation, Refusal,
-    Request, MAX_REQUEST,
+    decode_request, encode_answer, read_frame, write_frame, Answer, Listed, Named, Operation,
+    Refusal, Request, MAX_REQUEST,
 };
 
 /// Where the passkey file is, below the person's home directory (ADR-0035).
@@ -147,6 +149,16 @@ fn answer(request: Request, path: &Path) -> Result<Answer, Error> {
             set_up(&file, path)?;
             Answer::Ready
         }
+        Operation::ListAll => Answer::AllListed(
+            file.open()?
+                .all_passkeys()
+                .into_iter()
+                .map(|passkey| Named {
+                    relying_party_hash: Sha256::digest(passkey.relying_party.as_bytes()).into(),
+                    credential_id: passkey.credential_id,
+                })
+                .collect(),
+        ),
         Operation::List { relying_party } => Answer::Listed(
             file.open()?
                 .passkeys(&relying_party)

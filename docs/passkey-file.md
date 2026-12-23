@@ -14,7 +14,7 @@ date: 2026-12-23
 
 A *passkey* is a key that signs you in to a website without a password. Linux Hello knows two kinds. One kind is locked into this computer and can never leave it. The other kind is *portable*: you can copy it to another computer. This guide is about the file that holds the portable ones. After reading it you can set the file up, open it in the password manager KeePassXC, back it up, and avoid the one situation in which KeePassXC can lose a passkey.
 
-**What works today.** You can set the file up with a command, and Linux Hello then keeps its password. Linux Hello does **not** sign in to websites with these passkeys yet; that part is being built ([issue 580](https://github.com/LinuxHello/linux-hello/issues/580)). Everything the set-up needs comes with the [prototype installer](prototype.md).
+**What works today.** You can set the file up, and Linux Hello then keeps its password. Linux Hello can sign in to a website with a passkey from the file if your policy sends that website to KeePassXC (`provider = "keepassxc"`, see [Policy semantics](architecture/policy-semantics.md)). This is tested in parts, but not yet with a real browser. Linux Hello cannot **make** a passkey in the file yet ([issue 711](https://github.com/LinuxHello/linux-hello/issues/711)): make it in KeePassXC. If the file has several passkeys for one website, Linux Hello signs in only when the website says which one it wants ([issue 708](https://github.com/LinuxHello/linux-hello/issues/708)). Everything the set-up needs comes with the [prototype installer](prototype.md).
 
 ## What the file is
 

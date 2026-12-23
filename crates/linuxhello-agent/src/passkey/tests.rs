@@ -465,7 +465,7 @@ fn the_stricter_of_session_and_website_decides_how_many_methods_a_passkey_needs(
 }
 
 #[test]
-fn a_keepassxc_route_is_refused_without_a_prompt_or_a_key_call() {
+fn a_keepassxc_route_is_never_served_from_the_tpm() {
     let s = setup(
         FakePresence::new(Ok(())),
         FakeKeys {
@@ -1530,4 +1530,382 @@ fn without_a_pin_record_no_self_contained_id_is_recognised_or_made() {
         0,
         "no key is made for nothing"
     );
+}
+
+mod portable {
+    //! Portable passkeys (ADR-0035, #580): the back end with stand-ins, then [`PasskeyFile`] on a
+    //! software TPM with a stand-in for the KeePassXC bridge.
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use linuxhello_kpxc_bridge::client::ClientError as BridgeError;
+    use linuxhello_kpxc_bridge::wire::{Answer, Listed, Named, Operation, Refusal, Request};
+    use linuxhello_tpm_provider::wire::Password;
+
+    use super::*;
+    use crate::methods::pin::enrol::{PasskeyFiles, PinEnrolment};
+    use crate::passkey::portable::{
+        Bridge, PasskeyFile, PortableKeys, PortablePasskeys, Renewal, SignIn, Signed,
+    };
+    use crate::webauthn::{FLAG_BE, FLAG_BS};
+
+    /// Portable passkeys that are listed as told and sign as told, and count their uses.
+    struct FakePortable {
+        listed: Vec<Vec<u8>>,
+        answer: Result<(), NoSignature>,
+        /// The IDs and flags of each signature that was asked for.
+        asked: Mutex<Vec<(Vec<Vec<u8>>, u8)>>,
+    }
+
+    impl PortableKeys for FakePortable {
+        fn listed(&self, _uid: u32, rp: &[u8; 32]) -> Vec<Vec<u8>> {
+            assert_eq!(rp, &rp_id_hash("github.com"));
+            self.listed.clone()
+        }
+
+        fn sign(
+            &self,
+            _uid: u32,
+            _gesture: &Gesture,
+            sign_in: &SignIn<'_>,
+        ) -> Result<Signed, NoSignature> {
+            let asked = (sign_in.ids.to_vec(), sign_in.flags);
+            self.asked.lock().unwrap().push(asked);
+            self.answer.map(|()| Signed {
+                credential_id: sign_in.ids[0].clone(),
+                auth_data: vec![1; 37],
+                signature: vec![0x30; 70],
+                user_id: b"ada".to_vec(),
+                user_name: "ada@home".into(),
+            })
+        }
+    }
+
+    /// A back end for a website routed to KeePassXC, with these passkeys in the list.
+    fn routed(listed: &[u8], answer: Result<(), NoSignature>) -> (Setup, Arc<FakePortable>) {
+        let portable = Arc::new(FakePortable {
+            listed: listed.iter().map(|n| vec![*n; 32]).collect(),
+            answer,
+            asked: Mutex::default(),
+        });
+        let mut s = setup(
+            FakePresence::new(Ok(())),
+            FakeKeys::default(),
+            RpProvider::Keepassxc,
+        );
+        let backend = std::mem::replace(
+            &mut s.backend,
+            PasskeyBackend::new(
+                Arc::new(FakeKeys::default()),
+                Arc::new(NoPrompt),
+                Arc::new(|_, _| TPM),
+                Arc::new(Audit::none()),
+            ),
+        );
+        s.backend = backend.with_portable(Arc::clone(&portable) as Arc<dyn PortableKeys>);
+        (s, portable)
+    }
+
+    fn prompts(s: &Setup) -> u32 {
+        *s.presence.asked.lock().unwrap()
+    }
+
+    #[test]
+    fn a_portable_passkey_signs_after_one_gesture_and_is_audited() {
+        for allow in [vec![], vec![vec![9; 32], vec![1; 32]]] {
+            let (s, portable) = routed(&[1], Ok(()));
+            let (status, fields) = run(&s, Command::GetAssertion, &assertion(allow, true));
+            assert_eq!(status, ctap_status::OK);
+            assert_eq!(bytes(&fields, "credential_id"), [1; 32]);
+            assert_eq!(bytes(&fields, "user_id"), b"ada");
+            assert!(fields.contains_key("user_name"));
+            assert_eq!(prompts(&s), 1);
+            // Only what the list knows is looked for in the file.
+            let asked = portable.asked.lock().unwrap();
+            assert_eq!(*asked, [(vec![vec![1; 32]], FLAG_UP | FLAG_UV)]);
+            assert!(!locked_out(&s), "a right PIN");
+            let kept = s.kept.0.lock().unwrap();
+            assert_eq!(kept.len(), 1);
+            assert!(kept[0].contains(&("LH_PROVIDER", "keepassxc".to_string())));
+            assert!(s.keys.signs_tried.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn without_verification_the_flag_and_the_name_are_left_out() {
+        let (s, portable) = routed(&[1], Ok(()));
+        let (_, fields) = run(&s, Command::GetAssertion, &assertion(vec![], false));
+        assert_eq!(portable.asked.lock().unwrap()[0].1, FLAG_UP);
+        assert!(fields.contains_key("user_id") && !fields.contains_key("user_name"));
+    }
+
+    /// P-88: see `docs/security/properties.md`.
+    #[test]
+    fn the_passkey_file_is_never_opened_for_a_silent_probe() {
+        let (s, portable) = routed(&[1], Ok(()));
+        let (status, fields) = run(&s, Command::GetAssertion, &probe(vec![vec![1; 32]]));
+        assert_eq!(status, ctap_status::OK);
+        assert_eq!(bytes(&fields, "signature"), NEVER_VERIFIES);
+        assert_eq!(bytes(&fields, "auth_data")[32], 0);
+        for unknown in [vec![], vec![vec![2; 32]]] {
+            let (status, _) = run(&s, Command::GetAssertion, &probe(unknown));
+            assert_eq!(status, ctap_status::NO_CREDENTIALS);
+        }
+        assert_eq!(prompts(&s), 0);
+        assert!(portable.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_website_with_several_portable_passkeys_is_refused_before_the_prompt() {
+        let (s, portable) = routed(&[1, 2], Ok(()));
+        let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+        assert_eq!(status, ctap_status::NO_CREDENTIALS);
+        assert_eq!(prompts(&s), 0);
+        // A website that names one has chosen the account.
+        let named = assertion(vec![vec![2; 32]], true);
+        let (status, fields) = run(&s, Command::GetAssertion, &named);
+        assert_eq!(status, ctap_status::OK);
+        assert_eq!(bytes(&fields, "credential_id"), [2; 32]);
+        assert_eq!(portable.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nothing_listed_or_two_methods_asked_for_gives_no_prompt() {
+        let (s, _) = routed(&[], Ok(()));
+        let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+        assert_eq!((status, prompts(&s)), (ctap_status::NO_CREDENTIALS, 0));
+
+        let mut s = setup_routed(
+            FakePresence::new(Ok(())),
+            FakeKeys::default(),
+            Route {
+                provider: RpProvider::Keepassxc,
+                methods: 2,
+                remind_second: false,
+            },
+        );
+        let (one, _) = routed(&[1], Ok(()));
+        s.backend.portable = one.backend.portable;
+        let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+        assert_eq!((status, prompts(&s)), (OPERATION_DENIED, 0));
+    }
+
+    #[test]
+    fn every_failure_to_sign_is_a_refusal_and_only_a_wrong_pin_counts() {
+        for (why, expected, counts) in [
+            (NoSignature::NotOpened, OPERATION_DENIED, true),
+            (NoSignature::Gone, ctap_status::NO_CREDENTIALS, false),
+            (
+                NoSignature::Failed { opened: true },
+                OPERATION_DENIED,
+                false,
+            ),
+            (
+                NoSignature::Failed { opened: false },
+                OPERATION_DENIED,
+                false,
+            ),
+        ] {
+            let (s, _) = routed(&[1], Err(why));
+            let (status, fields) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+            assert_eq!(status, expected, "{why:?}");
+            assert!(fields.is_empty());
+            assert_eq!(locked_out(&s), counts, "{why:?}");
+            // Only when nothing else told is the PIN checked on its own.
+            let alone = u32::from(why == NoSignature::Failed { opened: false });
+            assert_eq!(*s.keys.checks.lock().unwrap(), alone, "{why:?}");
+        }
+    }
+
+    /// The password of the passkey file.
+    const PASSWORD: &str = "correct horse";
+
+    /// A stand-in for the bridge, with one passkey for `github.com` in the file.
+    struct FakeBridge {
+        /// The passkey is still in the file.
+        there: AtomicBool,
+        /// The name of each operation that was asked for.
+        asked: Mutex<Vec<&'static str>>,
+    }
+
+    impl Bridge for FakeBridge {
+        fn ask(&self, uid: u32, request: &Request) -> Result<Answer, BridgeError> {
+            assert_eq!(uid, 1000);
+            assert!(request.password.as_str() == PASSWORD);
+            self.asked.lock().unwrap().push(request.operation.name());
+            let there = self.there.load(Ordering::SeqCst);
+            match &request.operation {
+                Operation::List { relying_party } if relying_party == "github.com" && there => {
+                    Ok(Answer::Listed(vec![Listed {
+                        credential_id: vec![1; 32],
+                        user_handle: b"ada".to_vec(),
+                        user_name: "ada@home".into(),
+                        backup_eligible: true,
+                        backup_state: true,
+                    }]))
+                }
+                Operation::List { .. } => Ok(Answer::Listed(vec![])),
+                // "Signs" by saying what it was asked to sign, so that a test can compare.
+                Operation::Sign {
+                    authenticator_data,
+                    client_data_hash,
+                    ..
+                } => Ok(Answer::Signed(
+                    [&authenticator_data[..], client_data_hash].concat(),
+                )),
+                _ => Err(BridgeError::Refused(Refusal::BadRequest)),
+            }
+        }
+    }
+
+    impl PasskeyFiles for FakeBridge {
+        fn set_up(&self, _uid: u32, _password: Zeroizing<String>) -> bool {
+            true
+        }
+
+        fn list(&self, _uid: u32, _password: Zeroizing<String>) -> Option<Vec<Named>> {
+            self.asked.lock().unwrap().push("list-all");
+            let one = Named {
+                relying_party_hash: rp_id_hash("github.com"),
+                credential_id: vec![1; 32],
+            };
+            let there = self.there.load(Ordering::SeqCst);
+            Some(if there { vec![one] } else { vec![] })
+        }
+    }
+
+    impl FakeBridge {
+        /// What was asked since the last call, once the renewal that ends it was asked for.
+        fn asked_until_the_renewal(&self) -> Vec<&'static str> {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                {
+                    let mut asked = self.asked.lock().unwrap();
+                    if asked.last() == Some(&"list-all") {
+                        return std::mem::take(&mut *asked);
+                    }
+                }
+                assert!(Instant::now() < until, "the list was not renewed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// The real [`PasskeyFile`] on a software TPM whose user has set up a file.
+    fn real(soft: &SoftKeys) -> (PasskeyFile, Arc<FakeBridge>) {
+        let bridge = Arc::new(FakeBridge {
+            there: AtomicBool::new(true),
+            asked: Mutex::default(),
+        });
+        let root = soft.dir.path().join("users");
+        let renewal = Arc::new(Renewal::new(
+            Arc::new(PortablePasskeys::new(root, me())),
+            soft.store(),
+            soft.dir.path().join("tpm.sock"),
+            Arc::clone(&bridge) as Arc<dyn PasskeyFiles>,
+        ));
+        let password = Password::new(Zeroizing::new(PASSWORD.as_bytes().to_vec())).unwrap();
+        soft.verifier()
+            .with_portable_passkeys(Arc::clone(&renewal))
+            .seal_file_password(1000, b"1234", password)
+            .unwrap();
+        assert_eq!(bridge.asked_until_the_renewal(), ["list-all"]);
+        let keys = Arc::new(soft.keys());
+        let file = PasskeyFile::new(keys, renewal, Arc::clone(&bridge) as Arc<dyn Bridge>);
+        // The renewal has been asked for; its list is there a moment later.
+        let until = Instant::now() + Duration::from_secs(10);
+        while file.listed(1000, &rp_id_hash("github.com")).is_empty() {
+            assert!(Instant::now() < until, "no list");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (file, bridge)
+    }
+
+    const HASH: [u8; 32] = [3; 32];
+
+    fn sign_in(ids: &[Vec<u8>]) -> SignIn<'_> {
+        SignIn {
+            rp_id: "github.com",
+            ids,
+            flags: FLAG_UP | FLAG_UV,
+            client_data_hash: &HASH,
+        }
+    }
+
+    #[test]
+    fn the_flags_of_a_portable_passkey_say_that_it_can_be_copied() {
+        let Some(soft) = SoftKeys::start(b"1234", false) else {
+            return;
+        };
+        let (file, bridge) = real(&soft);
+        let pin = typed(&soft.lock.0, soft.auth(b"1234"));
+        let ids = [vec![1; 32]];
+        let signed = file.sign(1000, &pin, &sign_in(&ids)).unwrap();
+        assert_eq!(signed.auth_data[..32], rp_id_hash("github.com"));
+        let flags = FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS;
+        assert_eq!(signed.auth_data[32], flags);
+        // What was signed is what the website gets.
+        assert_eq!(signed.signature, [&signed.auth_data[..], &HASH].concat());
+        assert_eq!(
+            bridge.asked_until_the_renewal(),
+            ["list", "sign", "list-all"]
+        );
+    }
+
+    #[test]
+    fn a_wrong_pin_opens_no_file() {
+        let Some(soft) = SoftKeys::start(b"1234", false) else {
+            return;
+        };
+        let (file, bridge) = real(&soft);
+        let wrong = typed(&soft.lock.0, soft.auth(b"9999"));
+        let ids = [vec![1; 32]];
+        let refused = file.sign(1000, &wrong, &sign_in(&ids));
+        assert_eq!(refused, Err(NoSignature::NotOpened));
+        assert!(bridge.asked.lock().unwrap().is_empty());
+        // Nor does a fingerprint without an unlock window.
+        let refused = file.sign(1000, &Gesture::Match, &sign_in(&ids));
+        assert_eq!(refused, Err(NoSignature::NotOpened));
+        assert!(bridge.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fingerprint_opens_the_file_only_in_the_unlock_window() {
+        use crate::unlock::Closer;
+        let Some(soft) = SoftKeys::start(b"1234", true) else {
+            return;
+        };
+        let (file, bridge) = real(&soft);
+        let ids = [vec![1; 32]];
+        soft.verifier().close(1000).unwrap();
+        let closed = file.sign(1000, &Gesture::Match, &sign_in(&ids));
+        assert_eq!(closed, Err(NoSignature::NotOpened));
+        assert!(bridge.asked.lock().unwrap().is_empty());
+        use crate::methods::pin::PinVerifier;
+        assert_eq!(
+            soft.verifier().verify_and_open(1000, b"1234", true),
+            Ok(true)
+        );
+        assert!(file.sign(1000, &Gesture::Match, &sign_in(&ids)).is_ok());
+    }
+
+    #[test]
+    fn a_portable_passkey_that_is_gone_gives_no_credentials_and_leaves_the_list() {
+        let Some(soft) = SoftKeys::start(b"1234", false) else {
+            return;
+        };
+        let (file, bridge) = real(&soft);
+        bridge.there.store(false, Ordering::SeqCst);
+        let pin = typed(&soft.lock.0, soft.auth(b"1234"));
+        let ids = [vec![1; 32]];
+        let gone = file.sign(1000, &pin, &sign_in(&ids));
+        assert_eq!(gone, Err(NoSignature::Gone));
+        assert_eq!(bridge.asked_until_the_renewal(), ["list", "list-all"]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !file.listed(1000, &rp_id_hash("github.com")).is_empty() {
+            assert!(Instant::now() < until, "still listed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

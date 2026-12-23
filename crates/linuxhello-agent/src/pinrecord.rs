@@ -291,7 +291,8 @@ impl PinRecordStore {
     ///
     /// [`RecordError::Untrusted`] when the file exists and cannot be trusted or read.
     pub fn load(&self, uid: u32) -> Result<Option<PinRecord>, RecordError> {
-        let Some((text, meta)) = read_trusted(&self.path(uid), self.owner_uid)? else {
+        let Some((text, meta)) = read_trusted(&self.path(uid), self.owner_uid, MAX_FILE_BYTES)?
+        else {
             return Ok(None);
         };
         let parsed: FileText = toml::from_str(&text).map_err(|_| RecordError::Untrusted)?;
@@ -507,10 +508,11 @@ fn unlock_from(text: &UnlockText) -> Result<UnlockRecord, RecordError> {
 
 /// The text of the file `path` and what the system says about the file, `None` when there is none. The
 /// file has to be a regular one of `owner_uid` that nobody else may read, of at most
-/// [`MAX_FILE_BYTES`].
-fn read_trusted(
+/// `most` bytes.
+pub(crate) fn read_trusted(
     path: &Path,
     owner_uid: u32,
+    most: u64,
 ) -> Result<Option<(String, fs::Metadata)>, RecordError> {
     // Checked on the open file, which is neither a followed link nor a FIFO waited on
     // (R-27, #369).
@@ -520,14 +522,13 @@ fn read_trusted(
         Err(_) => return Err(RecordError::Untrusted),
     };
     let meta = file.metadata().map_err(|_| RecordError::Untrusted)?;
-    let trusted = meta.uid() == owner_uid
-        && meta.permissions().mode() & 0o077 == 0
-        && meta.len() <= MAX_FILE_BYTES;
+    let trusted =
+        meta.uid() == owner_uid && meta.permissions().mode() & 0o077 == 0 && meta.len() <= most;
     if !trusted {
         return Err(RecordError::Untrusted);
     }
     let mut text = String::new();
-    io::Read::read_to_string(&mut io::Read::take(file, MAX_FILE_BYTES + 1), &mut text)
+    io::Read::read_to_string(&mut io::Read::take(file, most + 1), &mut text)
         .map_err(|_| RecordError::Untrusted)?;
     Ok(Some((text, meta)))
 }

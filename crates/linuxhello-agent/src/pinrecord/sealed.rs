@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use linuxhello_tpm_provider::wire::Blobs;
 use serde::{Deserialize, Serialize};
 
-use super::{hex, read_trusted, replace_file, unhex, PinRecordStore, RecordError};
+use super::{hex, read_trusted, replace_file, unhex, PinRecordStore, RecordError, MAX_FILE_BYTES};
 
 /// The version of this file's format.
 const VERSION: u32 = 1;
@@ -49,7 +49,8 @@ impl PinRecordStore {
     ///
     /// [`RecordError::Untrusted`] when the file exists and cannot be trusted or read.
     pub fn load_sealed(&self, uid: u32) -> Result<Option<Blobs>, RecordError> {
-        let Some((text, _)) = read_trusted(&self.sealed_path(uid), self.owner_uid)? else {
+        let Some((text, _)) = read_trusted(&self.sealed_path(uid), self.owner_uid, MAX_FILE_BYTES)?
+        else {
             return Ok(None);
         };
         let parsed: FileText = toml::from_str(&text).map_err(|_| RecordError::Untrusted)?;

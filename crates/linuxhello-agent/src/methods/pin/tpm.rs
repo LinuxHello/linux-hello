@@ -38,6 +38,7 @@ use super::enrol::PinEnrolment;
 use super::{KeyProbe, PinVerifier, VerifyError};
 use crate::agentkey::AgentKey;
 use crate::audit::{Audit, Event, WindowNote};
+use crate::passkey::portable::Renewal;
 use crate::pinkdf::{stretch, KdfError, Params, SALT_BYTES};
 use crate::pinrecord::{
     now_unix, KeyedHistory, PinRecord, PinRecordStore, RecordError, UnlockRecord, MAX_HISTORY,
@@ -75,6 +76,8 @@ pub struct TpmVerifier {
     agent: Option<Arc<AgentKey>>,
     /// Where a window left closed is recorded.
     audit: Option<Arc<Audit>>,
+    /// What renews the list of portable passkeys after a PIN entry; without it there is no list.
+    portable: Option<Arc<Renewal>>,
 }
 
 impl TpmVerifier {
@@ -87,6 +90,7 @@ impl TpmVerifier {
             params: Params::DEFAULT,
             agent: None,
             audit: None,
+            portable: None,
         }
     }
 
@@ -105,6 +109,17 @@ impl TpmVerifier {
     pub fn with_audit(self, audit: Arc<Audit>) -> Self {
         Self {
             audit: Some(audit),
+            ..self
+        }
+    }
+
+    /// The same verifier renewing the list of portable passkeys with `renewal` (ADR-0035, amendment of
+    /// 2026-12-23, point 3): when the passkey file is set up, and after each right PIN at the login or
+    /// lock screen. A reset deletes the list.
+    #[must_use]
+    pub fn with_portable_passkeys(self, renewal: Arc<Renewal>) -> Self {
+        Self {
+            portable: Some(renewal),
             ..self
         }
     }
@@ -440,6 +455,10 @@ impl PinVerifier for TpmVerifier {
             return Ok(false);
         };
         if opens_window {
+            if let Some(portable) = &self.portable {
+                let unlock = record.unlock.as_ref().map(|kept| kept.unlock.clone());
+                portable.start(uid, record.blobs.clone(), unlock, auth.clone());
+            }
             if let Some(unlock) = self.openable(uid, &record).cloned() {
                 // A failed write leaves the window closed, which is safe; the PIN stays right.
                 if !matches!(
@@ -498,10 +517,14 @@ impl PinEnrolment for TpmVerifier {
     /// The sealed password of the passkey file goes first: when that fails, the PIN stays and a second
     /// reset starts from the same place (`a_reset_deletes_the_sealed_password`).
     fn forget(&self, uid: u32) -> Result<(), EnrolError> {
-        self.records
-            .delete_sealed(uid)
-            .and_then(|()| self.records.delete(uid))
-            .map_err(|_| EnrolError::Record)
+        let sealed = || self.records.delete_sealed(uid);
+        match &self.portable {
+            // With its list, so that a renewal that was under way does not write it again.
+            Some(portable) => portable.list.delete_after(uid, sealed),
+            None => sealed(),
+        }
+        .and_then(|()| self.records.delete(uid))
+        .map_err(|_| EnrolError::Record)
     }
 
     fn seal_file_password(
@@ -520,12 +543,16 @@ impl PinEnrolment for TpmVerifier {
         let unlock = record.unlock.map(|kept| kept.unlock);
         let sealed = self
             .client
-            .seal_password(record.blobs, unlock, auth, password)
+            .seal_password(record.blobs.clone(), unlock.clone(), auth.clone(), password)
             .map_err(EnrolError::Tpm)?
             .ok_or(EnrolError::WrongPin)?;
         self.records
             .save_sealed(uid, &sealed)
-            .map_err(|_| EnrolError::Record)
+            .map_err(|_| EnrolError::Record)?;
+        if let Some(portable) = &self.portable {
+            portable.start(uid, record.blobs, unlock, auth);
+        }
+        Ok(())
     }
 }
 

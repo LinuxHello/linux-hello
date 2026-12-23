@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use linuxhello_kpxc_bridge::client::{self, ClientError};
-use linuxhello_kpxc_bridge::wire::{Answer, Operation, Request};
+use linuxhello_kpxc_bridge::wire::{Answer, Named, Operation, Request};
 use zbus::fdo::{self, ConnectionCredentials};
 use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::DynamicType;
@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 
 use super::WindowCheck;
 use crate::methods::pin::enrol::PasskeyFiles;
+use crate::passkey::portable::Bridge;
 use crate::passkey::window::WindowUnit;
 use crate::promptpeer::{is_the_agents_prompt, PromptPeer};
 
@@ -197,6 +198,12 @@ impl SystemdBridge {
     }
 }
 
+impl Bridge for SystemdBridge {
+    fn ask(&self, uid: u32, request: &Request) -> Result<Answer, ClientError> {
+        SystemdBridge::ask(self, uid, request)
+    }
+}
+
 impl PasskeyFiles for SystemdBridge {
     /// Why the bridge refused goes to the journal; it names neither the password nor the file's content.
     fn set_up(&self, uid: u32, password: Zeroizing<String>) -> bool {
@@ -209,6 +216,23 @@ impl PasskeyFiles for SystemdBridge {
             Err(error) => {
                 eprintln!("linuxhello-agent: the passkey file was not set up: {error}");
                 false
+            }
+        }
+    }
+
+    fn list(&self, uid: u32, password: Zeroizing<String>) -> Option<Vec<Named>> {
+        let request = Request {
+            password,
+            operation: Operation::ListAll,
+        };
+        match self.ask(uid, &request) {
+            Ok(Answer::AllListed(passkeys)) => Some(passkeys),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!(
+                    "linuxhello-agent: the list of portable passkeys was not renewed: {error}"
+                );
+                None
             }
         }
     }

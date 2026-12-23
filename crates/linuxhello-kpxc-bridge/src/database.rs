@@ -423,7 +423,15 @@ impl OpenDatabase {
     /// bin. The name must match exactly.
     #[must_use]
     pub fn passkeys(&self, relying_party: &str) -> Vec<Passkey> {
-        usable(&self.database, relying_party)
+        usable(&self.database, Some(relying_party))
+            .map(|(_, passkey)| passkey)
+            .collect()
+    }
+
+    /// Every passkey of the file that this bridge can sign with, whatever its website.
+    #[must_use]
+    pub fn all_passkeys(&self) -> Vec<Passkey> {
+        usable(&self.database, None)
             .map(|(_, passkey)| passkey)
             .collect()
     }
@@ -576,21 +584,23 @@ fn recycled(database: &Database) -> HashSet<EntryId> {
     found
 }
 
-/// The passkeys of one website that can sign, with their entries.
+/// The passkeys that can sign, with their entries: those of `relying_party`, or of every website when it
+/// is `None`.
 fn usable<'a>(
     database: &'a Database,
-    relying_party: &'a str,
+    relying_party: Option<&'a str>,
 ) -> impl Iterator<Item = (EntryId, Passkey)> + 'a {
     let recycled = recycled(database);
     database.iter_all_entries().filter_map(move |entry| {
-        if field(&entry, RELYING_PARTY) != Some(relying_party) || recycled.contains(&entry.id()) {
+        let website = field(&entry, RELYING_PARTY)?;
+        if relying_party.is_some_and(|asked| asked != website) || recycled.contains(&entry.id()) {
             return None;
         }
         signing_key(&entry)?;
         // KeePassXC takes a missing flag as set.
         let flag = |name| field(&entry, name).is_none_or(|value| matches!(value, "1" | "true"));
         let passkey = Passkey {
-            relying_party: relying_party.to_owned(),
+            relying_party: website.to_owned(),
             credential_id: decode(credential_id_text(&entry)?)?,
             user_handle: decode(field(&entry, USER_HANDLE).unwrap_or_default())?,
             user_name: field(&entry, OTHER_USERNAME)
@@ -613,7 +623,7 @@ fn find_entry(
     relying_party: &str,
     credential_id: &[u8],
 ) -> Result<EntryId, Error> {
-    usable(database, relying_party)
+    usable(database, Some(relying_party))
         .find(|(_, passkey)| passkey.credential_id == credential_id)
         .map(|(id, _)| id)
         .ok_or(Error::NoSuchPasskey)

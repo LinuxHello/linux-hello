@@ -42,6 +42,9 @@ const DELETE: u8 = 4;
 /// The operation byte of [`Operation::SetUp`].
 const SET_UP: u8 = 5;
 
+/// The operation byte of [`Operation::ListAll`].
+const LIST_ALL: u8 = 6;
+
 /// The status byte of an answer that carries a result.
 const DONE: u8 = 0;
 
@@ -65,6 +68,9 @@ pub enum Operation {
     /// Make the passkey file with the password, or check that the password opens the one that is
     /// there (ADR-0021, amendment of 2026-12-23, point 4). It has no field of its own.
     SetUp,
+    /// Name every passkey of the file that can sign, for the list the Agent keeps (ADR-0035, amendment
+    /// of 2026-12-23). It has no field of its own.
+    ListAll,
     /// Name the passkeys of a website that can sign.
     List {
         /// The website, such as `example.org`.
@@ -105,6 +111,7 @@ impl Operation {
     pub fn name(&self) -> &'static str {
         match self {
             Self::SetUp => "set-up",
+            Self::ListAll => "list-all",
             Self::List { .. } => "list",
             Self::Create { .. } => "create",
             Self::Sign { .. } => "sign",
@@ -126,6 +133,16 @@ pub struct Listed {
     pub backup_eligible: bool,
     /// The `BS` flag of WebAuthn: the passkey is copied.
     pub backup_state: bool,
+}
+
+/// A passkey as the Agent's list names it: enough to answer "is there one?" and nothing more. It has no
+/// website, no account and no key (`the_whole_list_holds_no_website_no_account_and_no_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The SHA-256 of the website's name.
+    pub relying_party_hash: [u8; 32],
+    /// The number under which the website knows the passkey.
+    pub credential_id: Vec<u8>,
 }
 
 /// Why the bridge did nothing. Each value is its byte on the wire.
@@ -194,6 +211,8 @@ impl fmt::Display for Refusal {
 pub enum Answer {
     /// The passkeys of the website, possibly none.
     Listed(Vec<Listed>),
+    /// Every passkey of the file, possibly none.
+    AllListed(Vec<Named>),
     /// The new passkey is in the file.
     Created {
         /// The number under which the website will ask for it.
@@ -268,6 +287,7 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
     }
     let (operation, fields): (u8, Vec<&[u8]>) = match &request.operation {
         Operation::SetUp => (SET_UP, Vec::new()),
+        Operation::ListAll => (LIST_ALL, Vec::new()),
         Operation::List { relying_party } => (LIST, vec![relying_party.as_bytes()]),
         Operation::Create {
             relying_party,
@@ -319,10 +339,15 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
     if !(1..=MAX_PASSWORD).contains(&password.len()) {
         return None;
     }
-    if operation == SET_UP {
+    let alone = match operation {
+        SET_UP => Some(Operation::SetUp),
+        LIST_ALL => Some(Operation::ListAll),
+        _ => None,
+    };
+    if let Some(operation) = alone {
         return reader.finished(Request {
             password,
-            operation: Operation::SetUp,
+            operation,
         });
     }
     let relying_party = reader.text()?;
@@ -367,6 +392,14 @@ pub fn encode_answer(answer: &Answer) -> Option<Vec<u8>> {
                 let eligible = if passkey.backup_eligible { ELIGIBLE } else { 0 };
                 let state = if passkey.backup_state { BACKED_UP } else { 0 };
                 body.push(eligible | state);
+            }
+        }
+        Answer::AllListed(passkeys) => {
+            body.push(LIST_ALL);
+            body.extend_from_slice(&u16::try_from(passkeys.len()).ok()?.to_be_bytes());
+            for passkey in passkeys {
+                body.extend_from_slice(&passkey.relying_party_hash);
+                put(&mut body, &passkey.credential_id)?;
             }
         }
         Answer::Created {
@@ -417,6 +450,19 @@ pub fn decode_answer(body: &[u8]) -> Option<Answer> {
                 });
             }
             Answer::Listed(passkeys)
+        }
+        LIST_ALL => {
+            let count = reader.number()?;
+            let mut passkeys = Vec::new();
+            for _ in 0..count {
+                let (hash, rest) = reader.0.split_first_chunk()?;
+                reader.0 = rest;
+                passkeys.push(Named {
+                    relying_party_hash: *hash,
+                    credential_id: reader.field()?.to_vec(),
+                });
+            }
+            Answer::AllListed(passkeys)
         }
         CREATE => {
             let credential_id = reader.field()?.to_vec();
