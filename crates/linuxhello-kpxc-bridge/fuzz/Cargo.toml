@@ -1,5 +1,5 @@
 # Fuzz targets for the passkey database of `linuxhello-kpxc-bridge` (P-23, ADR-0035): any bytes as a
-# file, and any names in a passkey that is written and read back. A separate workspace on a pinned
+# file, any names in a passkey that is written and read back, and any bytes as a message on the socket. A separate workspace on a pinned
 # nightly toolchain (rust-toolchain.toml here), because cargo-fuzz needs nightly sanitizer flags.
 # Run with `make fuzz` from the repository root.
 [package]
@@ -34,6 +34,13 @@ bench = false
 [[bin]]
 name = "round_trip"
 path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
 test = false
 doc = false
 bench = false
