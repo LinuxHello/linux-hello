@@ -268,6 +268,9 @@ fn the_prompt_profile_reaches_only_the_compositor_the_bus_and_the_pin_socket() {
             "/run/linuxhello/pin.sock rw",
         ]
     );
+    // Of the settings in /etc it reads only what Qt and Mesa need to draw.
+    let settings: Vec<&String> = allowed.iter().filter(|r| r.starts_with("/etc/")).collect();
+    assert_eq!(settings, ["/etc/X11/cursors/*.theme r", "/etc/drirc r"]);
     // Any program of the person answers on the session bus.
     assert!(denied.contains(&"deny @{run}/user/*/bus rw".to_string()));
     let includes: Vec<&String> = allowed.iter().filter(|r| r.contains("include")).collect();

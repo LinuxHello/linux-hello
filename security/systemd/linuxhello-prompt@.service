@@ -67,5 +67,5 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 # A call outside the filter fails instead of killing the window. The program has run under these
-# settings and its profile in the test VM (Ubuntu 26.04, #648).
+# settings and its profile in the test VMs (Ubuntu 26.04, #648, and 24.04, #664).
 SystemCallErrorNumber=EPERM
