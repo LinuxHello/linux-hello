@@ -766,7 +766,9 @@ version = "0.0.0"
 dependencies = [
  "argon2",
  "async-io",
+ "ciborium",
  "futures-lite",
+ "linuxhello-ctap",
  "linuxhello-dbus",
  "linuxhello-tpm-provider",
  "rustix",
