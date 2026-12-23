@@ -63,10 +63,8 @@
 //! opens it. Before the gesture the Agent knows them from its list alone, so no website can make it open
 //! the file (`the_passkey_file_is_never_opened_for_a_silent_probe`). After the gesture the TPM gives back
 //! the file's password, and the bridge looks in the file and signs ([`portable::PasskeyFile`]). The gesture
-//! counts as for a passkey in the TPM. The list has no account names, so a website that names no passkey
-//! and fits several is answered "no credentials" before the prompt
-//! (`a_website_with_several_portable_passkeys_is_refused_before_the_prompt`; the maintainer decides in
-//! #708 what the window may show).
+//! counts as for a passkey in the TPM. A website that names no passkey and fits several makes the person
+//! pick the account first, by the names in the list (`a_portable_passkey_is_chosen_by_its_account_name`).
 //!
 //! Browsers also send requests that are not a ceremony but a question to the key, a *probe*. None
 //! of them asks the user or uses a key, so one sign-in gives one prompt and one signature
@@ -97,6 +95,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use linuxhello_dbus::{ctap_status, passkey_notice};
+use linuxhello_kpxc_bridge::wire::Named;
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
 use linuxhello_tpm_provider::wire::{Auth, Blobs, MadeCredential, Password, Unlock};
 use zbus::OwnedVariant;
@@ -613,6 +612,16 @@ fn status(status: u8) -> Answer {
     (status, Fields::new())
 }
 
+/// What the person sees of a portable passkey when they pick an account. KeePassXC keeps one name for a
+/// passkey and no display name (ADR-0035, amendment of 2026-12-23).
+fn account_of(passkey: Named) -> Account {
+    Account {
+        name: passkey.user_name,
+        display_name: String::new(),
+        created_at: passkey.created_at,
+    }
+}
+
 /// The answer to a silent probe for the passkey `id`, which is known: no flag, and a signature that
 /// verifies under no key.
 fn known_to_a_probe(id: Vec<u8>, rp_hash: &[u8; 32]) -> Answer {
@@ -791,13 +800,16 @@ impl PasskeyBackend {
             return status(ctap_status::NO_CREDENTIALS);
         };
         // From the list alone: nobody has proved who they are yet.
-        let mut ids = portable.listed(uid, rp_hash);
-        if !request.allow_list.is_empty() {
+        let mut listed = portable.listed(uid, rp_hash);
+        let mut ids: Vec<Vec<u8>> = if request.allow_list.is_empty() {
+            let every = listed.iter();
+            every.map(|named| named.credential_id.clone()).collect()
+        } else {
             let mut allowed = request.allow_list.clone();
-            allowed.retain(|id| ids.contains(id));
+            allowed.retain(|id| listed.iter().any(|named| &named.credential_id == id));
             allowed.truncate(MAX_ALLOW_TRIES);
-            ids = allowed;
-        }
+            allowed
+        };
         let Some(first) = ids.first() else {
             return status(ctap_status::NO_CREDENTIALS);
         };
@@ -809,15 +821,27 @@ impl PasskeyBackend {
                 known_to_a_probe(first.clone(), rp_hash)
             };
         }
-        if request.allow_list.is_empty() && ids.len() > 1 {
-            return status(ctap_status::NO_CREDENTIALS);
-        }
         // A request takes one gesture. It never stands for the two the policy asks for.
         if methods > 1 {
             return status(OPERATION_DENIED);
         }
         waiting();
-        let gesture = match self.presence.ask(uid, &request.rp_id, cancel) {
+        // With several passkeys and no allow list the person picks one first, and it alone goes further.
+        let asked = if request.allow_list.is_empty() && ids.len() > 1 {
+            let accounts: Vec<Account> = listed.drain(..).map(account_of).collect();
+            self.presence
+                .ask_which(uid, &request.rp_id, &accounts, cancel)
+                .and_then(|(gesture, picked)| {
+                    if picked >= ids.len() {
+                        return Err(NoGesture::Refused);
+                    }
+                    ids = vec![ids.swap_remove(picked)];
+                    Ok(gesture)
+                })
+        } else {
+            self.presence.ask(uid, &request.rp_id, cancel)
+        };
+        let gesture = match asked {
             Ok(gesture) => gesture,
             Err(NoGesture::Refused) => return status(OPERATION_DENIED),
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),

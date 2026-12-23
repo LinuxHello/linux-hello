@@ -135,14 +135,18 @@ pub struct Listed {
     pub backup_state: bool,
 }
 
-/// A passkey as the Agent's list names it: enough to answer "is there one?" and nothing more. It has no
-/// website, no account and no key (`the_whole_list_holds_no_website_no_account_and_no_key`).
+/// A passkey as the Agent's list names it: enough to answer "is there one?" and to let the person pick
+/// among several (#708). It has no website and no key (`the_whole_list_holds_no_website_and_no_key`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named {
     /// The SHA-256 of the website's name.
     pub relying_party_hash: [u8; 32],
     /// The number under which the website knows the passkey.
     pub credential_id: Vec<u8>,
+    /// The account name, as the website gave it; may be empty.
+    pub user_name: String,
+    /// When the passkey was made, in seconds since the Unix epoch; 0 when the file does not say.
+    pub created_at: u64,
 }
 
 /// Why the bridge did nothing. Each value is its byte on the wire.
@@ -400,6 +404,8 @@ pub fn encode_answer(answer: &Answer) -> Option<Vec<u8>> {
             for passkey in passkeys {
                 body.extend_from_slice(&passkey.relying_party_hash);
                 put(&mut body, &passkey.credential_id)?;
+                put(&mut body, passkey.user_name.as_bytes())?;
+                body.extend_from_slice(&passkey.created_at.to_be_bytes());
             }
         }
         Answer::Created {
@@ -457,9 +463,15 @@ pub fn decode_answer(body: &[u8]) -> Option<Answer> {
             for _ in 0..count {
                 let (hash, rest) = reader.0.split_first_chunk()?;
                 reader.0 = rest;
+                let credential_id = reader.field()?.to_vec();
+                let user_name = reader.text()?;
+                let (created_at, rest) = reader.0.split_first_chunk()?;
+                reader.0 = rest;
                 passkeys.push(Named {
                     relying_party_hash: *hash,
-                    credential_id: reader.field()?.to_vec(),
+                    credential_id,
+                    user_name,
+                    created_at: u64::from_be_bytes(*created_at),
                 });
             }
             Answer::AllListed(passkeys)

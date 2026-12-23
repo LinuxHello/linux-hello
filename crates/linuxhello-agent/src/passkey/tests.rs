@@ -1550,16 +1550,19 @@ mod portable {
     };
     use crate::webauthn::{FLAG_BE, FLAG_BS};
 
+    /// The passkey a person picks here among several: the second of the list.
+    const PICKED: u8 = 2;
+
     /// Portable passkeys that are listed as told and sign as told, and count their uses.
     struct FakePortable {
-        listed: Vec<Vec<u8>>,
+        listed: Vec<Named>,
         answer: Result<(), NoSignature>,
         /// The IDs and flags of each signature that was asked for.
         asked: Mutex<Vec<(Vec<Vec<u8>>, u8)>>,
     }
 
     impl PortableKeys for FakePortable {
-        fn listed(&self, _uid: u32, rp: &[u8; 32]) -> Vec<Vec<u8>> {
+        fn listed(&self, _uid: u32, rp: &[u8; 32]) -> Vec<Named> {
             assert_eq!(rp, &rp_id_hash("github.com"));
             self.listed.clone()
         }
@@ -1582,18 +1585,28 @@ mod portable {
         }
     }
 
+    /// The passkey `n` of `github.com` as the list names it.
+    fn named(n: u8) -> Named {
+        Named {
+            relying_party_hash: rp_id_hash("github.com"),
+            credential_id: vec![n; 32],
+            user_name: format!("ada{n}"),
+            created_at: 100 - u64::from(n),
+        }
+    }
+
     /// A back end for a website routed to KeePassXC, with these passkeys in the list.
     fn routed(listed: &[u8], answer: Result<(), NoSignature>) -> (Setup, Arc<FakePortable>) {
         let portable = Arc::new(FakePortable {
-            listed: listed.iter().map(|n| vec![*n; 32]).collect(),
+            listed: listed.iter().map(|n| named(*n)).collect(),
             answer,
             asked: Mutex::default(),
         });
-        let mut s = setup(
-            FakePresence::new(Ok(())),
-            FakeKeys::default(),
-            RpProvider::Keepassxc,
-        );
+        let presence = FakePresence {
+            picks: 1,
+            ..FakePresence::new(Ok(()))
+        };
+        let mut s = setup(presence, FakeKeys::default(), RpProvider::Keepassxc);
         let backend = std::mem::replace(
             &mut s.backend,
             PasskeyBackend::new(
@@ -1656,17 +1669,35 @@ mod portable {
         assert!(portable.asked.lock().unwrap().is_empty());
     }
 
+    /// P-86 and P-89: see `docs/security/properties.md`.
     #[test]
-    fn a_website_with_several_portable_passkeys_is_refused_before_the_prompt() {
+    fn a_portable_passkey_is_chosen_by_its_account_name() {
+        let (s, portable) = routed(&[1, 2, 3], Ok(()));
+        let (status, fields) = run(&s, Command::GetAssertion, &assertion(vec![], true));
+        assert_eq!(status, ctap_status::OK);
+        let offered: Vec<_> = {
+            let offered = s.presence.offered.lock().unwrap();
+            let seen = offered.iter();
+            seen.map(|a| (a.name.clone(), a.display_name.clone(), a.created_at))
+                .collect()
+        };
+        let account = |n: u8| (format!("ada{n}"), String::new(), 100 - u64::from(n));
+        assert_eq!(offered, [account(1), account(2), account(3)]);
+        // Only the picked one goes further.
+        assert_eq!(bytes(&fields, "credential_id"), [PICKED; 32]);
+        let asked = portable.asked.lock().unwrap();
+        assert_eq!(*asked, [(vec![vec![PICKED; 32]], FLAG_UP | FLAG_UV)]);
+        assert_eq!(prompts(&s), 1);
+    }
+
+    #[test]
+    fn a_website_that_names_one_of_several_portable_passkeys_asks_for_no_choice() {
         let (s, portable) = routed(&[1, 2], Ok(()));
-        let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
-        assert_eq!(status, ctap_status::NO_CREDENTIALS);
-        assert_eq!(prompts(&s), 0);
-        // A website that names one has chosen the account.
         let named = assertion(vec![vec![2; 32]], true);
         let (status, fields) = run(&s, Command::GetAssertion, &named);
         assert_eq!(status, ctap_status::OK);
         assert_eq!(bytes(&fields, "credential_id"), [2; 32]);
+        assert!(s.presence.offered.lock().unwrap().is_empty());
         assert_eq!(portable.asked.lock().unwrap().len(), 1);
     }
 
@@ -1766,10 +1797,7 @@ mod portable {
 
         fn list(&self, _uid: u32, _password: Zeroizing<String>) -> Option<Vec<Named>> {
             self.asked.lock().unwrap().push("list-all");
-            let one = Named {
-                relying_party_hash: rp_id_hash("github.com"),
-                credential_id: vec![1; 32],
-            };
+            let one = named(1);
             let there = self.there.load(Ordering::SeqCst);
             Some(if there { vec![one] } else { vec![] })
         }

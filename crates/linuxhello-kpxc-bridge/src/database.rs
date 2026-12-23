@@ -158,6 +158,9 @@ pub struct Passkey {
     pub backup_eligible: bool,
     /// The `BS` flag of WebAuthn: the passkey is copied.
     pub backup_state: bool,
+    /// When the passkey was made, in seconds since the Unix epoch; 0 when the file does not say, or says
+    /// a time before it.
+    pub created_at: u64,
 }
 
 /// What a website asks for when a passkey is created.
@@ -609,9 +612,28 @@ fn usable<'a>(
                 .to_owned(),
             backup_eligible: flag(BACKUP_ELIGIBLE),
             backup_state: flag(BACKUP_STATE),
+            created_at: entry.times.creation.map_or(0, |at| {
+                unix_seconds(
+                    [at.year().into(), at.month().into(), at.day().into()],
+                    [at.hour().into(), at.minute().into(), at.second().into()],
+                )
+            }),
         };
         Some((entry.id(), passkey))
     })
+}
+
+/// The seconds from the Unix epoch to a date (year, month, day) and time (hour, minute, second) in UTC,
+/// which is what the file holds; 0 for one before the epoch.
+fn unix_seconds([year, month, day]: [i64; 3], [hour, minute, second]: [i64; 3]) -> u64 {
+    // Years that begin in March, so that a leap day is the last day of its year. 719468 days lie between
+    // 1 March of the year 0 and the epoch.
+    let year = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days =
+        365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400) + day_of_year
+            - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).unwrap_or(0)
 }
 
 /// The entry of one passkey of one website.

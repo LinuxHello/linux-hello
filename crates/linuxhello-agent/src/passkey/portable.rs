@@ -6,7 +6,8 @@
 //! renews the list when the file can be opened anyway, because the person has just typed their PIN.
 //!
 //! The list, `portable-passkeys.toml` next to the PIN record, holds for each passkey the SHA-256 of the
-//! website's name and the credential ID. It has no key and no name (`the_list_holds_no_key_and_no_name`).
+//! website's name and the credential ID, and the account name and the date, so that the person can pick
+//! among several (#708). It has no key and no website name (`the_list_holds_no_key_and_no_website_name`).
 //! It never decides that a signature is made. One that is damaged offers no portable passkey until it is
 //! renewed (`a_damaged_list_offers_no_portable_passkey`); the file is never opened in its place.
 //!
@@ -39,22 +40,38 @@ use crate::methods::pin::enrol::PasskeyFiles;
 use crate::pinrecord::{hex, read_trusted, replace_file, unhex, PinRecordStore, RecordError};
 use crate::webauthn::{assertion_auth_data, rp_id_hash, FLAG_BE, FLAG_BS};
 
-/// The version of the list's format.
-const VERSION: u32 = 1;
+/// The version of the list's format. Version 1 had no account names; it is refused like any list that
+/// cannot be trusted, and the next renewal replaces it.
+const VERSION: u32 = 2;
 /// The name of the list in the user's directory.
 const FILE_NAME: &str = "portable-passkeys.toml";
-/// The largest list that is read: what the bridge can answer, with two digits for each byte and the
-/// punctuation around them.
-const MAX_FILE_BYTES: u64 = 4 * MAX_ANSWER as u64;
+/// The largest list that is read: what the bridge can answer, with two digits or, in a name, an escape of
+/// six characters for each byte, and the words around them (`the_largest_list_of_the_bridge_fits`).
+const MAX_FILE_BYTES: u64 = 8 * MAX_ANSWER as u64;
 
-/// The list as TOML: for each passkey the hash of its website and its credential ID, in hexadecimal.
+/// The list as TOML.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileText {
     /// The version of the format.
     version: u32,
-    /// The passkeys, each as hash and credential ID.
-    passkeys: Vec<(String, String)>,
+    /// The passkeys.
+    #[serde(default)]
+    passkey: Vec<PasskeyText>,
+}
+
+/// One passkey of the list as TOML.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyText {
+    /// The hash of the website's name, in hexadecimal.
+    website: String,
+    /// The credential ID, in hexadecimal.
+    id: String,
+    /// The account name.
+    name: String,
+    /// When the passkey was made, in seconds since the Unix epoch.
+    created_at: u64,
 }
 
 /// The lists of the portable passkeys, one file per person.
@@ -98,12 +115,14 @@ impl PortablePasskeys {
             return Err(RecordError::Untrusted);
         }
         parsed
-            .passkeys
-            .iter()
-            .map(|(hash, id)| {
+            .passkey
+            .into_iter()
+            .map(|passkey| {
                 Some(Named {
-                    relying_party_hash: unhex(hash)?.try_into().ok()?,
-                    credential_id: unhex(id).filter(|id| !id.is_empty())?,
+                    relying_party_hash: unhex(&passkey.website)?.try_into().ok()?,
+                    credential_id: unhex(&passkey.id).filter(|id| !id.is_empty())?,
+                    user_name: passkey.name,
+                    created_at: passkey.created_at,
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -124,9 +143,15 @@ impl PortablePasskeys {
     ) -> io::Result<()> {
         let text = toml::to_string(&FileText {
             version: VERSION,
-            passkeys: passkeys
+            passkey: passkeys
                 .iter()
-                .map(|named| (hex(&named.relying_party_hash), hex(&named.credential_id)))
+                .map(|named| PasskeyText {
+                    website: hex(&named.relying_party_hash),
+                    id: hex(&named.credential_id),
+                    name: named.user_name.clone(),
+                    // TOML has no larger number.
+                    created_at: named.created_at.min(i64::MAX.unsigned_abs()),
+                })
                 .collect(),
         })
         .map_err(io::Error::other)?;
@@ -299,9 +324,9 @@ pub enum NoSignature {
 
 /// The portable passkeys of the Agent's users.
 pub trait PortableKeys: Send + Sync {
-    /// The credential IDs of `uid` for a website, from the list alone: the file is not opened. None when
-    /// the list cannot be trusted.
-    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Vec<u8>>;
+    /// The passkeys of `uid` for a website, the newest first, from the list alone: the file is not opened.
+    /// None when the list cannot be trusted.
+    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Named>;
 
     /// Signs `sign_in` with the first of its passkeys that is in the file, opened with `gesture`.
     ///
@@ -338,13 +363,11 @@ impl PasskeyFile {
 }
 
 impl PortableKeys for PasskeyFile {
-    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Vec<u8>> {
-        let passkeys = self.renewal.list.load(uid).unwrap_or_default();
+    fn listed(&self, uid: u32, rp_id_hash: &[u8; 32]) -> Vec<Named> {
+        let mut passkeys = self.renewal.list.load(uid).unwrap_or_default();
+        passkeys.retain(|named| &named.relying_party_hash == rp_id_hash);
+        passkeys.sort_by_key(|named| std::cmp::Reverse(named.created_at));
         passkeys
-            .into_iter()
-            .filter(|named| &named.relying_party_hash == rp_id_hash)
-            .map(|named| named.credential_id)
-            .collect()
     }
 
     /// The bridge is asked twice: which of the passkeys are there, with the flags the website expects,

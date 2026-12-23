@@ -19,7 +19,7 @@ use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::{PinRecordStore, RecordError};
 use linuxhello_agent::pinsocket::PinTarget;
-use linuxhello_kpxc_bridge::wire::Named;
+use linuxhello_kpxc_bridge::wire::{encode_answer, Answer, Named, MAX_ANSWER};
 use linuxhello_tpm_provider::client::TpmClient;
 use linuxhello_tpm_provider::server::Server;
 use linuxhello_tpm_provider::testing::SoftTpm;
@@ -1300,6 +1300,8 @@ fn named(website: u8, id: u8) -> Named {
     Named {
         relying_party_hash: [website; 32],
         credential_id: vec![id; 32],
+        user_name: format!("ada{id}"),
+        created_at: 1_700_000_000,
     }
 }
 
@@ -1422,11 +1424,13 @@ fn a_damaged_list_offers_no_portable_passkey() {
     let hash = "01".repeat(32);
     for bad in [
         String::new(),
-        good.replace("version = 1", "version = 2"),
+        good.replace("version = 2", "version = 1"),
         good.replacen(&hash, &hash[2..], 1),
         good.replacen(&hash, "", 2),
         format!("more = 1\n{good}"),
-        good[..good.len() - 4].to_string(),
+        good.replacen("created_at", "made", 1),
+        good.replacen("name = \"ada1\"\n", "", 1),
+        good[..good.len() - 14].to_string(),
     ] {
         std::fs::write(&path, bad).unwrap();
         assert_eq!(list.load(1000), Err(RecordError::Untrusted));
@@ -1438,16 +1442,22 @@ fn a_damaged_list_offers_no_portable_passkey() {
 
 /// P-88: see `docs/security/properties.md`.
 #[test]
-fn the_list_holds_no_key_and_no_name() {
+fn the_list_holds_no_key_and_no_website_name() {
     let directory = private_tempdir();
     let list = PortablePasskeys::new(directory.path(), me());
     list.replace(1000, &[named(1, 1)], || true).unwrap();
     let mode = std::fs::metadata(list.path(1000)).unwrap().permissions();
     assert_eq!(mode.mode() & 0o777, 0o600);
-    // A version and, for each passkey, two texts of digits: the hash and the ID.
+    // A version and, for each passkey, the hash of the website, the ID, the account name and the date.
     let text = std::fs::read_to_string(list.path(1000)).unwrap();
-    let digits = format!("[\"{0}\", \"{0}\"]", "01".repeat(32));
-    assert_eq!(text, format!("version = 1\npasskeys = [{digits}]\n"));
+    let digits = "01".repeat(32);
+    assert_eq!(
+        text,
+        format!(
+            "version = 2\n\n[[passkey]]\nwebsite = \"{digits}\"\nid = \"{digits}\"\n\
+             name = \"ada1\"\ncreated_at = 1700000000\n"
+        )
+    );
 }
 
 /// The largest list that the bridge can send is one the Agent can read again.
@@ -1455,12 +1465,19 @@ fn the_list_holds_no_key_and_no_name() {
 fn the_largest_list_of_the_bridge_fits() {
     let directory = private_tempdir();
     let list = PortablePasskeys::new(directory.path(), me());
-    // An ID of one byte takes the most punctuation for each byte of the bridge's answer.
-    let one = Named {
+    // Many passkeys with short parts take the most words around them, and a name of control characters
+    // the most escapes.
+    let one = |name: String| Named {
         relying_party_hash: [1; 32],
         credential_id: vec![1],
+        user_name: name,
+        created_at: u64::MAX,
     };
-    let most = vec![one; linuxhello_kpxc_bridge::wire::MAX_ANSWER / 35];
-    list.replace(1000, &most, || true).unwrap();
-    assert_eq!(list.load(1000).unwrap().len(), most.len());
+    let short = vec![one(String::new()); MAX_ANSWER / 45];
+    let long = vec![one("\u{1}".repeat(MAX_ANSWER - 49))];
+    for most in [short, long] {
+        assert!(encode_answer(&Answer::AllListed(most.clone())).is_some());
+        list.replace(1000, &most, || true).unwrap();
+        assert_eq!(list.load(1000).unwrap().len(), most.len());
+    }
 }
