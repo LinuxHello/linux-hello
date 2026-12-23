@@ -1,5 +1,5 @@
-//! `SetPin` and `ChangePin` on a real private bus and a real PIN socket, with an in-memory stand-in
-//! for the TPM: the calls, `ExpectPin`, the PINs on the socket and the `Result` signal.
+//! `SetPin`, `ChangePin` and `SetPasskeyFile` on a real private bus and a real PIN socket, with an in-memory stand-in
+//! for the TPM and one for the KeePassXC bridge: the calls, `ExpectPin`, the PINs on the socket and the `Result` signal.
 
 mod common;
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::{call, connect, is_error, my_uid, next_within, pid, run, signals, Daemon};
 use linuxhello_agent::audit::{Audit, AuditSink, Event};
 use linuxhello_agent::bus::{serve_with_extras, Extras, PinChange};
-use linuxhello_agent::methods::pin::enrol::PinEnrolment;
+use linuxhello_agent::methods::pin::enrol::{PasskeyFiles, PinEnrolment};
 use linuxhello_agent::methods::pin::tpm::EnrolError;
 use linuxhello_agent::methods::pin::{PinInbox, PinVerifier, VerifyError};
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
@@ -21,11 +21,27 @@ use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinsocket::{PinSocket, REPLY_ACCEPTED};
 use linuxhello_agent::policy::user_store::UserPolicyStore;
 use linuxhello_agent::state::Config;
+use linuxhello_tpm_provider::wire::Password;
 use zbus::connection::Builder;
+use zeroize::Zeroizing;
 
-/// A stand-in that keeps one PIN per user in memory.
+/// A stand-in that keeps one PIN per user in memory, and the passwords it was given to seal.
 #[derive(Default)]
-struct Memory(Mutex<HashMap<u32, Vec<u8>>>);
+struct Memory(Mutex<HashMap<u32, Vec<u8>>>, Mutex<HashMap<u32, Vec<u8>>>);
+
+/// A stand-in for the bridge: the password of the one passkey file, if there is one, and how often it
+/// was asked.
+#[derive(Default)]
+struct OneFile(Mutex<(Option<String>, u32)>);
+
+impl PasskeyFiles for OneFile {
+    fn set_up(&self, uid: u32, password: Zeroizing<String>) -> bool {
+        assert_eq!(uid, my_uid());
+        let mut file = self.0.lock().unwrap();
+        file.1 += 1;
+        *file.0.get_or_insert_with(|| password.to_string()) == *password
+    }
+}
 
 impl PinEnrolment for Memory {
     fn has_pin(&self, uid: u32) -> bool {
@@ -47,6 +63,20 @@ impl PinEnrolment for Memory {
             Some(_) => Err(EnrolError::WrongPin),
             None => Err(EnrolError::NotEnrolled),
         }
+    }
+
+    fn seal_file_password(
+        &self,
+        uid: u32,
+        pin: &[u8],
+        password: Password,
+    ) -> Result<(), EnrolError> {
+        if self.0.lock().unwrap().get(&uid).map(Vec::as_slice) != Some(pin) {
+            return Err(EnrolError::WrongPin);
+        }
+        let sealed = password.as_bytes().to_vec();
+        self.1.lock().unwrap().insert(uid, sealed);
+        Ok(())
     }
 }
 
@@ -91,6 +121,7 @@ struct World {
     _service: zbus::Connection,
     socket: std::path::PathBuf,
     memory: Arc<Memory>,
+    file: Arc<OneFile>,
     audit: Recorder,
     id: String,
     _dir: tempfile::TempDir,
@@ -115,6 +146,7 @@ async fn world() -> World {
         },
     ));
     let memory = Arc::new(Memory::default());
+    let file = Arc::new(OneFile::default());
     let audit = Recorder::default();
     let service = serve_with_extras(
         Builder::address(daemon.address.as_str()),
@@ -129,6 +161,7 @@ async fn world() -> World {
                 enrolment: Arc::clone(&memory) as Arc<dyn PinEnrolment>,
             }),
             pin_verifier: Some(Arc::clone(&memory) as Arc<dyn PinVerifier>),
+            passkey_files: Some(Arc::clone(&file) as Arc<dyn PasskeyFiles>),
             ..Extras::default()
         },
     )
@@ -139,6 +172,7 @@ async fn world() -> World {
         _service: service,
         socket: socket_path,
         memory,
+        file,
         audit,
         id: pid("p1"),
         _dir: dir,
@@ -611,5 +645,196 @@ fn a_policy_change_is_audited_as_a_policy_change() {
             .collect();
         assert!(words.iter().any(|w| w == "policy_change"), "{words:?}");
         assert!(!words.iter().any(|w| w == "pin_change"), "{words:?}");
+    });
+}
+
+/// The PIN and the file's password in the tests below.
+const PIN: &[u8] = b"123456";
+const FILE_PASSWORD: &str = "correct horse battery";
+
+/// Runs `SetPasskeyFile` with `secrets`, each announced and sent on the socket in this order.
+async fn set_up_file(client: &zbus::Connection, world: &World, secrets: &[&[u8]]) -> [String; 2] {
+    let mut heard = signals(client, "Result").await;
+    call(client, "SetPasskeyFile", &(world.id.as_str(),))
+        .await
+        .expect("the set-up starts");
+    for secret in secrets {
+        announce_and_send(client, world, secret).await;
+    }
+    let (result, reason, _) = result_of(&mut heard).await;
+    [result, reason]
+}
+
+impl World {
+    /// The password that was sealed for the caller.
+    fn sealed(&self) -> Option<Vec<u8>> {
+        self.memory.1.lock().unwrap().get(&my_uid()).cloned()
+    }
+
+    /// How often the bridge was asked.
+    fn asked(&self) -> u32 {
+        self.file.0.lock().unwrap().1
+    }
+}
+
+/// P-87: see `docs/security/properties.md`.
+#[test]
+fn set_passkey_file_needs_the_pin_first() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        open(&client, &world).await;
+        let without_pin = call(&client, "SetPasskeyFile", &(world.id.as_str(),)).await;
+        assert!(
+            is_error(&without_pin, "io.github.LinuxHello.Error.InvalidArgument"),
+            "{without_pin:?}"
+        );
+        world.memory.set(my_uid(), PIN).unwrap();
+        // The password alone is taken for the PIN: a wrong one, which counts.
+        let wrong = set_up_file(&client, &world, &[FILE_PASSWORD.as_bytes()]).await;
+        assert_eq!(wrong, ["failure", "not-recognised"]);
+        assert_eq!((world.asked(), world.sealed()), (0, None));
+        // The world's limit is two wrong PINs, in the same counter as a sign-in.
+        let locked = set_up_file(&client, &world, &[b"000000"]).await;
+        assert_eq!(locked[0], "locked-out");
+        assert_eq!((world.asked(), world.sealed()), (0, None));
+    });
+}
+
+#[test]
+fn the_pin_and_then_the_password_set_up_the_file() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        open(&client, &world).await;
+        world.memory.set(my_uid(), PIN).unwrap();
+        // As it was typed: a PIN would lose the wide digits to normalisation.
+        let password = "１２ \u{e9}e\u{301} ";
+        let done = set_up_file(&client, &world, &[PIN, password.as_bytes()]).await;
+        assert_eq!(done, ["success", ""]);
+        assert_eq!(world.sealed().as_deref(), Some(password.as_bytes()));
+        let file = world.file.0.lock().unwrap().0.clone();
+        assert_eq!(file.as_deref(), Some(password));
+    });
+}
+
+/// P-87: see `docs/security/properties.md`.
+#[test]
+fn a_password_that_does_not_open_the_file_is_not_kept() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        open(&client, &world).await;
+        world.memory.set(my_uid(), PIN).unwrap();
+        let done = set_up_file(&client, &world, &[PIN, FILE_PASSWORD.as_bytes()]).await;
+        assert_eq!(done, ["success", ""]);
+        // More often than the limit of wrong PINs: a wrong password counts nothing.
+        for _ in 0..3 {
+            let wrong = set_up_file(&client, &world, &[PIN, b"another"]).await;
+            assert_eq!(wrong, ["failure", ""]);
+            assert_eq!(world.sealed().as_deref(), Some(FILE_PASSWORD.as_bytes()));
+        }
+        let again = set_up_file(&client, &world, &[PIN, FILE_PASSWORD.as_bytes()]).await;
+        assert_eq!(again, ["success", ""]);
+    });
+}
+
+#[test]
+fn a_password_that_is_too_long_or_not_text_is_refused() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        open(&client, &world).await;
+        world.memory.set(my_uid(), PIN).unwrap();
+        for bad in [&[b'a'; 129][..], &[0xff, 0xfe]] {
+            let refused = set_up_file(&client, &world, &[PIN, bad]).await;
+            assert_eq!(refused, ["failure", ""]);
+        }
+        assert_eq!((world.asked(), world.sealed()), (0, None));
+        let longest = [b'a'; 128];
+        let done = set_up_file(&client, &world, &[PIN, &longest]).await;
+        assert_eq!(done, ["success", ""]);
+    });
+}
+
+/// P-31 for the file's password: a monitor sees every message on the bus, and no secret in any.
+#[test]
+fn the_file_password_is_never_a_dbus_message_body() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        open(&client, &world).await;
+        world.memory.set(my_uid(), PIN).unwrap();
+        let monitor = connect(&world.daemon).await;
+        let mut seen = zbus::MessageStream::from(&monitor);
+        monitor
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus.Monitoring"),
+                "BecomeMonitor",
+                &(Vec::<String>::new(), 0_u32),
+            )
+            .await
+            .expect("a monitor");
+        let done = set_up_file(&client, &world, &[PIN, FILE_PASSWORD.as_bytes()]).await;
+        assert_eq!(done, ["success", ""]);
+        let (mut calls, mut results) = (0, 0);
+        while let Some(message) = next_within(&mut seen, 500).await {
+            let bytes = message.data().bytes().to_vec();
+            for secret in [PIN, FILE_PASSWORD.as_bytes()] {
+                assert!(!bytes.windows(secret.len()).any(|part| part == secret));
+            }
+            let header = message.header();
+            let member = header.member().map(|m| m.as_str().to_owned());
+            calls += u32::from(member.as_deref() == Some("SetPasskeyFile"));
+            results += u32::from(member.as_deref() == Some("Result"));
+        }
+        // Or the test would pass on nothing.
+        assert!(
+            calls >= 1 && results >= 1,
+            "{calls} calls, {results} results"
+        );
+    });
+}
+
+#[test]
+fn only_the_opener_of_the_prompt_sets_up_the_passkey_file() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        world.memory.set(my_uid(), PIN).unwrap();
+        // Another program of the same person did not open this prompt.
+        open(&client, &world).await;
+        let other = connect(&world.daemon).await;
+        let denied = call(&other, "SetPasskeyFile", &(world.id.as_str(),)).await;
+        assert!(
+            is_error(&denied, "io.github.LinuxHello.Error.Denied"),
+            "{denied:?}"
+        );
+        assert_eq!(world.asked(), 0);
+    });
+}
+
+#[test]
+fn set_passkey_file_is_listed_in_capabilities_and_audited_by_its_own_name() {
+    run(async {
+        let world = world().await;
+        let client = connect(&world.daemon).await;
+        let reply = call(&client, "GetCapabilities", &()).await.unwrap();
+        let listed: (u32, Vec<String>) = reply.body().deserialize().unwrap();
+        assert!(listed.1.iter().any(|m| m == "SetPasskeyFile"));
+        world.memory.set(my_uid(), PIN).unwrap();
+        open(&client, &world).await;
+        set_up_file(&client, &world, &[PIN, FILE_PASSWORD.as_bytes()]).await;
+        async_io::Timer::after(Duration::from_millis(200)).await;
+        let audit = world.audit.0.lock().unwrap();
+        let words: Vec<String> = audit
+            .iter()
+            .flat_map(Event::fields)
+            .map(|(_, value)| value)
+            .collect();
+        assert!(words.iter().any(|w| w == "passkey_file"), "{words:?}");
+        assert!(!words.iter().any(|w| w.contains(FILE_PASSWORD)));
     });
 }

@@ -44,7 +44,9 @@ use crate::audit::{Action, Audit, Event};
 use crate::credindex::CredentialIndex;
 use crate::methods::face::FaceHelper;
 use crate::methods::fingerprint::{Fprintd, FINGERS};
-use crate::methods::pin::enrol::{run_change, run_check, run_set, CheckJob, Job, PinEnrolment};
+use crate::methods::pin::enrol::{
+    run_change, run_check, run_set, run_set_passkey_file, CheckJob, Job, PasskeyFiles, PinEnrolment,
+};
 use crate::methods::pin::{KeyProbe, PinInbox, PinVerifier};
 use crate::orchestrator::{Method, Orchestrator, Reporter};
 use crate::passkey::window::{pin_target, Desk, Waiting};
@@ -128,6 +130,8 @@ pub struct AgentService {
     /// What checks the caller's PIN before `SetUserPolicy` stores a layer; without it
     /// `SetUserPolicy` is `Unavailable`.
     pin_verifier: Option<Arc<dyn PinVerifier>>,
+    /// What makes and opens a person's passkey file; without it `SetPasskeyFile` is `Unavailable`.
+    passkey_files: Option<Arc<dyn PasskeyFiles>>,
     /// Makes the methods that an authentication runs, for the user being authenticated.
     methods: MethodFactory,
     /// How long an authentication may take before it fails with `timeout`.
@@ -218,6 +222,7 @@ impl AgentService {
             pin_change: None,
             lock: None,
             pin_verifier: None,
+            passkey_files: None,
             methods: Arc::new(|_, _, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
@@ -434,6 +439,7 @@ impl AgentService {
             pin_change: None,
             lock: None,
             pin_verifier: None,
+            passkey_files: None,
             methods: Arc::new(|_, _, _| Vec::new()),
             auth_deadline: AUTH_DEADLINE,
             updates: None,
@@ -646,6 +652,8 @@ pub struct Extras {
     pub pin_change: Option<PinChange>,
     /// What says whether a user's PIN key is still in the TPM, for `GetStatus` (`tpm-cleared`).
     pub key_probe: Option<Arc<dyn KeyProbe>>,
+    /// What makes and opens a person's passkey file; without it `SetPasskeyFile` is `Unavailable`.
+    pub passkey_files: Option<Arc<dyn PasskeyFiles>>,
     /// Makes the methods an authentication runs; none by default.
     pub methods: Option<MethodFactory>,
     /// The uid of the account `linuxhello-ctap`; without it every `Ctap*` call is `Denied`.
@@ -713,6 +721,7 @@ pub async fn serve_with_extras(
     service.credential_index = extras.credential_index;
     service.session_probe = extras.session_probe;
     service.pin_verifier = extras.pin_verifier;
+    service.passkey_files = extras.passkey_files;
     service.ctap_account = extras.ctap_account;
     service.key_holders = extras.key_holders;
     service.prompt_window = extras.prompt_window;
@@ -1399,6 +1408,73 @@ impl AgentService {
     ) -> Result<(), AgentError> {
         self.start_pin_job(prompt_id, true, &header, connection)
             .await
+    }
+
+    /// Starts setting up the caller's passkey file, the KeePassXC file that holds the portable
+    /// passkeys, on a prompt the caller opened for itself (ADR-0021, amendment of 2026-12-23; #675).
+    /// The Agent waits for the current PIN and then for the file's password on the PIN socket, each
+    /// announced with its own `ExpectPin`. It makes the checks `ChangePin` makes and returns at once;
+    /// the end is the prompt's `Result`: `success` once the file is there, the password opens it and
+    /// the TPM keeps the password. Neither secret is in a message of the bus
+    /// (`the_file_password_is_never_a_dbus_message_body`).
+    async fn set_passkey_file(
+        &self,
+        prompt_id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), AgentError> {
+        self.tick(connection).await;
+        let caller = caller_of(connection, header.sender(), &self.callers).await;
+        let (Some(pin_change), Some(lock), Some(updates), Some(verifier), Some(files)) = (
+            self.pin_change.clone(),
+            self.lock.clone(),
+            self.updates.clone(),
+            self.pin_verifier.clone(),
+            self.passkey_files.clone(),
+        ) else {
+            return Err(to_bus(ApiError::Unavailable));
+        };
+        let has_pin = caller
+            .uid
+            .is_some_and(|uid| pin_change.enrolment.has_pin(uid));
+        // The same checks as `ChangePin`: the caller's own prompt, a PIN set, one job at a time.
+        let start = {
+            let mut api = self.api();
+            let start = api
+                .begin_pin_change(caller, prompt_id, true, has_pin)
+                .map_err(to_bus)?;
+            api.set_job_action(start.opener_uid, &start.prompt, Action::PasskeyFile);
+            start
+        };
+        // Registered before the call returns, so that a PIN sent right after it is not lost. It
+        // waits for what is announced for this prompt and for no other (P-46).
+        let Some(wait) = pin_change.inbox.wait_for_prompt(PinTarget {
+            opener: start.opener_uid,
+            prompt: start.prompt.clone(),
+        }) else {
+            return Err(self.end_unwaited(&start.prompt, start.opener_uid));
+        };
+        let (prompt, opener) = (start.prompt.clone(), start.opener_uid);
+        self.spawn_job(&prompt, opener, move || {
+            let job = CheckJob {
+                subject: start.subject,
+                wait: PIN_WAIT,
+                lock: &lock,
+                verifier: &*verifier,
+                clock: wall_clock_seconds,
+            };
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                run_set_passkey_file(&job, &*files, &*pin_change.enrolment, &wait, &start.stop)
+            }));
+            // Whatever went wrong, the prompt must not stay "running" for ever.
+            let outcome = ran.unwrap_or_else(|_| Outcome::new(PromptResult::Failure));
+            let _ = updates.send(AgentUpdate {
+                uid: start.opener_uid,
+                prompt: start.prompt,
+                generation: start.generation,
+                update: Update::Result(outcome),
+            });
+        })
     }
 
     /// Announces that the caller, who opened the prompt, is about to send one PIN on the PIN

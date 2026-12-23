@@ -263,6 +263,19 @@ pub struct CheckJob<'a> {
 /// The outcome of a lockout, a PIN that did not come in time, a wrong PIN, or a PIN that could
 /// not be checked.
 pub fn run_check(job: &CheckJob<'_>, wait: &PinWait, cancel: &Cancel) -> Result<(), Outcome> {
+    checked_pin(job, wait, cancel).map(drop)
+}
+
+/// The work of [`run_check`], which returns the right PIN.
+///
+/// # Errors
+///
+/// Those of [`run_check`].
+fn checked_pin(
+    job: &CheckJob<'_>,
+    wait: &PinWait,
+    cancel: &Cancel,
+) -> Result<Zeroizing<Vec<u8>>, Outcome> {
     let now = (job.clock)();
     match job.lock.check(job.subject, now) {
         Ok(()) => {}
@@ -295,7 +308,10 @@ pub fn run_check(job: &CheckJob<'_>, wait: &PinWait, cancel: &Cancel) -> Result<
         }
     };
     match job.verifier.verify(job.subject, &pin) {
-        Ok(true) => attempt.succeeded().map_err(|_| failure(PromptReason::None)),
+        Ok(true) => match attempt.succeeded() {
+            Ok(()) => Ok(pin),
+            Err(_) => Err(failure(PromptReason::None)),
+        },
         Ok(false) => Err(match attempt.failed(now) {
             Ok(0) => failure(PromptReason::NotRecognised),
             Ok(seconds) => Outcome {
@@ -305,6 +321,52 @@ pub fn run_check(job: &CheckJob<'_>, wait: &PinWait, cancel: &Cancel) -> Result<
             Err(_) => failure(PromptReason::None),
         }),
         Err(_) => Err(failure(PromptReason::None)),
+    }
+}
+
+/// What makes a person's passkey file, or says whether a password opens the one that is there: the
+/// KeePassXC bridge in production, a stand-in in a test.
+pub trait PasskeyFiles: Send + Sync {
+    /// Whether the person `uid` now has a passkey file that `password` opens.
+    fn set_up(&self, uid: u32, password: Zeroizing<String>) -> bool;
+}
+
+/// Sets up the passkey file of the subject (ADR-0021, amendment of 2026-12-23): waits for the PIN and
+/// checks it as [`run_check`] does, then waits for the file's password, has `files` make or open the
+/// file, and keeps the password sealed by the TPM.
+///
+/// The password is taken only after the TPM accepted the PIN; one that was sent too early is dropped
+/// with the wait (`set_passkey_file_needs_the_pin_first`). It is used as it was typed. One that does not
+/// open the file is not kept and counts nothing (`a_password_that_does_not_open_the_file_is_not_kept`).
+/// The outcome is then `failure` without a reason, while a wrong PIN has one.
+pub fn run_set_passkey_file(
+    job: &CheckJob<'_>,
+    files: &dyn PasskeyFiles,
+    enrolment: &dyn PinEnrolment,
+    wait: &PinWait,
+    cancel: &Cancel,
+) -> Outcome {
+    let pin = match checked_pin(job, wait, cancel) {
+        Ok(pin) => pin,
+        Err(outcome) => return outcome,
+    };
+    let Some(typed) = wait.next(cancel, job.wait) else {
+        return failure(PromptReason::Timeout);
+    };
+    let Ok(text) = std::str::from_utf8(&typed) else {
+        return failure(PromptReason::None);
+    };
+    let text = Zeroizing::new(text.to_owned());
+    // Its length is checked here, before anything is made with it.
+    let Some(password) = Password::new(typed) else {
+        return failure(PromptReason::None);
+    };
+    if !files.set_up(job.subject, text) || cancel.is_cancelled() {
+        return failure(PromptReason::None);
+    }
+    match enrolment.seal_file_password(job.subject, &pin, password) {
+        Ok(()) => Outcome::new(PromptResult::Success),
+        Err(_) => failure(PromptReason::None),
     }
 }
 

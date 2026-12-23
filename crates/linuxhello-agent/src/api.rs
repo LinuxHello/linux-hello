@@ -3484,6 +3484,22 @@ mod tests {
         assert_eq!(words(&recorder.events()), expected);
     }
 
+    /// `SetPin`, `ChangePin`, `SetPasskeyFile` and every other call that takes a person's PIN start
+    /// here: a prompt that root opened for someone else is not enough (ADR-0021, amendments of
+    /// 2026-11-20 and 2026-12-23, P-87).
+    #[test]
+    fn root_starts_no_pin_job_on_another_users_prompt() {
+        let (mut api, _recorder, _tmp, _id) = authentication_setup();
+        let root = || on_peer(0, ":1.9");
+        let id = prompt("root-for-1000");
+        api.open_prompt_from(root(), ":1.9", &id, Some(1000))
+            .unwrap();
+        for (change, has_pin) in [(false, false), (true, true)] {
+            let started = api.begin_pin_change(root(), &id, change, has_pin);
+            assert!(matches!(started, Err(ApiError::Denied)));
+        }
+    }
+
     #[test]
     fn a_flood_of_failed_sign_ins_is_rate_limited_per_user() {
         // A user may repeat a failing sign-in as fast as it fails; the journal must not fill.

@@ -97,6 +97,8 @@ pub enum Action {
     FaceEnrolment,
     /// The settings page's face test: one recognition attempt that signs nobody in.
     FaceTest,
+    /// The person's passkey file was set up (ADR-0035; #675).
+    PasskeyFile,
     /// A change or removal of the user's policy layer, after the user's PIN (ADR-0018, amendment
     /// of 2026-12-06; `a_policy_change_is_recorded_with_its_own_word`).
     PolicyChange,
@@ -113,6 +115,7 @@ impl Action {
             Self::Enrolment => "enrolment",
             Self::FaceEnrolment => "face_enrolment",
             Self::FaceTest => "face_test",
+            Self::PasskeyFile => "passkey_file",
             Self::PolicyChange => "policy_change",
         }
     }
@@ -127,6 +130,7 @@ impl Action {
             Self::Enrolment => "fingerprint enrolment ended",
             Self::FaceEnrolment => "face enrolment ended",
             Self::FaceTest => "face test ended",
+            Self::PasskeyFile => "passkey file set-up ended",
             Self::PolicyChange => "policy change ended",
         }
     }

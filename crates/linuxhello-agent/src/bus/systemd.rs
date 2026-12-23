@@ -30,13 +30,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use linuxhello_kpxc_bridge::client::{self, ClientError};
-use linuxhello_kpxc_bridge::wire::{Answer, Request};
+use linuxhello_kpxc_bridge::wire::{Answer, Operation, Request};
 use zbus::fdo::{self, ConnectionCredentials};
 use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::DynamicType;
 use zbus::{Connection, Fd, Message, OwnedObjectPath};
+use zeroize::Zeroizing;
 
 use super::WindowCheck;
+use crate::methods::pin::enrol::PasskeyFiles;
 use crate::passkey::window::WindowUnit;
 use crate::promptpeer::{is_the_agents_prompt, PromptPeer};
 
@@ -192,6 +194,23 @@ impl SystemdBridge {
         futures_lite::future::block_on(within_limit(started)).ok_or(ClientError::Failed)?;
         let socket = client::socket_of(&self.directory, uid);
         client::ask(&socket, request, client::ANSWER_LIMIT)
+    }
+}
+
+impl PasskeyFiles for SystemdBridge {
+    /// Why the bridge refused goes to the journal; it names neither the password nor the file's content.
+    fn set_up(&self, uid: u32, password: Zeroizing<String>) -> bool {
+        let request = Request {
+            password,
+            operation: Operation::SetUp,
+        };
+        match self.ask(uid, &request) {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("linuxhello-agent: the passkey file was not set up: {error}");
+                false
+            }
+        }
     }
 }
 
