@@ -44,6 +44,8 @@ struct FakePresence {
     /// The accounts it was asked to choose from, and the place of the one it picks.
     offered: Mutex<Vec<Account>>,
     picks: usize,
+    /// The notices it was given with each question.
+    noted: Mutex<Vec<Vec<&'static str>>>,
     /// Shared with the `waiting` closure of a test: the order of the calls.
     log: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -59,6 +61,7 @@ impl FakePresence {
             asked: Mutex::new(0),
             offered: Mutex::default(),
             picks: 0,
+            noted: Mutex::default(),
             log: Arc::default(),
         }
     }
@@ -74,6 +77,17 @@ impl Presence for FakePresence {
         self.log.lock().unwrap().push("ask");
         self.answer
             .map(|()| typed(&self.lock, Zeroizing::new([5; 32])))
+    }
+
+    fn ask_noting(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        notices: &[&'static str],
+        cancel: &Cancel,
+    ) -> Result<Gesture, NoGesture> {
+        self.noted.lock().unwrap().push(notices.to_vec());
+        self.ask(uid, rp_id, cancel)
     }
 
     fn ask_which(
@@ -177,6 +191,7 @@ impl AuditSink for Kept {
 const TPM: Route = Route {
     provider: RpProvider::Tpm,
     methods: 1,
+    remind_second: false,
 };
 
 fn blobs(n: u8) -> Blobs {
@@ -236,7 +251,16 @@ struct Setup {
 
 fn setup(presence: FakePresence, keys: FakeKeys, provider: RpProvider) -> Setup {
     let methods = 1;
-    setup_routed(presence, keys, Route { provider, methods })
+    let remind_second = false;
+    setup_routed(
+        presence,
+        keys,
+        Route {
+            provider,
+            methods,
+            remind_second,
+        },
+    )
 }
 
 fn setup_routed(presence: FakePresence, keys: FakeKeys, route: Route) -> Setup {
@@ -362,6 +386,7 @@ fn a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call() 
         let route = Route {
             provider,
             methods: 2,
+            remind_second: false,
         };
         let s = setup_routed(FakePresence::new(Ok(())), keys, route);
         for (command, params) in [
@@ -383,6 +408,37 @@ fn a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call() 
         assert_eq!(*s.keys.makes.lock().unwrap(), 0);
         assert!(s.keys.signs_tried.lock().unwrap().is_empty());
         assert_eq!(s.kept.0.lock().unwrap().len(), 2, "each refusal is audited");
+    }
+}
+
+#[test]
+fn a_new_passkey_for_a_website_that_needs_a_second_one_shows_the_reminder() {
+    // The route as the policy gives it, for a website the rule covers and for another one.
+    let dir = tempfile::tempdir().unwrap();
+    let admin = dir.path().join("policy.d");
+    std::fs::create_dir_all(&admin).unwrap();
+    let rule = "[rp_class.site]\nmatch = [\"github.com\"]\nrequire_second_credential = true\n";
+    std::fs::write(admin.join("10-admin.toml"), rule).unwrap();
+    let user = dir.path().join("user.toml");
+    let policy = crate::policy::load::load(&admin, &user, rustix::process::getuid().as_raw());
+    assert!(Route::of(&policy, "github.com").remind_second);
+    assert!(!Route::of(&policy, "example.com").remind_second);
+
+    for (remind_second, expected) in [(true, vec!["second-passkey"]), (false, vec![])] {
+        let keys = FakeKeys {
+            signs: vec![blobs(2).public],
+            ..FakeKeys::default()
+        };
+        let route = Route {
+            remind_second,
+            ..TPM
+        };
+        let s = setup_routed(FakePresence::new(Ok(())), keys, route);
+        let made = run(&s, Command::MakeCredential, &creation(true));
+        assert_eq!(made.0, ctap_status::OK, "a reminder stops nothing");
+        // A sign-in makes no passkey, so it reminds of nothing.
+        run(&s, Command::GetAssertion, &assertion(vec![id(2)], true));
+        assert_eq!(*s.presence.noted.lock().unwrap(), [expected, vec![]]);
     }
 }
 

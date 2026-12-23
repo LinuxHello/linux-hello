@@ -205,7 +205,7 @@ fn the_prompt_profile_parses() {
 }
 
 #[test]
-fn the_prompt_profile_calls_only_the_windows_six_members_of_the_agent() {
+fn the_prompt_profile_calls_only_the_windows_seven_members_of_the_agent() {
     let (allowed, _) = profile_rules();
     let bus: Vec<&String> = allowed.iter().filter(|r| r.starts_with("dbus")).collect();
     assert_eq!(
@@ -215,7 +215,7 @@ fn the_prompt_profile_calls_only_the_windows_six_members_of_the_agent() {
              member=Hello peer=(name=org.freedesktop.DBus)",
             "dbus send bus=system path=/io/github/LinuxHello/Agent1 \
              interface=io.github.LinuxHello.Agent1 \
-             member={GetPasskeyRequest,GetPasskeyAccounts,ChoosePasskeyAccount,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin} \
+             member={GetPasskeyRequest,GetPasskeyAccounts,ChoosePasskeyAccount,GetPasskeyNotices,GetPasskeyMethods,RefusePasskeyRequest,ExpectPasskeyPin} \
              peer=(name=io.github.LinuxHello.Agent1 label=\"linuxhello-agent{,//&unconfined}\")",
         ]
     );

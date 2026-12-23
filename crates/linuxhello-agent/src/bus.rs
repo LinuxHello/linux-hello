@@ -1828,6 +1828,26 @@ impl AgentService {
         self.api().audited(&caller, accounts).map_err(to_bus)
     }
 
+    /// Tells the prompt window which notices to show for request `request`, as short codes
+    /// (`linuxhello_dbus::passkey_notice`). Only the window the Agent started for that request gets
+    /// an answer (`only_the_agents_own_window_learns_the_notices`; ADR-0018, amendment of
+    /// 2026-12-23).
+    async fn get_passkey_notices(
+        &self,
+        request: u64,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Vec<String>, AgentError> {
+        let (caller, found) = self.window_request(&header, connection).await;
+        let notices = found.and_then(|(_, _, waiting)| {
+            if waiting.request != request {
+                return Err(ApiError::Denied);
+            }
+            Ok(waiting.notices.iter().map(ToString::to_string).collect())
+        });
+        self.api().audited(&caller, notices).map_err(to_bus)
+    }
+
     /// The person picked account `account` for request `request` in the prompt window. It counts
     /// once, and only from the window the Agent started for that request. It is no gesture: the
     /// request goes on waiting for one.

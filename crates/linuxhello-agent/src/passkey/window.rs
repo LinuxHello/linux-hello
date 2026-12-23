@@ -37,7 +37,8 @@
 //! Collaborators: `crate::bus::ctap` runs one request per user and cancels it; a [`WindowUnit`]
 //! starts and stops the window, in production `crate::bus::systemd::SystemdWindow`. The
 //! window reads its request and the methods that can answer it, refuses it and announces a PIN over
-//! the bus (`GetPasskeyRequest`, `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyMethods`,
+//! the bus (`GetPasskeyRequest`, `GetPasskeyAccounts`, `ChoosePasskeyAccount`,
+//! `GetPasskeyNotices`, `GetPasskeyMethods`,
 //! `RefusePasskeyRequest`, `ExpectPasskeyPin`). The Agent's `main` puts the parts together (#649).
 
 use std::collections::{BTreeSet, HashMap};
@@ -104,6 +105,8 @@ pub struct Waiting {
     pub accounts: Vec<Account>,
     /// The place in `accounts` of the one the person picked.
     pub chosen: Option<usize>,
+    /// The codes of the notices the window shows (`linuxhello_dbus::passkey_notice`).
+    pub notices: Vec<&'static str>,
 }
 
 impl Waiting {
@@ -236,6 +239,7 @@ impl Desk {
         rp_id: &str,
         takes_pin: bool,
         accounts: &[Account],
+        notices: &[&'static str],
     ) -> (u64, Receiver<Ended>) {
         let request = self.next.fetch_add(1, Ordering::SeqCst);
         let (answer, receiver) = channel();
@@ -246,6 +250,7 @@ impl Desk {
             scanning: false,
             accounts: accounts.to_vec(),
             chosen: None,
+            notices: notices.to_vec(),
         };
         self.lock().insert(uid, Entry { waiting, answer });
         (request, receiver)
@@ -508,7 +513,17 @@ impl Presence for WindowPresence {
     }
 
     fn ask(&self, uid: u32, rp_id: &str, cancel: &Cancel) -> Result<Gesture, NoGesture> {
-        self.wait(uid, rp_id, &[], cancel).0
+        self.wait(uid, rp_id, &[], &[], cancel).0
+    }
+
+    fn ask_noting(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        notices: &[&'static str],
+        cancel: &Cancel,
+    ) -> Result<Gesture, NoGesture> {
+        self.wait(uid, rp_id, &[], notices, cancel).0
     }
 
     fn ask_which(
@@ -518,7 +533,7 @@ impl Presence for WindowPresence {
         accounts: &[Account],
         cancel: &Cancel,
     ) -> Result<(Gesture, usize), NoGesture> {
-        let (answer, chosen) = self.wait(uid, rp_id, accounts, cancel);
+        let (answer, chosen) = self.wait(uid, rp_id, accounts, &[], cancel);
         // Without a picked account there is no gesture (`Desk::answer`).
         Ok((answer?, chosen.ok_or(NoGesture::Refused)?))
     }
@@ -526,8 +541,15 @@ impl Presence for WindowPresence {
 
 impl WindowPresence {
     /// Lets a request wait for its window, for the account the person picks from `accounts` when
-    /// there are any, and then for one gesture.
-    fn wait(&self, uid: u32, rp_id: &str, accounts: &[Account], cancel: &Cancel) -> Ended {
+    /// there are any, and then for one gesture. The window shows `notices` meanwhile.
+    fn wait(
+        &self,
+        uid: u32,
+        rp_id: &str,
+        accounts: &[Account],
+        notices: &[&'static str],
+        cancel: &Cancel,
+    ) -> Ended {
         // Declared before the turn is taken, so that it is dropped after the turn is given back, also
         // when starting the window panics (`a_unit_that_panics_leaves_no_request_waiting`).
         let mut seat = Seat {
@@ -547,7 +569,7 @@ impl WindowPresence {
                 return (Err(NoGesture::Cancelled), None);
             }
             let takes_pin = self.pin.is_some();
-            let (request, receiver) = self.desk.put(uid, rp_id, takes_pin, accounts);
+            let (request, receiver) = self.desk.put(uid, rp_id, takes_pin, accounts, notices);
             seat.request = Some(request);
             // Before the window starts, so that no PIN it sends can come too early.
             let pins = self

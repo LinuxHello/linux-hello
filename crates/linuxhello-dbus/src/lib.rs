@@ -75,6 +75,7 @@ pub const CAPABILITIES: &[&str] = &[
     "GetEffectivePolicy",
     "GetPasskeyAccounts",
     "GetPasskeyMethods",
+    "GetPasskeyNotices",
     "GetPasskeyRequest",
     "GetPinRules",
     "GetPinState",
@@ -95,6 +96,15 @@ pub const CAPABILITIES: &[&str] = &[
     "Unsubscribe",
     "WatchPrompts",
 ];
+
+/// The codes that `GetPasskeyNotices` returns, for which the prompt window has a sentence each. A new
+/// notice is a new code; a window leaves out a code it does not know (ADR-0018, amendment of
+/// 2026-12-23).
+pub mod passkey_notice {
+    /// The person should make a second passkey for this website elsewhere: the policy sets
+    /// `require_second_credential`. Nothing checks whether they do.
+    pub const SECOND_PASSKEY: &str = "second-passkey";
+}
 
 /// What `GetStatus` reports (ADR-0024): conditions with a code from a closed set, a severity and
 /// one fixed sentence. The offline `linuxhello-ctl` prints the same codes and sentences, so this

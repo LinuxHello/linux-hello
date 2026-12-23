@@ -7,7 +7,7 @@
 //! cannot enter a system unit, so both must match.
 //!
 //! Collaborators: `crate::bus::systemd` reads the facts of a live caller and calls this. The
-//! members `GetPasskeyRequest`, `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`
+//! members `GetPasskeyRequest`, `GetPasskeyAccounts`, `ChoosePasskeyAccount`, `GetPasskeyNotices`, `GetPasskeyMethods`, `RefusePasskeyRequest` and `ExpectPasskeyPin`
 //! use the answer (#639, #642, #652).
 //!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))

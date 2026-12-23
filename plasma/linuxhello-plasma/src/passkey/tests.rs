@@ -27,6 +27,7 @@ struct FakeAgent {
     waiting: Option<u64>,
     methods: &'static [&'static str],
     accounts: Vec<(u32, String, String, u64)>,
+    notices: &'static [&'static str],
 }
 
 impl FakeAgent {
@@ -59,6 +60,10 @@ impl FakeAgent {
         self.answer(format!("GetPasskeyAccounts {request}"), request)?;
         Ok(self.accounts.clone())
     }
+    async fn get_passkey_notices(&self, request: u64) -> Result<Vec<String>, FakeError> {
+        self.answer(format!("GetPasskeyNotices {request}"), request)?;
+        Ok(self.notices.iter().map(ToString::to_string).collect())
+    }
     async fn choose_passkey_account(&self, request: u64, account: u32) -> Result<(), FakeError> {
         self.answer(format!("ChoosePasskeyAccount {request} {account}"), request)
     }
@@ -81,15 +86,16 @@ async fn setup_with(
     waiting: Option<u64>,
     methods: &'static [&'static str],
 ) -> (Connection, Calls, Connection) {
-    setup_all(daemon, waiting, methods, Vec::new()).await
+    setup_all(daemon, waiting, methods, Vec::new(), &[]).await
 }
 
-/// As [`setup_with`], with the accounts the Agent lists.
+/// As [`setup_with`], with the accounts the Agent lists and its notices.
 async fn setup_all(
     daemon: &Daemon,
     waiting: Option<u64>,
     methods: &'static [&'static str],
     accounts: Vec<(u32, String, String, u64)>,
+    notices: &'static [&'static str],
 ) -> (Connection, Calls, Connection) {
     let calls: Calls = Arc::default();
     let address = daemon.address.as_str();
@@ -102,6 +108,7 @@ async fn setup_all(
                 waiting,
                 methods,
                 accounts,
+                notices,
             },
         )
         .build()
@@ -266,7 +273,7 @@ fn the_accounts_are_the_ones_the_agent_lists_in_its_order() {
     let row = |number, name: &str| (number, name.to_string(), "Alice".to_string(), 9);
     futures_lite::future::block_on(async {
         let rows = vec![row(0, "alice@work"), row(1, "")];
-        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows).await;
+        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows, &[]).await;
         let listed: serde_json::Value =
             serde_json::from_str(&accounts(&client, 7).await.unwrap()).unwrap();
         let account =
@@ -280,7 +287,7 @@ fn the_accounts_are_the_ones_the_agent_lists_in_its_order() {
     futures_lite::future::block_on(async {
         // The place in the list would name another account than the number does.
         let rows = vec![row(1, "alice@work"), row(0, "alice@home")];
-        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows).await;
+        let (_agent, _calls, client) = setup_all(&daemon, Some(7), &[], rows, &[]).await;
         assert_eq!(accounts(&client, 7).await, Err("Unreadable".to_string()));
     });
     futures_lite::future::block_on(async {
@@ -310,4 +317,25 @@ fn an_account_name_cannot_hide_or_turn_text() {
     assert_eq!(visible("alice\u{202e}krow@"), "alicekrow@");
     assert_eq!(visible("al\u{200b}ice\n\u{2066}\u{feff}\u{7}"), "alice");
     assert_eq!(visible("Zoë Łukasz 山田 🙂"), "Zoë Łukasz 山田 🙂");
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn without_the_notices_the_window_asks_as_usual() {
+    let daemon = Daemon::start();
+    let cases: [(&'static [&'static str], u64, bool); 4] = [
+        (&["something-new", "second-passkey"], 7, true),
+        (&["something-new"], 7, false),
+        (&[], 7, false),
+        // Refused: that request does not wait.
+        (&["second-passkey"], 6, false),
+    ];
+    for (codes, request, expected) in cases {
+        futures_lite::future::block_on(async {
+            let (_agent, _calls, client) =
+                setup_all(&daemon, Some(7), &[], Vec::new(), codes).await;
+            let reminds = reminds_of_a_second_passkey(&client, request).await;
+            assert_eq!(reminds, expected, "{codes:?}");
+        });
+    }
 }
