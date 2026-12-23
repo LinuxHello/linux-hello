@@ -73,15 +73,16 @@ pub trait PinVerifier: Send + Sync {
         self.verify(uid, pin)
     }
 
-    /// The stretched PIN, the authorisation of the root key of `uid`, when `pin` is right, and `None`
-    /// when it is wrong: for a passkey request, whose key needs it (#640). It never opens the
-    /// unlock window (`a_passkey_pin_does_not_open_the_unlock_window`). A verifier that keeps no such value
-    /// cannot do this, which is neither right nor wrong.
+    /// What `pin` becomes when it is stretched for `uid`: the authorisation of that user's root key
+    /// if the PIN is right. For a passkey request, whose key needs it (#640). **It says nothing about
+    /// whether the PIN is right**: only the TPM does, when the value is used (#690). It never opens
+    /// the unlock window (`a_passkey_pin_does_not_open_the_unlock_window`). A verifier that keeps no
+    /// such value cannot do this.
     ///
     /// # Errors
     ///
-    /// As [`PinVerifier::verify`].
-    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
+    /// [`VerifyError`] when there is no value: the user has no PIN, or `pin` cannot be one.
+    fn stretched(&self, uid: u32, pin: &[u8]) -> Result<Auth, VerifyError> {
         let _ = (uid, pin);
         Err(VerifyError)
     }
@@ -270,8 +271,8 @@ impl PinVerifier for KeyAwareVerifier {
         self.inner.verify_and_open(uid, pin, opens_window)
     }
 
-    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
-        self.inner.authorise(uid, pin)
+    fn stretched(&self, uid: u32, pin: &[u8]) -> Result<Auth, VerifyError> {
+        self.inner.stretched(uid, pin)
     }
 }
 

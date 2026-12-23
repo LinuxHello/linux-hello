@@ -13,13 +13,14 @@
 //! Every request gets a number of its own, and a gesture names that number. A gesture that comes
 //! twice, late, or for another user is refused (`a_second_gesture_for_one_request_is_refused`,
 //! `a_gesture_for_an_ended_request_is_refused`, `a_gesture_for_another_users_request_is_refused`).
-//! The gesture is the result of the Agent's own check of the sensor or the PIN, never the window's
-//! word, and there is none for a click.
+//! The gesture is a match on the Agent's own sensor check or a PIN that the TPM has yet to accept,
+//! never the window's word, and there is none for a click.
 //!
 //! The PIN comes over the PIN socket, as for a sign-in, for the prompt that [`pin_target`] names. It
-//! is counted in the PIN lock before the TPM is asked, and one try is all a request gets
-//! (`a_right_pin_answers_the_request_with_the_stretched_pin`,
-//! `a_wrong_pin_is_counted_and_ends_the_request`).
+//! is counted in the PIN lock before the TPM is asked, and one try is all a request gets. This
+//! module does not find out whether the PIN is right: it hands on the stretched PIN with its counted
+//! try as a [`TypedPin`], and the back end lets the key operation decide, which saves the TPM a
+//! check of its own (#690; `a_pin_answers_the_request_with_the_stretched_pin_and_its_counted_try`).
 //!
 //! The fingerprint reader runs while the request waits, on a thread of its own, and a match answers
 //! that request (`a_fingerprint_match_answers_the_waiting_request`). It stays off when the policy
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 use linuxhello_dbus::PromptId;
 use zeroize::Zeroizing;
 
-use super::{Gesture, NoGesture, Presence};
+use super::{Gesture, NoGesture, Presence, TypedPin};
 use crate::api::ApiError;
 use crate::bus::ctap::Cancel;
 use crate::methods::pin::{PinInbox, PinVerifier};
@@ -232,39 +233,32 @@ pub fn pin_target(uid: u32, request: u64) -> PinTarget {
     }
 }
 
-/// What checks the PIN of a passkey request.
+/// What takes the PIN of a passkey request.
 pub struct PinCheck {
     /// Where the PIN socket hands the PINs.
     pub inbox: Arc<PinInbox>,
     /// The per-user counter of wrong PINs, the one that sign-ins use.
     pub lock: Arc<PinLockService>,
-    /// What decides whether a PIN is right.
+    /// What stretches a PIN for its user.
     pub verifier: Arc<dyn PinVerifier>,
     /// The time in seconds since the Unix epoch.
     pub clock: fn() -> u64,
 }
 
 impl PinCheck {
-    /// The gesture that `pin` is for `uid`. The try is reserved in the PIN lock before the TPM is
-    /// asked; without an answer of the TPM it goes back. Whatever is not a right PIN refuses the
-    /// request.
-    fn judge(&self, uid: u32, pin: &[u8]) -> Result<Gesture, NoGesture> {
+    /// The gesture that `pin` is for `uid`, with its try reserved in the PIN lock: the TPM is asked
+    /// only later, and settles it. A locked user, and a PIN that cannot be stretched, refuse the
+    /// request; in the second case the try goes back.
+    fn take(&self, uid: u32, pin: &[u8]) -> Result<Gesture, NoGesture> {
         let now = (self.clock)();
         let attempt = self
             .lock
-            .reserve(uid, now)
+            .reserve_shared(uid, now)
             .map_err(|_| NoGesture::Refused)?;
-        match self.verifier.authorise(uid, pin) {
-            Ok(Some(auth)) => attempt
-                .succeeded()
-                .map(|()| Gesture::Pin(auth))
-                .map_err(|_| NoGesture::Refused),
-            Ok(None) => {
-                let _ = attempt.failed(now);
-                Err(NoGesture::Refused)
-            }
-            Err(_) => Err(NoGesture::Refused),
-        }
+        self.verifier
+            .stretched(uid, pin)
+            .map(|auth| Gesture::Pin(TypedPin::new(auth, attempt, now)))
+            .map_err(|_| NoGesture::Refused)
     }
 }
 
@@ -502,9 +496,9 @@ impl Presence for WindowPresence {
                     let pin: Option<Zeroizing<Vec<u8>>> =
                         pins.as_ref().and_then(|(_, pins)| pins.try_recv().ok());
                     if let (Some(check), Some(pin)) = (&self.pin, pin) {
-                        // Through the desk, so that a refusal or a cancel that came while the TPM
-                        // was asked wins over the PIN.
-                        let _ = self.desk.answer(uid, request, check.judge(uid, &pin));
+                        // Through the desk, so that a refusal or a cancel that came while the PIN
+                        // was stretched wins over the PIN.
+                        let _ = self.desk.answer(uid, request, check.take(uid, &pin));
                     } else if looked.elapsed() >= WINDOW_LOOK {
                         if self.unit.ended(uid) {
                             // Through the desk as well: an answer that came before this one counts

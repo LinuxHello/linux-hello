@@ -935,19 +935,19 @@ fn a_passkey_pin_does_not_open_the_unlock_window() {
     let verifier = with_agent(&s, &agent, &Notes::default());
     verifier.enrol(1000, b"1234").unwrap();
     close(&s, &agent);
-    // A right PIN gives the value that opens the root key, as the TPM itself confirms.
-    let auth = verifier
-        .authorise(1000, b"1234")
-        .expect("the TPM answered")
-        .expect("the PIN is right");
+    // The value of the right PIN opens the root key and that of a wrong one does not, which only the
+    // TPM says; neither opens the window.
     let record = record_1000(&s);
     let unlock = record.unlock.expect("an unlock index").unlock;
     let client = TpmClient::new(&s.socket);
-    assert!(client.verify_bound(record.blobs, unlock, auth).unwrap());
-    assert!(!match_opens(&s, &agent));
-    // A wrong PIN gives nothing, and a user without a PIN gets no answer.
-    assert!(matches!(verifier.authorise(1000, b"9999"), Ok(None)));
-    assert!(verifier.authorise(1001, b"1234").is_err());
+    for (pin, right) in [(b"1234", true), (b"9999", false)] {
+        let auth = verifier.stretched(1000, pin).expect("a value for any PIN");
+        let opened = client.verify_bound(record.blobs.clone(), unlock.clone(), auth);
+        assert_eq!(opened.unwrap(), right);
+        assert!(!match_opens(&s, &agent));
+    }
+    // A user without a PIN has none.
+    assert!(verifier.stretched(1001, b"1234").is_err());
 }
 
 #[test]

@@ -392,14 +392,20 @@ fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 impl TpmVerifier {
-    /// The record of `uid` and the stretched PIN, when the TPM says that `pin` is right; `None` when
-    /// it says wrong. The TPM is asked once.
-    fn checked(&self, uid: u32, pin: &[u8]) -> Result<Option<(PinRecord, Auth)>, VerifyError> {
+    /// The record of `uid` and `pin` stretched with it. Nobody has checked the PIN yet.
+    fn stretch_for(&self, uid: u32, pin: &[u8]) -> Result<(PinRecord, Auth), VerifyError> {
         let Ok(Some(record)) = self.records.load(uid) else {
             return Err(VerifyError);
         };
         let auth =
             authorisation(pin, &record.salt, &record.params, uid).map_err(|_| VerifyError)?;
+        Ok((record, auth))
+    }
+
+    /// The record of `uid` and the stretched PIN, when the TPM says that `pin` is right; `None` when
+    /// it says wrong. The TPM is asked once.
+    fn checked(&self, uid: u32, pin: &[u8]) -> Result<Option<(PinRecord, Auth)>, VerifyError> {
+        let (record, auth) = self.stretch_for(uid, pin)?;
         let blobs = record.blobs.clone();
         let right = match &record.unlock {
             None => self.client.verify(blobs, auth.clone()),
@@ -447,8 +453,8 @@ impl PinVerifier for TpmVerifier {
         Ok(true)
     }
 
-    fn authorise(&self, uid: u32, pin: &[u8]) -> Result<Option<Auth>, VerifyError> {
-        Ok(self.checked(uid, pin)?.map(|(_, auth)| auth))
+    fn stretched(&self, uid: u32, pin: &[u8]) -> Result<Auth, VerifyError> {
+        self.stretch_for(uid, pin).map(|(_, auth)| auth)
     }
 }
 
