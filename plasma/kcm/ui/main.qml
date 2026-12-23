@@ -9,7 +9,6 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
 import io.github.LinuxHello.AgentLink
-import "pin.js" as Pin
 
 KCM.SimpleKCM {
     id: page
@@ -41,7 +40,8 @@ KCM.SimpleKCM {
         }
         Kirigami.Heading { text: "PIN"; level: 3; visible: link.reachable }
         PinSection { Layout.fillWidth: true; settings: settings; visible: link.reachable }
-        ResetSection { Layout.fillWidth: true; settings: settings; visible: link.reachable && Pin.isSet(settings.pinJson) === true }
+        // Also after a reset, when no PIN is set: it then says what is lost.
+        ResetSection { Layout.fillWidth: true; settings: settings; visible: link.reachable && (pinSet || settings.resetResult === "reset") }
         Kirigami.Heading { text: "Fingers"; level: 3; visible: link.reachable && fingers.visible }
         FingerprintSection { id: fingers; Layout.fillWidth: true; settings: settings; visible: link.reachable && enrolled !== null }
         Kirigami.Heading { text: "Face"; level: 3; visible: link.reachable && face.visible }
