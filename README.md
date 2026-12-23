@@ -11,18 +11,18 @@ PIN-rooted, biometric-unlocked passkeys and secrets for the Linux desktop: a Win
 
 Homepage: [linuxhello.github.io](https://linuxhello.github.io/).
 
-**Status:** pre-alpha. There are no releases and no external audit, so do not use it to protect real accounts. It is no longer only a design: a first prototype unlocks `sudo` with a PIN or a fingerprint.
+**Status:** pre-alpha. There are no releases and no external audit, so do not use it to protect real accounts. It is no longer only a design: a prototype signs you in at the login screen, the lock screen and `sudo` with a PIN, a fingerprint or your face, and makes and uses passkeys. All of it has been tested in virtual machines with a software TPM. It has not been tried with a hardware TPM, nor its passkeys with a real browser.
 
 - **Built and tested:**
   - the Agent, the system service at the centre: the state API on the system bus ([ADR-0014](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0014-agent-bus.md)) with its bus policy, systemd unit and AppArmor profile, checked on a real bus under an enforcing profile on Ubuntu 24.04 and 26.04; the routing policy engine and each user's policy layer ([ADR-0018](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0018-user-policy-layer.md)); the PIN, stretched with Argon2id and checked by the TPM, with a lockout per user ([ADR-0021](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0021-pin-transport.md)); the fingerprint method through fprintd and the face method through Howdy, which runs in a service of its own under the account `linuxhello-face`, with the camera and nothing of the Agent's; the status interface ([ADR-0024](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0024-agent-status-interface.md)); audit records; and the reset after a forgotten PIN ([ADR-0027](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0027-settings-page-calls.md));
-  - the TPM provider, the one program that talks to the TPM: it makes a user's root key, checks a PIN against it and changes the PIN in place. It also keeps the unlock window of [ADR-0029](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0029-biometric-unlock-tpm-policy.md): the TPM itself records that the PIN was entered since the machine started and the session has not locked since; the Agent opens the window with a PIN and closes it on lock, logout and suspend. It is tested on a software TPM; a hardware TPM is not tested yet;
+  - the TPM provider, the one program that talks to the TPM: it makes a user's root key, checks a PIN against it, changes the PIN in place, and makes and uses passkeys. It also keeps the unlock window of [ADR-0029](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0029-biometric-unlock-tpm-policy.md): the TPM itself records that the PIN was entered since the machine started and the session has not locked since; the Agent opens the window with a PIN and closes it on lock, logout and suspend. While it is open, a fingerprint can approve a passkey instead of the PIN. It is tested on a software TPM; a hardware TPM is not tested yet;
   - the PAM module, which asks the Agent in `sudo`, at the login screen, at the lock screen and when a session is unlocked, and leaves the account password in charge when Linux Hello is not there ([ADR-0023](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0023-pam-module-and-login-failure.md)), and `linuxhello-ctl`, which sets and changes the PIN and shows the state;
   - the Plasma parts: the Agent Link, the Auth Prompt and Linux Hello's own login screen for greetd, tested in a desktop test VM, and Linux Hello's page in Plasma's System Settings, which shows the state and sets the PIN, fingers, face and where each method works.
-- **Prototyped, not in this repository:** the virtual CTAP authenticator, which created and used TPM-backed credentials with libfido2, Chromium and Firefox in a test VM ([spike 0094](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/0094-virtual-ctap-end-to-end.md)).
-- **Try it:** a first prototype unlocks `sudo` (and, if you choose, the Plasma lock screen) with a PIN kept by the TPM or a fingerprint; [docs/prototype.md](docs/prototype.md) says how to install it, try it and remove it.
-- **Not built yet:** passkeys in the browser through the virtual security key (the KeePassXC bridge answers requests from the passkey file, but the Agent does not ask it yet), a fingerprint or face match that opens the TPM key through the unlock window, and tests on a hardware TPM.
+  - passkeys: the virtual security key that browsers see, made by a small helper that holds no keys and decides nothing ([ADR-0033](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0033-ctap2-requests-reach-the-agent.md)); the window in which you confirm each request; passkeys kept in the TPM, and portable ones in a [KeePassXC file](docs/passkey-file.md). In a virtual machine the whole path works with a program that speaks to the key as a browser does. Chromium and Firefox were tried only with an earlier prototype ([spike 0094](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/0094-virtual-ctap-end-to-end.md)).
+- **Try it:** [docs/prototype.md](docs/prototype.md) says how to install the prototype, try it and remove it.
+- **Not built yet:** Linux Hello's own prompt on the Plasma lock screen, which needs a change in KDE (until then the lock screen shows Linux Hello's question as text), and a setup wizard for the first run.
 - **Reviewed, not audited:** an AI-assisted review of the architecture and the code on 22 November 2026 found one high, twelve medium and nineteen low findings. Most of the fixes are merged, and [the status of each finding](https://linuxhello.github.io/security-review.html#fixes) is public. It is not an independent audit; none has been done.
-- **Next:** passkeys in the browser through the virtual security key, and the Plasma prompt on the lock screen. The [spikes](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/README.md) of Milestone 0 are mostly answered; the open ones are listed in the backlog.
+- **Next:** passkeys with a real browser, and runs on a hardware TPM. The [spikes](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/README.md) of Milestone 0 are mostly answered; the open ones are listed in the backlog.
 
 ## What it is
 
@@ -38,11 +38,11 @@ A website that offers passkeys can ask for one of two kinds of authenticator, th
 - a **security key**, a separate device such as a USB key, which the website calls a *roaming* authenticator;
 - a **built-in authenticator**, part of the computer itself, such as Windows Hello or Touch ID, which the website calls a *platform* authenticator.
 
-Linux Hello will appear to websites as a security key, even though it lives inside your computer. This is a decision, not a fault: it lets passkeys work in the browsers people install today, unchanged, with nothing to add to them ([ADR-0005, amendment of 2026-12-08](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0005-provider-path.md)).
+Linux Hello appears to websites as a security key, even though it lives inside your computer. This is a decision, not a fault: it lets passkeys work in the browsers people install today, unchanged, with nothing to add to them ([ADR-0005, amendment of 2026-12-08](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/0005-provider-path.md)).
 
 What it means for you: a website that accepts either kind, as the test websites tried so far do, works with Linux Hello. How many real websites accept only a built-in authenticator is not known. A website that asks only for a built-in authenticator will not use Linux Hello. It may not offer you a passkey at all, or the browser may say that your device cannot be used with this site. Use your password or another sign-in method there.
 
-Passkeys in the browser are not built yet (see *Status* above). This describes how Linux Hello will appear once they are; tests of the prototype in Chrome, Chromium and Firefox showed this behaviour ([spike 0118](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/0118-real-sites-and-installed-browsers.md)).
+Linux Hello's passkeys have not been tried with a browser yet (see *Status* above). Tests of an earlier prototype in Chrome, Chromium and Firefox showed this behaviour ([spike 0118](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/0118-real-sites-and-installed-browsers.md)).
 
 ## Layout
 
@@ -52,17 +52,16 @@ Passkeys in the browser are not built yet (see *Status* above). This describes h
 | `crates/linuxhello-agent` | Agent: unlock state, auth state, routing policy, PIN, enrolment, reset |
 | `crates/pam-linuxhello` | PAM module: parallel face, fingerprint and PIN |
 | `crates/linuxhello-face-helper` | Face helper: runs Howdy for the Agent in a service of its own, with the camera and nothing of the Agent's |
+| `crates/linuxhello-ctap` | Virtual CTAP authenticator: the helper that creates each user's virtual security key through `uhid` and passes a browser's requests to the Agent |
 | `crates/linuxhello-tpm-provider` | Device-bound passkeys: TPM keys behind the virtual CTAP authenticator |
 | `crates/linuxhello-kpxc-bridge` | Portable passkeys from KeePassXC, behind the virtual CTAP authenticator |
 | `crates/linuxhello-ctl` | CLI |
 | `plasma/` | Prompts, greeter integration, enrolment, settings |
-| `security/` | The Agent's bus policy, systemd unit and AppArmor profile; Tetragon policies and alert rules later |
+| `security/` | Bus policies, systemd units, AppArmor profiles, polkit rules and udev rules; Tetragon policies and alert rules later |
 | `policy/` | Policy schema and examples |
 | `docs/` | Obsidian vault (open `docs/` as a vault); renders on GitHub. Start at [docs/index.md](docs/index.md) |
 | `architecture/` | Submodule: [`LinuxHello/linux-hello-architecture`](https://github.com/LinuxHello/linux-hello-architecture), the Arc42 sections, the C4 model (`workspace.dsl`), the architecture decision records and the Milestone 0 spikes |
 | `docs/security/`, `docs/architecture/policy-semantics.md` | Threat model and security properties; policy semantics |
-
-The virtual CTAP authenticator and its `uhid` helper are not crates yet.
 
 ## Build
 

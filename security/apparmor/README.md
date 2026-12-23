@@ -1,6 +1,6 @@
 # AppArmor profiles
 
-One profile per daemon and for linuxhello-ctl, shipped in enforce mode. Units refuse to start unconfined. CI fails on any DENIED line.
+One profile per daemon and one for the passkey window, shipped in enforce mode. `linuxhello-ctl` and the login screen have none yet. Units refuse to start unconfined. CI fails on any DENIED line.
 
 ## Profiles
 
@@ -13,7 +13,7 @@ One profile per daemon and for linuxhello-ctl, shipped in enforce mode. Units re
 
 The Agent's systemd unit, sysusers entry and bus policy are in [`../systemd/`](../systemd/) and [`../dbus/`](../dbus/). Install paths are in the header of each file. The tests are `crates/linuxhello-agent/tests/profiles.rs` (what the files grant and refuse, and the real parsers) and `bus_policy.rs` (the bus policy on a real private bus). The profile was loaded in enforce mode and the unit started in the test VM (Ubuntu 24.04, kernel 6.8) on 2026-11-08, which found that it needs `flags=(attach_disconnected)`: under systemd's mount namespace AppArmor sees the bus socket path without its leading slash and denied the connect. Repeat that run after every change to the profile, the unit or the bus policy.
 
-The uhid helper's unit is [`../systemd/linuxhello-ctap.service`](../systemd/linuxhello-ctap.service) and its account is in [`../systemd/linuxhello.sysusers`](../systemd/linuxhello.sysusers). The unit refuses to start the helper unless the profile is loaded in enforce mode. The tests are `crates/linuxhello-ctap/tests/profiles.rs` (what the files grant and refuse, and the real parsers). Not yet run in the test VM: that needs the program (#543) and the udev rule that lets its account open `/dev/uhid` (#550).
+The uhid helper's unit is [`../systemd/linuxhello-ctap.service`](../systemd/linuxhello-ctap.service) and its account is in [`../systemd/linuxhello.sysusers`](../systemd/linuxhello.sysusers). The unit refuses to start the helper unless the profile is loaded in enforce mode. The tests are `crates/linuxhello-ctap/tests/profiles.rs` (what the files grant and refuse, and the real parsers). The helper ran under this profile in enforce mode in the desktop test VMs (Ubuntu 24.04 and 26.04), with the real Agent, the passkey window and a software TPM (#649, #664): nothing it asked for was denied.
 
 The prompt's unit is [`../systemd/linuxhello-prompt@.service`](../systemd/linuxhello-prompt@.service). The tests are `crates/linuxhello-agent/tests/prompt_unit.rs`. The real window ran under this profile in enforce mode in the desktop test VMs, with a stand-in for the Agent: on 2026-12-22 on Ubuntu 26.04 and on 2026-12-23 on Ubuntu 24.04, both with Plasma. Nothing it asked for was denied, and a program of the same person could not read its memory, trace it or load a library into it. On Ubuntu 24.04 the window draws the mouse pointer itself, so the profile lets it read the pointer themes in `/usr/share/icons` and `/etc/X11/cursors`.
 
