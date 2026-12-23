@@ -14,6 +14,7 @@ enum FakeError {
     ZBus(zbus::Error),
     Denied(String),
     Unavailable(String),
+    Damaged(String),
 }
 
 /// Every call the fake Agent got, as "Member args".
@@ -25,6 +26,8 @@ struct FakeAgent {
     deny_pin_state: bool,
     /// What `HasFace` answers; `None` is `Unavailable` (no face helper or no Howdy).
     face: Option<bool>,
+    /// What `ListPasskeyWebsites` answers; `None` is `Damaged` (a list that cannot be trusted).
+    websites: Option<Vec<String>>,
 }
 
 #[zbus::interface(name = "io.github.LinuxHello.Agent1")]
@@ -98,6 +101,15 @@ impl FakeAgent {
         self.calls.lock().unwrap().push("ListFingerprints".into());
         vec!["right-index-finger".into()]
     }
+    async fn list_passkey_websites(&self) -> Result<Vec<String>, FakeError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("ListPasskeyWebsites".into());
+        self.websites
+            .clone()
+            .ok_or_else(|| FakeError::Damaged("the list".into()))
+    }
     async fn enrol_fingerprint(&self, id: &str, finger: &str) {
         self.calls
             .lock()
@@ -120,11 +132,26 @@ async fn setup(daemon: &Daemon, deny_pin_state: bool) -> (Connection, Calls, Con
     setup_with_face(daemon, deny_pin_state, Some(true)).await
 }
 
+/// The websites the fake Agent lists, unless a test says otherwise.
+fn two_websites() -> Option<Vec<String>> {
+    Some(vec!["bank.example".into(), "example.org".into()])
+}
+
 /// As [`setup`], with `HasFace` answering `face` (`None`: `Unavailable`).
 async fn setup_with_face(
     daemon: &Daemon,
     deny_pin_state: bool,
     face: Option<bool>,
+) -> (Connection, Calls, Connection) {
+    setup_with(daemon, deny_pin_state, face, two_websites()).await
+}
+
+/// As [`setup_with_face`], with `ListPasskeyWebsites` answering `websites` (`None`: `Damaged`).
+async fn setup_with(
+    daemon: &Daemon,
+    deny_pin_state: bool,
+    face: Option<bool>,
+    websites: Option<Vec<String>>,
 ) -> (Connection, Calls, Connection) {
     let calls: Calls = Arc::default();
     let agent = zbus::connection::Builder::address(daemon.address.as_str())
@@ -135,6 +162,7 @@ async fn setup_with_face(
                 calls: Arc::clone(&calls),
                 deny_pin_state,
                 face,
+                websites,
             },
         )
         .build()
@@ -162,6 +190,7 @@ fn settings_read_only_the_callers_own_state() {
         assert_eq!(snapshot.user_policy, "# mine\n");
         assert_eq!(snapshot.face, r#"{"has":true}"#);
         assert_eq!(snapshot.fingers, r#"["right-index-finger"]"#);
+        assert_eq!(snapshot.websites, r#"["bank.example","example.org"]"#);
         // No call names a user: the Agent answers each for the caller alone (ADR-0027).
         let calls = calls.lock().unwrap();
         assert_eq!(
@@ -173,9 +202,29 @@ fn settings_read_only_the_callers_own_state() {
                 "GetEffectivePolicy",
                 "GetUserPolicy",
                 "HasFace",
-                "ListFingerprints"
+                "ListFingerprints",
+                "ListPasskeyWebsites"
             ]
         );
+    });
+}
+
+#[test]
+#[ignore = "needs dbus-daemon; run with `cargo test -- --ignored`"]
+fn a_website_list_that_cannot_be_read_is_null_never_empty() {
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup_with(&daemon, false, Some(true), None).await;
+        let snapshot = read_all(&client).await;
+        assert_eq!(snapshot.websites, "null");
+        // The page says so where it shows the list; the rest of the page works.
+        assert_eq!(snapshot.error, "");
+        assert_eq!(snapshot.fingers, r#"["right-index-finger"]"#);
+    });
+    let daemon = Daemon::start();
+    futures_lite::future::block_on(async {
+        let (_agent, _calls, client) = setup_with(&daemon, false, Some(true), Some(vec![])).await;
+        assert_eq!(read_all(&client).await.websites, "[]");
     });
 }
 
