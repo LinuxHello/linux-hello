@@ -512,7 +512,7 @@ fn every_command_with_a_secret_runs_in_a_salted_session() {
     sign_in(&mut tpm, &root, &passkey);
     // Making the child that proves the PIN, loading the keys under the root key, the keyed hash
     // that comes back as the passkey's password, and the signature.
-    let secret: Vec<Command> = dialogue
+    let protected: Vec<Command> = dialogue
         .commands()
         .into_iter()
         .filter(|command| match command.code {
@@ -521,8 +521,8 @@ fn every_command_with_a_secret_runs_in_a_salted_session() {
             _ => false,
         })
         .collect();
-    assert_eq!(secret.len(), 5, "{secret:?}");
-    for command in secret {
+    assert_eq!(protected.len(), 5, "{protected:?}");
+    for command in protected {
         assert_eq!(
             command.encrypted_by,
             Some(Salt::To(Key::UnderThePrimary)),
