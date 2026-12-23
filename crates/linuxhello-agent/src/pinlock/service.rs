@@ -19,6 +19,7 @@
 //! C4 component: `pinManager` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::io;
+use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -318,18 +319,44 @@ impl PinLockService {
     /// [`PinLockError::Locked`] while the user is locked; [`PinLockError::Busy`] when the tries that
     /// are running use up the limit; [`PinLockError::BadRecords`] when the lockout file cannot be
     /// trusted.
-    pub fn reserve(&self, uid: u32, now: u64) -> Result<Attempt<'_>, PinLockError> {
+    pub fn reserve(&self, uid: u32, now: u64) -> Result<Attempt<&Self>, PinLockError> {
+        self.count_one(uid, now)?;
+        Ok(Attempt {
+            service: self,
+            uid,
+            settled: false,
+        })
+    }
+
+    /// [`Self::reserve`] for a try that is settled elsewhere, by whoever learns whether the PIN was
+    /// right: the attempt keeps the lock alive and can be handed on
+    /// (`a_try_that_is_handed_on_counts_until_it_is_settled`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::reserve`].
+    pub fn reserve_shared(
+        self: &Arc<Self>,
+        uid: u32,
+        now: u64,
+    ) -> Result<Attempt<Arc<Self>>, PinLockError> {
+        self.count_one(uid, now)?;
+        Ok(Attempt {
+            service: Arc::clone(self),
+            uid,
+            settled: false,
+        })
+    }
+
+    /// Counts and saves one running try of `uid`.
+    fn count_one(&self, uid: u32, now: u64) -> Result<(), PinLockError> {
         let mut state = self.state();
         let State::Trusted(lock) = &mut *state else {
             return Err(PinLockError::BadRecords);
         };
         lock.reserve(uid, now)?;
         self.save(lock);
-        Ok(Attempt {
-            service: self,
-            uid,
-            settled: false,
-        })
+        Ok(())
     }
 
     /// Settles a reserved try as wrong: starts the lockout when the limit is reached.
@@ -399,16 +426,16 @@ impl PinLockService {
 
 /// One try that was reserved before the TPM was asked. Settle it; if it is dropped without an
 /// answer (the PIN could not be checked, the prompt was closed) the try is given back.
-pub struct Attempt<'a> {
-    /// The lock the try was reserved in.
-    service: &'a PinLockService,
+pub struct Attempt<S: Deref<Target = PinLockService>> {
+    /// The lock the try was reserved in: borrowed, or shared when the attempt is handed on.
+    service: S,
     /// The user whose try it is.
     uid: u32,
     /// Whether it was settled.
     settled: bool,
 }
 
-impl Attempt<'_> {
+impl<S: Deref<Target = PinLockService>> Attempt<S> {
     /// The PIN was wrong at time `now`. Returns the lockout in seconds that this started, or 0.
     ///
     /// # Errors
@@ -430,7 +457,7 @@ impl Attempt<'_> {
     }
 }
 
-impl Drop for Attempt<'_> {
+impl<S: Deref<Target = PinLockService>> Drop for Attempt<S> {
     fn drop(&mut self) {
         if !self.settled {
             self.service.give_back(self.uid);

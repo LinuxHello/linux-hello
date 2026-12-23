@@ -31,6 +31,12 @@
 //!    The Agent asks through the prompt window ([`window::WindowPresence`]). [`NoPrompt`] is the
 //!    check of an Agent without one: it refuses every request and `getInfo` offers no user
 //!    verification (`no_prompt_advertises_no_uv_and_refuses_every_ceremony`).
+//!    A PIN arrives unchecked, with its try counted: the TPM accepts or refuses it when the key is
+//!    used, in one operation and not two (#690). A wrong one ends the request and counts once
+//!    (`a_wrong_pin_is_counted_once_and_ends_the_request`). A request that ends without the TPM
+//!    having judged the PIN has it checked on its own before it answers
+//!    (`a_right_pin_clears_the_count_even_when_the_signature_fails`,
+//!    `a_wrong_pin_is_never_told_that_a_passkey_is_excluded`).
 //! 4. **The key.** The TPM provider makes the passkey key, or signs with it ([`TpmKeys`]). For a
 //!    non-resident passkey the credential ID is the provider's self-contained blob, and the Agent
 //!    keeps no state. For a resident one (`rk`) the Agent writes a record to the
@@ -83,6 +89,7 @@ use crate::api::ApiError;
 use crate::audit::{Audit, Event};
 use crate::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields};
 use crate::credindex::{self, CredentialIndex, IndexError, Record};
+use crate::pinlock::service::{Attempt, PinLockService};
 use crate::pinrecord::{now_unix, PinRecord, PinRecordStore};
 use crate::policy::schema::RpProvider;
 use crate::policy::Policy;
@@ -129,11 +136,45 @@ const ES256: i64 = -7;
 
 /// What the user did for this one request.
 pub enum Gesture {
-    /// The user entered the PIN: the stretched PIN, the root key's authorisation.
-    Pin(Auth),
+    /// The user entered a PIN, which the TPM has not judged yet.
+    Pin(TypedPin),
     /// A fingerprint match, within the user's open unlock window (ADR-0029). A face match is no
     /// gesture: a face can match without the person doing anything (ADR-0020, point 1).
     Match,
+}
+
+/// A PIN the user entered for one request, right or wrong: only the TPM can tell, when the PIN is
+/// used. It cannot exist without its try, which was counted in the PIN lock before. Dropped
+/// without an answer of the TPM, it gives the try back.
+pub struct TypedPin {
+    /// The stretched PIN: the root key's authorisation, if the PIN is right.
+    auth: Auth,
+    /// The counted try.
+    attempt: Attempt<Arc<PinLockService>>,
+    /// When the PIN came, in seconds since the Unix epoch.
+    at: u64,
+}
+
+impl TypedPin {
+    /// The stretched PIN `auth`, which came at time `at` and is counted in `attempt`.
+    #[must_use]
+    pub fn new(auth: Auth, attempt: Attempt<Arc<PinLockService>>, at: u64) -> Self {
+        Self { auth, attempt, at }
+    }
+
+    /// Settles the try with what the TPM said: `Some(true)` for a right PIN, `Some(false)` for a
+    /// wrong one, `None` when it could not be asked. Whether the PIN is right and the lock took
+    /// note of it.
+    fn settle(self, right: Option<bool>) -> bool {
+        match right {
+            Some(true) => self.attempt.succeeded().is_ok(),
+            Some(false) => {
+                let _ = self.attempt.failed(self.at);
+                false
+            }
+            None => false,
+        }
+    }
 }
 
 /// Why there is no gesture.
@@ -179,6 +220,14 @@ pub trait PasskeyKeys: Send + Sync {
     /// (`an_id_is_still_recognised_after_a_pin_change_and_not_after_a_reset`). `None` without a PIN
     /// record that can be trusted: then no self-contained ID is recognised.
     fn root_public(&self, uid: u32) -> Option<Vec<u8>>;
+
+    /// Whether `pin` opens the root key of `uid`, asked on its own: for a request that ended without
+    /// the TPM having judged the PIN. A wrong one counts in the TPM's lockout.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when the provider or the TPM did not answer.
+    fn pin_opens(&self, uid: u32, pin: &TypedPin) -> Result<bool, ClientError>;
 
     /// Makes a passkey key for `rp_id_hash`. `Ok(None)` when the gesture does not open the root key.
     ///
@@ -281,6 +330,16 @@ impl PasskeyKeys for TpmKeys {
         self.record(uid).ok().map(|record| record.blobs.public)
     }
 
+    fn pin_opens(&self, uid: u32, pin: &TypedPin) -> Result<bool, ClientError> {
+        let record = self.record(uid)?;
+        match record.unlock {
+            Some(unlock) => self
+                .client
+                .verify_bound(record.blobs, unlock.unlock, pin.auth.clone()),
+            None => self.client.verify(record.blobs, pin.auth.clone()),
+        }
+    }
+
     fn make(
         &self,
         uid: u32,
@@ -289,10 +348,10 @@ impl PasskeyKeys for TpmKeys {
     ) -> Result<Option<MadeCredential>, ClientError> {
         let record = self.record(uid)?;
         match gesture {
-            Gesture::Pin(auth) => self.client.make_credential(
+            Gesture::Pin(pin) => self.client.make_credential(
                 record.blobs.clone(),
                 record.unlock.as_ref().map(|unlock| unlock.unlock.clone()),
-                auth.clone(),
+                pin.auth.clone(),
                 None,
                 rp_id_hash,
             ),
@@ -323,10 +382,10 @@ impl PasskeyKeys for TpmKeys {
     ) -> Result<Option<[u8; 64]>, ClientError> {
         let record = self.record(uid)?;
         match gesture {
-            Gesture::Pin(auth) => self.client.sign_with_credential(
+            Gesture::Pin(pin) => self.client.sign_with_credential(
                 record.blobs.clone(),
                 record.unlock.as_ref().map(|unlock| unlock.unlock.clone()),
-                auth.clone(),
+                pin.auth.clone(),
                 site_key,
                 key,
                 rp_id_hash,
@@ -631,9 +690,37 @@ impl PasskeyBackend {
             Err(NoGesture::Refused) => return status(OPERATION_DENIED),
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
         };
-        if excluded {
-            return status(CREDENTIAL_EXCLUDED);
+        let (answer, opened) = if excluded {
+            (status(CREDENTIAL_EXCLUDED), None)
+        } else {
+            self.use_key(command, uid, request, rp_hash, &gesture, candidates)
+        };
+        match gesture {
+            Gesture::Match => answer,
+            // Nothing but "denied" leaves here before the TPM has accepted the PIN.
+            Gesture::Pin(pin) => {
+                let right = opened.or_else(|| self.keys.pin_opens(uid, &pin).ok());
+                if pin.settle(right) {
+                    answer
+                } else {
+                    status(OPERATION_DENIED)
+                }
+            }
         }
+    }
+
+    /// Makes the passkey `request` asks for, or signs with the first of `candidates` that can.
+    /// Returns the answer, and whether the gesture opened the root key: `None` when no key
+    /// operation told.
+    fn use_key(
+        &self,
+        command: Command,
+        uid: u32,
+        request: &Request,
+        rp_hash: [u8; 32],
+        gesture: &Gesture,
+        candidates: Vec<Candidate>,
+    ) -> (Answer, Option<bool>) {
         // 5. `Gesture` has only verifying gestures, so `UV` follows the request.
         let flags = if request.uv {
             FLAG_UP | FLAG_UV
@@ -645,41 +732,39 @@ impl PasskeyBackend {
             Command::MakeCredential => {
                 // Read before the key is made, so none is made whose ID cannot be written.
                 let Some(root) = self.keys.root_public(uid) else {
-                    return status(OPERATION_DENIED);
+                    return (status(OPERATION_DENIED), None);
                 };
-                let made = match self.keys.make(uid, &gesture, rp_hash) {
+                let made = match self.keys.make(uid, gesture, rp_hash) {
                     Ok(Some(made)) => made,
-                    Ok(None) | Err(_) => return status(OPERATION_DENIED),
+                    Ok(None) => return (status(OPERATION_DENIED), Some(false)),
+                    Err(_) => return (status(OPERATION_DENIED), None),
                 };
                 let id = if request.rk {
                     match self.keep(uid, request, rp_hash, &made) {
                         Ok(id) => id,
-                        Err(code) => return status(code),
+                        Err(code) => return (status(code), Some(true)),
                     }
                 } else {
                     let Some(id) = encode_credential_id(&root, &rp_hash, &made.site_key, &made.key)
                     else {
-                        return status(OPERATION_DENIED);
+                        return (status(OPERATION_DENIED), Some(true));
                     };
                     id
                 };
                 let Some(auth_data) = creation_auth_data(&rp_hash, flags, &id, &made.public) else {
-                    return status(OPERATION_DENIED);
+                    return (status(OPERATION_DENIED), Some(true));
                 };
                 let mut fields = Fields::new();
                 fields.insert("fmt".into(), variant("none"));
                 fields.insert("auth_data".into(), variant(auth_data));
-                (ctap_status::OK, fields)
+                ((ctap_status::OK, fields), Some(true))
             }
             Command::GetAssertion => {
                 let auth_data = assertion_auth_data(&rp_hash, flags);
                 let digest = signed_digest(&auth_data, &request.client_data_hash);
                 for candidate in candidates {
                     let (site_key, key) = candidate.blobs();
-                    match self
-                        .keys
-                        .sign(uid, &gesture, site_key, key, rp_hash, digest)
-                    {
+                    match self.keys.sign(uid, gesture, site_key, key, rp_hash, digest) {
                         Ok(Some(rs)) => {
                             let mut fields = Fields::new();
                             fields.insert("credential_id".into(), variant(candidate.id()));
@@ -688,15 +773,16 @@ impl PasskeyBackend {
                             if let Candidate::Resident(record) = candidate {
                                 user_fields(&mut fields, record, flags & FLAG_UV != 0);
                             }
-                            return (ctap_status::OK, fields);
+                            return ((ctap_status::OK, fields), Some(true));
                         }
                         // A wrong PIN or a closed window ends the request: one gesture each.
-                        Ok(None) | Err(ClientError::Locked) => return status(OPERATION_DENIED),
+                        Ok(None) => return (status(OPERATION_DENIED), Some(false)),
+                        Err(ClientError::Locked) => return (status(OPERATION_DENIED), None),
                         // A key of another relying party, or one the TPM does not open.
                         Err(ClientError::Failed) => {}
                     }
                 }
-                status(ctap_status::NO_CREDENTIALS)
+                (status(ctap_status::NO_CREDENTIALS), None)
             }
         }
     }

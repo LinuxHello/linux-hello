@@ -1,9 +1,9 @@
-//! Tests, and placeholder tests, for the security properties that the TPM credential provider (C4 container `tpmProvider`) owns.
+//! Tests for the security properties that the TPM credential provider (C4 container `tpmProvider`) owns.
 //!
-//! Each test is named after its property in `docs/security/properties.md`. A test that cannot be
-//! written yet is `#[ignore]`d with the reason. A placeholder is not a passing
-//! test: it panics if it is run. Remove the `#[ignore]`, write the test and watch it fail
-//! before writing the code it tests.
+//! Each test is named after its property in `docs/security/properties.md`. Two properties need the
+//! whole path from a browser's request to the signature, P-03 and P-11: their tests are in the
+//! Agent's crate (`crates/linuxhello-agent/tests/passkey_path.rs`), the only one that can depend on
+//! both ends, and P-03 at this provider alone is in `credentials.rs`.
 
 use linuxhello_tpm_provider::keys::{Credential, Tpm, Unlock};
 use linuxhello_tpm_provider::server::Server;
@@ -42,13 +42,6 @@ fn signs(
         .expect("the PIN is right");
     tpm.verify_credential_signature(&made.public, &DIGEST, &signature)
         .expect("the TPM checks the signature")
-}
-
-/// P-03: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder: no test drives the whole path from a browser request to the signature (#175)"]
-fn credential_for_another_relying_party_is_never_returned() {
-    unimplemented!("P-03: write this test when it is unblocked");
 }
 
 /// P-08: every key the provider makes and hands to the Agent is bound to this TPM (`fixedTPM`) and
@@ -410,13 +403,6 @@ fn a_private_area_in_the_clear_is_recognised() {
             assert!(!holds_a_plain_private_area(&bytes), "cut short");
         }
     }
-}
-
-/// P-11: see `docs/security/properties.md`.
-#[test]
-#[ignore = "placeholder: no test drives the whole path from a browser request to the signature (#175)"]
-fn signature_without_user_presence_is_refused() {
-    unimplemented!("P-11: write this test when it is unblocked");
 }
 
 /// P-16: a passkey made before a PIN change still signs after it, with the new PIN, both under a

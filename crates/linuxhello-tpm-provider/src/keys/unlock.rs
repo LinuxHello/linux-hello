@@ -84,21 +84,22 @@ impl Tpm {
         let agent_public = Public::unmarshall(&agent.public).map_err(failed)?;
         check_agent_key_template(&agent_public)?;
         let agent_private = Private::try_from(agent.private.clone()).map_err(failed)?;
-        let primary = self.primary;
-        let unlock =
-            self.make_unlock_under(primary, pin, agent_public, agent_private, agent_auth)?;
-        match self.write_pin_salted(primary, &unlock, pin) {
-            Ok(true) => Ok(unlock),
-            outcome => {
-                self.undefine(unlock.index);
-                match outcome {
-                    Err(error) => Err(error),
-                    _ => Err(TpmError::Failed(
-                        "the PIN that made the unlock index did not write it".to_string(),
-                    )),
+        self.with_primary(|tpm, primary| {
+            let unlock =
+                tpm.make_unlock_under(primary, pin, agent_public, agent_private, agent_auth)?;
+            match tpm.write_pin_salted(primary, &unlock, pin) {
+                Ok(true) => Ok(unlock),
+                outcome => {
+                    tpm.undefine(unlock.index);
+                    match outcome {
+                        Err(error) => Err(error),
+                        _ => Err(TpmError::Failed(
+                            "the PIN that made the unlock index did not write it".to_string(),
+                        )),
+                    }
                 }
             }
-        }
+        })
     }
 
     /// Writes 1 to the unlock index of `unlock` with the PIN: in a policy session, the pin branch
@@ -214,19 +215,19 @@ impl Tpm {
         check_proof_key_template(&k_public, "the PIN-proof key is not one this provider made")?;
         let k_private = Private::try_from(unlock.key.private.clone()).map_err(failed)?;
         let new_root = self.change_auth_bound(root, old, new, Some(unlock))?;
-        let primary = self.primary;
-        let k = self.load_under_primary(k_public.clone(), k_private)?;
         let old = auth_of(old)?;
         let new = auth_of(new)?;
+        let k = self.load_under_primary(k_public.clone(), k_private)?;
         // K is a keyed-hash key, which cannot receive a salt, so the session is salted to the
         // storage primary, as K's own creation was.
-        let changed = self.encrypted_session(primary).and_then(|session| {
-            let changed = self.context.tr_set_auth(k.into(), old).and_then(|()| {
-                self.context.execute_with_session(Some(session), |c| {
+        let changed = self.with_primary(|tpm, primary| {
+            let session = tpm.encrypted_session(primary)?;
+            let changed = tpm.context.tr_set_auth(k.into(), old).and_then(|()| {
+                tpm.context.execute_with_session(Some(session), |c| {
                     c.object_change_auth(k.into(), primary.into(), new)
                 })
             });
-            self.end(session);
+            tpm.end(session);
             changed.map_err(classify)
         });
         let _ = self.context.flush_context(k.into());
@@ -369,22 +370,23 @@ impl Tpm {
         agent_auth: &[u8; AUTH_BYTES],
         pin: &[u8; AUTH_BYTES],
     ) -> Result<(Blobs, [u8; 32]), TpmError> {
-        let primary = self.primary;
         let agent_public = Public::unmarshall(&agent.public).map_err(failed)?;
         let agent_private = Private::try_from(agent.private.clone()).map_err(failed)?;
-        let a = self.load_under_primary(agent_public, agent_private)?;
-        let branch = self.match_branch(unlock, primary, a, agent_auth);
-        let _ = self.context.flush_context(a.into());
-        let branch = branch?;
         let auth = auth_of(pin)?;
-        let session = self.encrypted_session(primary)?;
-        let created = self.context.execute_with_session(Some(session), |c| {
-            let template = root_template(Digest::try_from(branch.to_vec())?)?;
-            c.create(primary, template, Some(auth), None, None, None)
-        });
-        self.end(session);
-        let created = created.map_err(classify)?;
-        Ok((blobs_of(&created.out_public, &created.out_private)?, branch))
+        self.with_primary(|tpm, primary| {
+            let a = tpm.load_under_primary(agent_public, agent_private)?;
+            let branch = tpm.match_branch(unlock, primary, a, agent_auth);
+            let _ = tpm.context.flush_context(a.into());
+            let branch = branch?;
+            let session = tpm.encrypted_session(primary)?;
+            let created = tpm.context.execute_with_session(Some(session), |c| {
+                let template = root_template(Digest::try_from(branch.to_vec())?)?;
+                c.create(primary, template, Some(auth), None, None, None)
+            });
+            tpm.end(session);
+            let created = created.map_err(classify)?;
+            Ok((blobs_of(&created.out_public, &created.out_private)?, branch))
+        })
     }
 
     /// The digest of R's match branch, from a trial session on the written U of `unlock`, with A
@@ -526,14 +528,15 @@ impl Tpm {
         agent_private: Private,
         agent_auth: &[u8; AUTH_BYTES],
     ) -> Result<Unlock, TpmError> {
-        let primary = self.primary;
         let pin_auth = auth_of(pin)?;
-        let session = self.encrypted_session(r)?;
-        let created = self.context.execute_with_session(Some(session), |c| {
-            c.create(primary, proof_template()?, Some(pin_auth), None, None, None)
-        });
-        self.end(session);
-        let created = created.map_err(classify)?;
+        let created = self.with_primary(|tpm, primary| {
+            let session = tpm.encrypted_session(r)?;
+            let created = tpm.context.execute_with_session(Some(session), |c| {
+                c.create(primary, proof_template()?, Some(pin_auth), None, None, None)
+            });
+            tpm.end(session);
+            created.map_err(classify)
+        })?;
         let key = blobs_of(&created.out_public, &created.out_private)?;
 
         let k = self.load_under_primary(created.out_public, created.out_private)?;
@@ -918,18 +921,6 @@ impl Tpm {
                 self.close_index(handle);
             }
         }
-    }
-
-    /// Loads a key of the storage primary from its two halves.
-    pub(super) fn load_under_primary(
-        &mut self,
-        public: Public,
-        private: Private,
-    ) -> Result<KeyHandle, TpmError> {
-        let primary = self.primary;
-        self.context
-            .execute_with_nullauth_session(|c| c.load(primary, private, public))
-            .map_err(classify)
     }
 
     /// A policy session of `kind` (`Trial` to compute a digest, `Policy` to use one), unsalted:

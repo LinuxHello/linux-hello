@@ -9,10 +9,35 @@ use zeroize::Zeroizing;
 use super::*;
 use crate::audit::{AuditSink, Event};
 use crate::bus::ctap::{Cancel, Command, Fields};
+use crate::pinlock::service::Limits;
+use crate::pinlock::store::PinLockFile;
 use crate::webauthn::{encode_credential_id, rp_id_hash, FLAG_AT, FLAG_UP, FLAG_UV};
+
+/// When every PIN of these tests comes.
+const AT: u64 = 1_000;
+
+/// A PIN lock that one wrong PIN locks for ten minutes, and the directory of its file.
+fn pin_lock() -> (Arc<PinLockService>, tempfile::TempDir) {
+    let dir = crate::private_tempdir();
+    let limits = Limits {
+        max_attempts: 1,
+        lockout_secs: 600,
+        max_lockout_secs: 86_400,
+    };
+    let file = PinLockFile::new(dir.path().join("pinlock.toml"), me());
+    (Arc::new(PinLockService::start(file, limits)), dir)
+}
+
+/// The PIN `auth` typed by user 1000, with its try counted in `lock`.
+fn typed(lock: &Arc<PinLockService>, auth: Auth) -> Gesture {
+    let attempt = lock.reserve_shared(1000, AT).expect("a try");
+    Gesture::Pin(TypedPin::new(auth, attempt, AT))
+}
 
 /// A presence check that answers as told and counts its calls.
 struct FakePresence {
+    lock: Arc<PinLockService>,
+    _dir: tempfile::TempDir,
     verify: bool,
     answer: Result<(), NoGesture>,
     asked: Mutex<u32>,
@@ -22,7 +47,10 @@ struct FakePresence {
 
 impl FakePresence {
     fn new(answer: Result<(), NoGesture>) -> Self {
+        let (lock, dir) = pin_lock();
         Self {
+            lock,
+            _dir: dir,
             verify: true,
             answer,
             asked: Mutex::new(0),
@@ -39,7 +67,8 @@ impl Presence for FakePresence {
     fn ask(&self, _uid: u32, _rp_id: &str, _cancel: &Cancel) -> Result<Gesture, NoGesture> {
         *self.asked.lock().unwrap() += 1;
         self.log.lock().unwrap().push("ask");
-        self.answer.map(|()| Gesture::Pin(Zeroizing::new([5; 32])))
+        self.answer
+            .map(|()| typed(&self.lock, Zeroizing::new([5; 32])))
     }
 }
 
@@ -51,6 +80,12 @@ struct FakeKeys {
     signs: Vec<Vec<u8>>,
     /// The user has no PIN record, so there is no root key.
     no_record: bool,
+    /// The PIN is a wrong one.
+    wrong_pin: bool,
+    /// How often the PIN was checked on its own.
+    checks: Mutex<u32>,
+    /// That check gets no answer.
+    no_check: bool,
 }
 
 /// The public part of the root key of `FakeKeys`.
@@ -61,6 +96,14 @@ impl PasskeyKeys for FakeKeys {
         (!self.no_record).then(|| ROOT.to_vec())
     }
 
+    fn pin_opens(&self, _uid: u32, _pin: &TypedPin) -> Result<bool, ClientError> {
+        *self.checks.lock().unwrap() += 1;
+        if self.no_check {
+            return Err(ClientError::Failed);
+        }
+        Ok(!self.wrong_pin)
+    }
+
     fn make(
         &self,
         _uid: u32,
@@ -68,6 +111,9 @@ impl PasskeyKeys for FakeKeys {
         _rp_id_hash: [u8; 32],
     ) -> Result<Option<MadeCredential>, ClientError> {
         *self.makes.lock().unwrap() += 1;
+        if self.wrong_pin {
+            return Ok(None);
+        }
         let mut public = [1; 65];
         public[0] = 0x04;
         Ok(Some(MadeCredential {
@@ -87,6 +133,9 @@ impl PasskeyKeys for FakeKeys {
         _digest: [u8; 32],
     ) -> Result<Option<[u8; 64]>, ClientError> {
         self.signs_tried.lock().unwrap().push(key.public.clone());
+        if self.wrong_pin {
+            return Ok(None);
+        }
         if self.signs.contains(&key.public) {
             Ok(Some([0x11; 64]))
         } else {
@@ -423,6 +472,119 @@ fn assertion_tries_at_most_eight_ids_and_stops_at_the_first_signature() {
     );
 }
 
+/// The keys `signs`, asked with a wrong PIN or the right one.
+fn keys_for(wrong_pin: bool, signs: &[u8]) -> FakeKeys {
+    FakeKeys {
+        signs: signs.iter().map(|n| blobs(*n).public).collect(),
+        wrong_pin,
+        ..FakeKeys::default()
+    }
+}
+
+/// Whether user 1000 is locked out; the one try there is must be settled or given back.
+fn locked_out(s: &Setup) -> bool {
+    match s.presence.lock.reserve(1000, AT) {
+        Ok(_) => false,
+        Err(crate::pinlock::PinLockError::Locked { .. }) => true,
+        Err(other) => panic!("the try is neither settled nor given back: {other:?}"),
+    }
+}
+
+#[test]
+fn a_wrong_pin_is_counted_once_and_ends_the_request() {
+    let sign_in = assertion(vec![id(2), id(3), id(4)], true);
+    for (command, params) in [
+        (Command::GetAssertion, &sign_in),
+        (Command::MakeCredential, &creation(true)),
+    ] {
+        let s = setup(
+            FakePresence::new(Ok(())),
+            keys_for(true, &[2, 3, 4]),
+            RpProvider::Tpm,
+        );
+        let (status, fields) = run(&s, command, params);
+        assert_eq!(status, OPERATION_DENIED);
+        assert!(fields.is_empty());
+        assert!(locked_out(&s), "the wrong PIN counts");
+        let asked = s.keys.signs_tried.lock().unwrap().len() as u32
+            + *s.keys.makes.lock().unwrap()
+            + *s.keys.checks.lock().unwrap();
+        assert_eq!(asked, 1, "each question would count in the TPM's lockout");
+    }
+}
+
+#[test]
+fn a_right_pin_is_checked_by_the_key_operation_alone() {
+    let known = assertion(vec![id(2)], true);
+    for (command, params) in [
+        (Command::GetAssertion, &known),
+        (Command::MakeCredential, &creation(true)),
+    ] {
+        let s = setup(
+            FakePresence::new(Ok(())),
+            keys_for(false, &[2]),
+            RpProvider::Tpm,
+        );
+        let (status, _) = run(&s, command, params);
+        assert_eq!(status, ctap_status::OK);
+        assert!(!locked_out(&s));
+        assert_eq!(*s.keys.checks.lock().unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_right_pin_clears_the_count_even_when_the_signature_fails() {
+    // No passkey signs, so nothing but a check of its own tells whether the PIN was right.
+    let s = setup(
+        FakePresence::new(Ok(())),
+        keys_for(false, &[]),
+        RpProvider::Tpm,
+    );
+    let known = assertion(vec![id(2), id(3)], true);
+    let (status, _) = run(&s, Command::GetAssertion, &known);
+    assert_eq!(status, ctap_status::NO_CREDENTIALS);
+    assert_eq!(*s.keys.checks.lock().unwrap(), 1);
+    assert!(!locked_out(&s));
+}
+
+#[test]
+fn a_wrong_pin_is_never_told_that_a_passkey_is_excluded() {
+    for (wrong_pin, answer) in [(true, OPERATION_DENIED), (false, CREDENTIAL_EXCLUDED)] {
+        let s = setup(
+            FakePresence::new(Ok(())),
+            keys_for(wrong_pin, &[]),
+            RpProvider::Tpm,
+        );
+        let (status, _) = run(
+            &s,
+            Command::MakeCredential,
+            &creation_excluding(vec![id(2)]),
+        );
+        assert_eq!(status, answer);
+        assert_eq!(locked_out(&s), wrong_pin);
+        assert_eq!(*s.keys.checks.lock().unwrap(), 1);
+        assert_eq!(*s.keys.makes.lock().unwrap(), 0, "no key is made");
+    }
+}
+
+#[test]
+fn a_pin_that_could_not_be_checked_gives_its_try_back_and_answers_nothing() {
+    for (command, params) in [
+        (Command::GetAssertion, assertion(vec![id(2)], true)),
+        (Command::MakeCredential, creation_excluding(vec![id(2)])),
+    ] {
+        let keys = FakeKeys {
+            no_check: true,
+            ..FakeKeys::default()
+        };
+        let s = setup(FakePresence::new(Ok(())), keys, RpProvider::Tpm);
+        let (status, fields) = run(&s, command, &params);
+        assert_eq!(status, OPERATION_DENIED);
+        assert!(fields.is_empty());
+        assert!(!locked_out(&s));
+    }
+}
+
 #[test]
 fn waiting_is_called_before_the_presence_check() {
     let s = setup(
@@ -511,6 +673,10 @@ fn my_gid() -> u32 {
 struct SoftKeys {
     /// Dropped to stop the provider's thread.
     _stop: mpsc::Sender<()>,
+    /// One message for each request the provider has answered.
+    served: mpsc::Receiver<()>,
+    /// Where the user's PINs are counted, and the directory of its file.
+    lock: (Arc<PinLockService>, tempfile::TempDir),
     /// Kept here and not in the provider's thread, which may still wait for a caller when the tests
     /// end: nothing would stop the TPM then, and it would run on after the tests.
     _soft: linuxhello_tpm_provider::testing::SoftTpm,
@@ -535,9 +701,11 @@ impl SoftKeys {
         let socket = dir.path().join("tpm.sock");
         let mut server = Server::bind(&socket, me(), me(), my_gid(), soft.open()).unwrap();
         let (stop, stopped) = mpsc::channel::<()>();
+        let (answered, served) = mpsc::channel();
         std::thread::spawn(move || {
             while stopped.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
                 let _ = server.serve_one();
+                let _ = answered.send(());
             }
         });
         let agent = window.then(|| {
@@ -550,6 +718,8 @@ impl SoftKeys {
         });
         let started = Self {
             _stop: stop,
+            served,
+            lock: pin_lock(),
             _soft: soft,
             dir,
             agent,
@@ -596,7 +766,7 @@ impl SoftKeys {
     fn answer(&self, pin: &[u8], command: Command, params: &Fields) -> (u8, Fields) {
         PasskeyBackend::new(
             Arc::new(self.keys()),
-            Arc::new(EntersPin(self.auth(pin))),
+            Arc::new(EntersPin(Arc::clone(&self.lock.0), self.auth(pin))),
             Arc::new(|_, _| TPM),
             Arc::new(Audit::none()),
         )
@@ -605,8 +775,8 @@ impl SoftKeys {
     }
 }
 
-/// A user who enters the PIN with this authorisation at every prompt.
-struct EntersPin(Auth);
+/// A user who enters the PIN with this authorisation at every prompt, counted in this lock.
+struct EntersPin(Arc<PinLockService>, Auth);
 
 impl Presence for EntersPin {
     fn can_verify(&self, _uid: u32) -> bool {
@@ -614,7 +784,7 @@ impl Presence for EntersPin {
     }
 
     fn ask(&self, _uid: u32, _rp_id: &str, _cancel: &Cancel) -> Result<Gesture, NoGesture> {
-        Ok(Gesture::Pin(self.0.clone()))
+        Ok(typed(&self.0, self.1.clone()))
     }
 }
 
@@ -624,7 +794,7 @@ fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
         return;
     };
     let keys = soft.keys();
-    let pin = Gesture::Pin(soft.auth(b"1234"));
+    let pin = typed(&soft.lock.0, soft.auth(b"1234"));
 
     let here = rp_id_hash("github.com");
     let made = keys.make(1000, &pin, here).unwrap().unwrap();
@@ -649,6 +819,38 @@ fn tpm_keys_make_a_credential_that_signs_for_its_relying_party_only() {
     assert!(!matches!(elsewhere, Ok(Some(_))), "{elsewhere:?}");
     // Without an unlock index a match gesture opens nothing.
     assert!(matches!(keys.make(1000, &Gesture::Match, here), Ok(None)));
+}
+
+#[test]
+fn a_pin_sign_in_asks_the_provider_once() {
+    let Some(soft) = SoftKeys::start(b"1234", true) else {
+        return;
+    };
+    // How many requests the provider answered since the last count.
+    let requests = || {
+        let quiet = std::time::Duration::from_millis(300);
+        std::iter::from_fn(|| soft.served.recv_timeout(quiet).ok()).count()
+    };
+    let (status, fields) = soft.answer(b"1234", Command::MakeCredential, &creation(true));
+    assert_eq!(status, ctap_status::OK);
+    let id = created_id(&bytes(&fields, "auth_data"));
+    let sign_in = assertion(vec![id.clone()], true);
+    requests();
+    let (status, _) = soft.answer(b"1234", Command::GetAssertion, &sign_in);
+    assert_eq!(status, ctap_status::OK);
+    assert_eq!(requests(), 1, "the signature is the check");
+    assert!(soft.lock.0.check(1000, AT).is_ok());
+
+    // An excluded passkey is told only to the right PIN, which takes a check of its own.
+    let excluding = creation_excluding(vec![id]);
+    let (status, _) = soft.answer(b"1234", Command::MakeCredential, &excluding);
+    assert_eq!(status, CREDENTIAL_EXCLUDED);
+    assert_eq!(requests(), 1);
+    // A wrong PIN is asked once as well, and counts in the lock.
+    let (status, _) = soft.answer(b"9999", Command::GetAssertion, &sign_in);
+    assert_eq!(status, OPERATION_DENIED);
+    assert_eq!(requests(), 1);
+    assert!(soft.lock.0.check(1000, AT).is_err());
 }
 
 #[test]

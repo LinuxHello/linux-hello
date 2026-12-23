@@ -386,6 +386,31 @@ fn concurrent_wrong_pins_of_one_user_never_get_more_tries_than_the_limit() {
 }
 
 #[test]
+fn a_try_that_is_handed_on_counts_until_it_is_settled() {
+    let dir = crate::private_tempdir();
+    let limits = Limits {
+        max_attempts: 1,
+        ..LIMITS
+    };
+    let service = Arc::new(PinLockService::start(file_in(&dir), limits));
+    let running = service.reserve_shared(1000, 1_000).unwrap();
+    // On another thread, as the answer of the TPM comes.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(matches!(
+                service.reserve_shared(1000, 1_000),
+                Err(PinLockError::Busy)
+            ));
+            drop(running);
+        });
+    });
+    let running = service.reserve_shared(1000, 1_000);
+    let running = running.expect("a try that got no answer is given back");
+    assert_eq!(running.failed(1_000), Ok(600));
+    assert!(service.reserve_shared(1000, 1_000).is_err(), "locked");
+}
+
+#[test]
 fn one_users_concurrent_wrong_pins_do_not_lock_another_user() {
     let dir = crate::private_tempdir();
     let service = PinLockService::start(file_in(&dir), LIMITS);
