@@ -4,18 +4,22 @@
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use linuxhello_agent::methods::pin::enrol::PinEnrolment;
+use linuxhello_agent::methods::pin::enrol::{PasskeyFiles, PinEnrolment};
 use linuxhello_agent::methods::pin::tpm::{EnrolError, TpmVerifier};
 use linuxhello_agent::methods::pin::{KeyProbe, PinInbox, PinMethod, PinVerifier, VerifyError};
 use linuxhello_agent::orchestrator::{Cancel, Method, MethodEnd};
+use linuxhello_agent::passkey::portable::{PortablePasskeys, Renewal};
 use linuxhello_agent::passkey::TpmKeys;
 use linuxhello_agent::pinkdf::Params;
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
 use linuxhello_agent::pinrecord::{PinRecordStore, RecordError};
 use linuxhello_agent::pinsocket::PinTarget;
+use linuxhello_kpxc_bridge::wire::Named;
 use linuxhello_tpm_provider::client::TpmClient;
 use linuxhello_tpm_provider::server::Server;
 use linuxhello_tpm_provider::testing::SoftTpm;
@@ -1267,4 +1271,196 @@ fn a_wrong_pin_before_any_set_up_leaves_no_sealed_password() {
         .seal_file_password(1000, b"9999", file_password(FILE_PASSWORD));
     assert_eq!(sealed, Err(EnrolError::WrongPin));
     assert!(!s.store().sealed_path(1000).exists());
+}
+
+/// A stand-in for the bridge and a file that [`FILE_PASSWORD`] opens. It answers once `gate` lets it.
+struct OneFile {
+    /// What is in the file.
+    holds: Mutex<Vec<Named>>,
+    /// Held by a test that wants the bridge to be slow.
+    gate: Mutex<()>,
+    /// How often it opened the file.
+    opened: AtomicUsize,
+}
+
+impl PasskeyFiles for OneFile {
+    fn set_up(&self, _uid: u32, _password: Zeroizing<String>) -> bool {
+        true
+    }
+
+    fn list(&self, uid: u32, password: Zeroizing<String>) -> Option<Vec<Named>> {
+        assert_eq!(uid, 1000);
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        let _open = self.gate.lock().unwrap();
+        (password.as_str() == FILE_PASSWORD).then(|| self.holds.lock().unwrap().clone())
+    }
+}
+
+fn named(website: u8, id: u8) -> Named {
+    Named {
+        relying_party_hash: [website; 32],
+        credential_id: vec![id; 32],
+    }
+}
+
+/// The stack with a list of portable passkeys, a file with one passkey in it, and a PIN set.
+fn with_list(
+    s: &Stack,
+) -> (
+    TpmVerifier,
+    Arc<PortablePasskeys>,
+    Arc<OneFile>,
+    Arc<Renewal>,
+) {
+    let file = Arc::new(OneFile {
+        holds: Mutex::new(vec![named(1, 1)]),
+        gate: Mutex::new(()),
+        opened: AtomicUsize::new(0),
+    });
+    let list = Arc::new(PortablePasskeys::new(&s.records, me()));
+    let files = Arc::clone(&file) as Arc<dyn PasskeyFiles>;
+    let renewal = Arc::new(Renewal::new(Arc::clone(&list), s.store(), &s.socket, files));
+    let verifier = TpmVerifier::new(s.store(), &s.socket)
+        .with_params(Params::MINIMUM)
+        .with_portable_passkeys(Arc::clone(&renewal));
+    verifier.enrol(1000, b"1234").unwrap();
+    (verifier, list, file, renewal)
+}
+
+/// Waits for `done`, for at most ten seconds.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < until, "{what} did not happen in time");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// P-88: see `docs/security/properties.md`.
+#[test]
+fn the_list_of_portable_passkeys_is_renewed_at_the_set_up_and_at_a_pin_entry() {
+    let Some(s) = stack() else { return };
+    let (verifier, list, file, _) = with_list(&s);
+    // Before the file is set up there is no password, so nothing is asked.
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert_eq!(list.load(1000), Ok(vec![]));
+    verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    wait_until("the first list", || {
+        list.load(1000) == Ok(vec![named(1, 1)])
+    });
+    assert_eq!(file.opened.load(Ordering::SeqCst), 1);
+
+    // The whole list is replaced: what is gone from the file is gone from the list.
+    *file.holds.lock().unwrap() = vec![named(2, 2), named(2, 3)];
+    assert_eq!(verifier.verify_and_open(1000, b"9999", true), Ok(false));
+    assert_eq!(verifier.verify_and_open(1000, b"1234", false), Ok(true));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        file.opened.load(Ordering::SeqCst),
+        1,
+        "a wrong PIN and a PIN that opens no window open no file"
+    );
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    wait_until("the renewal", || {
+        list.load(1000) == Ok(vec![named(2, 2), named(2, 3)])
+    });
+}
+
+#[test]
+fn a_slow_bridge_keeps_nobody_from_signing_in() {
+    let Some(s) = stack() else { return };
+    let (verifier, list, file, _) = with_list(&s);
+    let closed = file.gate.lock().unwrap();
+    verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    // The bridge has not answered yet, and the PIN has.
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert_eq!(list.load(1000), Ok(vec![]));
+    drop(closed);
+    wait_until("the list", || list.load(1000) == Ok(vec![named(1, 1)]));
+}
+
+/// P-88: see `docs/security/properties.md`.
+#[test]
+fn a_reset_deletes_the_list_and_a_renewal_under_way_does_not_bring_it_back() {
+    let Some(s) = stack() else { return };
+    let (verifier, list, file, renewal) = with_list(&s);
+    verifier
+        .seal_file_password(1000, b"1234", file_password(FILE_PASSWORD))
+        .unwrap();
+    wait_until("the list", || list.path(1000).exists());
+    let record = s.store().load(1000).unwrap().unwrap();
+    let auth = verifier.stretched(1000, b"1234").unwrap();
+
+    let closed = file.gate.lock().unwrap();
+    let before = file.opened.load(Ordering::SeqCst);
+    let late = std::thread::spawn(move || renewal.run(1000, record.blobs, None, auth));
+    wait_until("the late renewal", || {
+        file.opened.load(Ordering::SeqCst) > before
+    });
+    verifier.forget(1000).unwrap();
+    assert!(!list.path(1000).exists());
+    drop(closed);
+    late.join().unwrap();
+    assert!(!list.path(1000).exists());
+}
+
+/// P-88: see `docs/security/properties.md`.
+#[test]
+fn a_damaged_list_offers_no_portable_passkey() {
+    let directory = private_tempdir();
+    let list = PortablePasskeys::new(directory.path(), me());
+    let two = [named(1, 1), named(2, 2)];
+    list.replace(1000, &two, || true).unwrap();
+    assert_eq!(list.load(1000), Ok(two.to_vec()));
+    assert_eq!(list.load(1001), Ok(vec![]));
+    let path = list.path(1000);
+    let good = std::fs::read_to_string(&path).unwrap();
+    let hash = "01".repeat(32);
+    for bad in [
+        String::new(),
+        good.replace("version = 1", "version = 2"),
+        good.replacen(&hash, &hash[2..], 1),
+        good.replacen(&hash, "", 2),
+        format!("more = 1\n{good}"),
+        good[..good.len() - 4].to_string(),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(list.load(1000), Err(RecordError::Untrusted));
+    }
+    std::fs::write(&path, &good).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(list.load(1000), Err(RecordError::Untrusted));
+}
+
+/// P-88: see `docs/security/properties.md`.
+#[test]
+fn the_list_holds_no_key_and_no_name() {
+    let directory = private_tempdir();
+    let list = PortablePasskeys::new(directory.path(), me());
+    list.replace(1000, &[named(1, 1)], || true).unwrap();
+    let mode = std::fs::metadata(list.path(1000)).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    // A version and, for each passkey, two texts of digits: the hash and the ID.
+    let text = std::fs::read_to_string(list.path(1000)).unwrap();
+    let digits = format!("[\"{0}\", \"{0}\"]", "01".repeat(32));
+    assert_eq!(text, format!("version = 1\npasskeys = [{digits}]\n"));
+}
+
+/// The largest list that the bridge can send is one the Agent can read again.
+#[test]
+fn the_largest_list_of_the_bridge_fits() {
+    let directory = private_tempdir();
+    let list = PortablePasskeys::new(directory.path(), me());
+    // An ID of one byte takes the most punctuation for each byte of the bridge's answer.
+    let one = Named {
+        relying_party_hash: [1; 32],
+        credential_id: vec![1],
+    };
+    let most = vec![one; linuxhello_kpxc_bridge::wire::MAX_ANSWER / 35];
+    list.replace(1000, &most, || true).unwrap();
+    assert_eq!(list.load(1000).unwrap().len(), most.len());
 }

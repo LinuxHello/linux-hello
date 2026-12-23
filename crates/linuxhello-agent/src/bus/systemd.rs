@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use linuxhello_kpxc_bridge::client::{self, ClientError};
-use linuxhello_kpxc_bridge::wire::{Answer, Operation, Request};
+use linuxhello_kpxc_bridge::wire::{Answer, Named, Operation, Request};
 use zbus::fdo::{self, ConnectionCredentials};
 use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::DynamicType;
@@ -209,6 +209,23 @@ impl PasskeyFiles for SystemdBridge {
             Err(error) => {
                 eprintln!("linuxhello-agent: the passkey file was not set up: {error}");
                 false
+            }
+        }
+    }
+
+    fn list(&self, uid: u32, password: Zeroizing<String>) -> Option<Vec<Named>> {
+        let request = Request {
+            password,
+            operation: Operation::ListAll,
+        };
+        match self.ask(uid, &request) {
+            Ok(Answer::AllListed(passkeys)) => Some(passkeys),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!(
+                    "linuxhello-agent: the list of portable passkeys was not renewed: {error}"
+                );
+                None
             }
         }
     }

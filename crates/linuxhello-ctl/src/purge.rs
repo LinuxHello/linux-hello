@@ -4,7 +4,8 @@
 //! A uid can be given to a new account after the old one is deleted. The new account would then
 //! find the old one's policy layer, PIN record and list of passkeys in the Agent's state directory.
 //! `purge` removes `policy.toml`, `pin-root.toml`, `passkey-file.toml` (the sealed password of the
-//! person's passkey file, never that file itself) and `credentials.toml` (the Credential Index,
+//! person's passkey file, never that file itself), `portable-passkeys.toml` (the list of what is in
+//! it) and `credentials.toml` (the Credential Index,
 //! with websites and account names) in `<state root>/<uid>`, and then the directory when nothing
 //! else is left in it. It touches nothing of any other uid, never follows a
 //! link, never claims success it did not have and is safe to repeat
@@ -35,6 +36,10 @@ const PIN_RECORD_FILE: &str = "pin-root.toml";
 /// The name of the sealed password of the passkey file (`FILE_NAME` in the Agent's
 /// `pinrecord/sealed.rs`, which is private there).
 const SEALED_PASSWORD_FILE: &str = "passkey-file.toml";
+
+/// The name of the list of portable passkeys (`FILE_NAME` in the Agent's `passkey/portable.rs`, which is
+/// private there).
+const PORTABLE_LIST_FILE: &str = "portable-passkeys.toml";
 
 /// The name of the Credential Index, the list of the user's passkeys (`FILE_NAME` in the Agent's
 /// `credindex.rs`, which is private there; `the_index_name_is_the_agents` compares them).
@@ -88,6 +93,7 @@ pub fn run(
         LAYER_FILE,
         PIN_RECORD_FILE,
         SEALED_PASSWORD_FILE,
+        PORTABLE_LIST_FILE,
         INDEX_FILE,
     ] {
         match rustix::fs::unlinkat(&directory, name, AtFlags::empty()).map_err(io::Error::from) {
@@ -164,6 +170,7 @@ mod tests {
         fs::write(dir.join(PIN_RECORD_FILE), format!("record of {uid}")).unwrap();
         fs::write(dir.join(INDEX_FILE), format!("passkeys of {uid}")).unwrap();
         fs::write(dir.join(SEALED_PASSWORD_FILE), format!("sealed of {uid}")).unwrap();
+        fs::write(dir.join(PORTABLE_LIST_FILE), format!("list of {uid}")).unwrap();
     }
 
     #[test]

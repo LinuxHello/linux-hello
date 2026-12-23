@@ -30,12 +30,14 @@ use linuxhello_agent::bus::{
 use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::face::{infrared_required, FaceHelper, FaceMethod};
 use linuxhello_agent::methods::fingerprint::{FingerprintMethod, Fprintd};
+use linuxhello_agent::methods::pin::enrol::PasskeyFiles;
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
 use linuxhello_agent::methods::pin::{
     opens_window, CachedKeyProbe, KeyAwareVerifier, KeyProbe, PinInbox, PinMethod, PinVerifier,
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
+use linuxhello_agent::passkey::portable::{PortablePasskeys, Renewal};
 use linuxhello_agent::passkey::window::{
     fingerprint_may_answer, Desk, PinCheck, SensorCheck, WindowPresence,
 };
@@ -386,7 +388,19 @@ async fn run() -> zbus::Result<()> {
         passkey_keys = passkey_keys.with_agent_key(Arc::clone(&agent));
         tpm = tpm.with_agent_key(agent);
     }
-    let tpm = Arc::new(tpm);
+    // The file of portable passkeys, which only the KeePassXC bridge opens (ADR-0035, #675), and the list
+    // of what is in it (#710). On a connection of its own, like the prompt window's.
+    let bridge: Arc<dyn PasskeyFiles> = Arc::new(SystemdBridge::new(
+        Connection::system().await?,
+        SOCKET_DIRECTORY,
+    ));
+    let agent_uid = rustix::process::getuid().as_raw();
+    let tpm = Arc::new(tpm.with_portable_passkeys(Arc::new(Renewal::new(
+        Arc::new(PortablePasskeys::new(USER_POLICY_ROOT, agent_uid)),
+        PinRecordStore::new(USER_POLICY_ROOT, agent_uid),
+        TPM_SOCKET,
+        Arc::clone(&bridge),
+    ))));
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
     let ctap_pending = Pending::default();
     // One index for the passkey requests and for `Reset`, so that both take turns writing it.
@@ -452,12 +466,7 @@ async fn run() -> zbus::Result<()> {
             }),
         }),
         polkit: Some(Polkit::default()),
-        // The file of portable passkeys, which only the KeePassXC bridge opens (ADR-0035, #675). On a
-        // connection of its own, like the prompt window's.
-        passkey_files: Some(Arc::new(SystemdBridge::new(
-            Connection::system().await?,
-            SOCKET_DIRECTORY,
-        ))),
+        passkey_files: Some(bridge),
         // A `sudo` or `session` caller must be at this machine for a sensor to start (ADR-0023,
         // amendment of 2026-11-23; R-04, #347): logind is asked on the system bus.
         session_probe: Some(Arc::new(LogindProbe::system())),

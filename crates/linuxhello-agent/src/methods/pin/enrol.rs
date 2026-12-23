@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linuxhello_dbus::{PromptReason, PromptResult};
+use linuxhello_kpxc_bridge::wire::Named;
 use linuxhello_tpm_provider::wire::Password;
 use zeroize::Zeroizing;
 
@@ -329,6 +330,12 @@ fn checked_pin(
 pub trait PasskeyFiles: Send + Sync {
     /// Whether the person `uid` now has a passkey file that `password` opens.
     fn set_up(&self, uid: u32, password: Zeroizing<String>) -> bool;
+
+    /// Every passkey in the file of `uid`, opened with `password`; `None` when it could not be read. A
+    /// stand-in that cannot do it says so.
+    fn list(&self, _uid: u32, _password: Zeroizing<String>) -> Option<Vec<Named>> {
+        None
+    }
 }
 
 /// Sets up the passkey file of the subject (ADR-0021, amendment of 2026-12-23): waits for the PIN and
