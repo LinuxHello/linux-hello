@@ -103,8 +103,8 @@ fn methods_of(
 
 /// The presence check of the passkey requests (#649; ADR-0020, ADR-0034): each request on `desk`
 /// opens the prompt window of its user and takes one gesture, the PIN or a fingerprint. The PIN is
-/// taken from the same `inbox`, counted in the same `lock` and checked by the same `verifier` as
-/// for a sign-in. The reader runs only when the policy from `policies` allows a fingerprint and
+/// taken from the same `inbox`, counted in the same `lock` and stretched by the same `verifier` as
+/// for a sign-in; the TPM judges it when the passkey is used. The reader runs only when the policy from `policies` allows a fingerprint and
 /// `keys` say that a match would open the root key.
 fn passkey_presence(
     desk: Arc<Desk>,

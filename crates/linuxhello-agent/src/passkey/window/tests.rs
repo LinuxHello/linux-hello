@@ -262,11 +262,12 @@ fn the_key_offers_verification_only_to_a_user_with_a_pin() {
     assert!(!rig.presence.can_verify(1001));
 }
 
-/// A verifier whose right PIN is `1234`; it counts how often it was asked and can wait for a word.
+/// A verifier that stretches every PIN to the same value; it counts how often it was asked and can
+/// wait for a word.
 struct Scripted {
     asked: Mutex<u32>,
     broken: bool,
-    /// Runs while the PIN is being checked.
+    /// Runs while the PIN is being stretched.
     during: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -279,17 +280,17 @@ impl PinVerifier for Scripted {
         panic!("a passkey request needs the stretched PIN");
     }
 
-    fn authorise(
+    fn stretched(
         &self,
         _uid: u32,
-        pin: &[u8],
-    ) -> Result<Option<linuxhello_tpm_provider::wire::Auth>, VerifyError> {
+        _pin: &[u8],
+    ) -> Result<linuxhello_tpm_provider::wire::Auth, VerifyError> {
         *self.asked.lock().unwrap() += 1;
         (self.during)();
         if self.broken {
             return Err(VerifyError);
         }
-        Ok((pin == b"1234").then(|| Zeroizing::new([7; 32])))
+        Ok(Zeroizing::new([7; 32]))
     }
 }
 
@@ -355,24 +356,27 @@ impl PinRig {
 }
 
 #[test]
-fn a_right_pin_answers_the_request_with_the_stretched_pin() {
+fn a_pin_answers_the_request_with_the_stretched_pin_and_its_counted_try() {
     let s = pin_rig(false, |_| {});
-    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
-    assert!(s.send(waiting.request, b"1234"));
-    match asked.join().unwrap() {
-        Ok(Gesture::Pin(auth)) => assert!(*auth == [7; 32]),
-        _ => panic!("the request got no PIN"),
-    }
-    assert!(s.lock.check(1000, 1_000).is_ok());
+    let typed = || {
+        let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
+        assert!(s.send(waiting.request, b"1234"));
+        match asked.join().unwrap() {
+            Ok(Gesture::Pin(pin)) => pin,
+            _ => panic!("the request got no PIN"),
+        }
+    };
+    let pin = typed();
+    assert!(*pin.auth == [7; 32]);
     assert_eq!(s.rig.calls(), [("start", 1000), ("stop", 1000)]);
-}
-
-#[test]
-fn a_wrong_pin_is_counted_and_ends_the_request() {
-    let s = pin_rig(false, |_| {});
-    let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
-    assert!(s.send(waiting.request, b"0000"));
-    assert!(matches!(asked.join().unwrap(), Err(NoGesture::Refused)));
+    // The one try there is runs until the TPM has answered.
+    assert!(s.lock.reserve(1000, 1_000).is_err(), "the try is counted");
+    drop(pin);
+    assert!(s.lock.reserve(1000, 1_000).is_ok(), "no answer, no count");
+    // The answer settles it.
+    assert!(typed().settle(Some(true)));
+    assert!(s.lock.check(1000, 1_000).is_ok());
+    assert!(!typed().settle(Some(false)));
     assert!(s.lock.check(1000, 1_000).is_err(), "the wrong PIN counts");
 }
 
@@ -387,7 +391,7 @@ fn a_locked_user_is_refused_before_the_tpm_is_asked() {
 }
 
 #[test]
-fn a_tpm_that_does_not_answer_refuses_the_request_and_counts_nothing() {
+fn a_pin_that_cannot_be_stretched_refuses_the_request_and_counts_nothing() {
     let s = pin_rig(true, |_| {});
     let (waiting, asked) = s.rig.ask(1000, "example.org", &Cancel::default());
     assert!(s.send(waiting.request, b"1234"));
@@ -415,7 +419,7 @@ fn a_pin_that_arrives_after_the_request_ended_is_dropped() {
 }
 
 #[test]
-fn a_refusal_while_the_pin_is_checked_wins_over_the_pin() {
+fn a_refusal_while_the_pin_is_stretched_wins_over_the_pin() {
     let s = pin_rig(false, |desk| {
         let request = desk.waiting(1000).expect("it waits").request;
         desk.answer(1000, request, Err(NoGesture::Refused)).unwrap();
