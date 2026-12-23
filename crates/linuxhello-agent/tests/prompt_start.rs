@@ -8,7 +8,9 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{connect, run, Daemon};
-use linuxhello_agent::bus::systemd::{prompt_ended, start_prompt, stop_prompt, PromptUnitError};
+use linuxhello_agent::bus::systemd::{
+    prompt_ended, start_bridge, start_prompt, stop_prompt, PromptUnitError, SystemdBridge,
+};
 use zbus::connection::Builder;
 use zbus::{fdo, OwnedObjectPath};
 
@@ -180,4 +182,48 @@ fn the_agent_profile_allows_the_prompts_calls_to_systemd_and_no_other() {
     let others = normal.replace(wanted, "");
     assert!(!others.contains("org.freedesktop.systemd1"), "{others}");
     assert!(!others.contains("/org/freedesktop/systemd1"), "{others}");
+}
+
+#[test]
+fn the_agent_starts_only_the_bridge_socket_of_the_persons_uid() {
+    let daemon = Daemon::start();
+    run(async {
+        let (_fake, asked) = systemd(&daemon, false).await;
+        let agent = connect(&daemon).await;
+        start_bridge(&agent, 1000).await.expect("started");
+        for uid in [0, 999] {
+            let refused = start_bridge(&agent, uid).await;
+            assert!(matches!(refused, Err(PromptUnitError::NotAPerson)));
+        }
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(
+                "StartUnit",
+                "linuxhello-kpxc-bridge@1000.socket".to_string(),
+                "replace".to_string()
+            )]
+        );
+    });
+}
+
+#[test]
+fn a_bridge_systemd_does_not_start_is_not_asked() {
+    use linuxhello_kpxc_bridge::client::{socket_of, ClientError};
+    use linuxhello_kpxc_bridge::wire::{Operation, Request};
+    let daemon = Daemon::start();
+    let directory = tempfile::tempdir().unwrap();
+    // Something listens where the socket would be: it must never be sent the password.
+    let trap = std::os::unix::net::UnixListener::bind(socket_of(directory.path(), 1000)).unwrap();
+    trap.set_nonblocking(true).unwrap();
+    run(async {
+        let (_fake, _asked) = systemd(&daemon, true).await;
+        let bridge = SystemdBridge::new(connect(&daemon).await, directory.path());
+        let request = Request {
+            password: zeroize::Zeroizing::new("a password".into()),
+            operation: Operation::SetUp,
+        };
+        let answer = std::thread::spawn(move || bridge.ask(1000, &request)).join();
+        assert_eq!(answer.unwrap(), Err(ClientError::Failed));
+        assert!(trap.accept().is_err(), "nobody connected");
+    });
 }

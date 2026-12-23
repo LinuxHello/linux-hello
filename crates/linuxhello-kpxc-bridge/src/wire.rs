@@ -20,6 +20,7 @@ use std::io::{self, Read, Write};
 
 use zeroize::Zeroizing;
 
+#[cfg(feature = "database")]
 use crate::database::Error;
 
 /// The largest request, in bytes. A longer one is refused unread.
@@ -161,6 +162,7 @@ impl Refusal {
     }
 }
 
+#[cfg(feature = "database")]
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         match error {

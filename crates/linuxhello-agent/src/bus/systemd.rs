@@ -14,6 +14,10 @@
 //! the caller is at most [`PromptPeer::Unpinned`].
 //!
 //! A successful answer means that systemd accepted the job, not that the window is up.
+//! It also starts the socket of the KeePassXC bridge, the program that opens a person's file of
+//! portable passkeys, and asks the bridge over it ([`SystemdBridge`], ADR-0035; #700). That socket is
+//! left as it is afterwards: only root and the Agent can connect to it.
+//!
 //! [`SystemdWindow`] and [`window_check`] join this to the waiting requests and to the window's calls
 //! (#639), and the Agent's `main` uses both (#649).
 //!
@@ -21,9 +25,12 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use linuxhello_kpxc_bridge::client::{self, ClientError};
+use linuxhello_kpxc_bridge::wire::{Answer, Request};
 use zbus::fdo::{self, ConnectionCredentials};
 use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::DynamicType;
@@ -43,7 +50,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// systemd's error for a unit it does not know.
 const NO_SUCH_UNIT: &str = "org.freedesktop.systemd1.NoSuchUnit";
 
-/// Why the unit was not started or stopped.
+/// Why a unit was not started or stopped.
 #[derive(Debug)]
 pub enum PromptUnitError {
     /// The uid is not a person's account, so systemd was not asked.
@@ -58,7 +65,7 @@ pub enum PromptUnitError {
 ///
 /// [`PromptUnitError`] when `uid` is below 1000 or systemd does not accept the job.
 pub async fn start_prompt(connection: &Connection, uid: u32) -> Result<(), PromptUnitError> {
-    ask(connection, "StartUnit", uid).await
+    ask(connection, "StartUnit", uid, &unit_name(uid)).await
 }
 
 /// Asks systemd to stop the prompt of `uid`.
@@ -67,7 +74,18 @@ pub async fn start_prompt(connection: &Connection, uid: u32) -> Result<(), Promp
 ///
 /// [`PromptUnitError`] when `uid` is below 1000 or systemd does not accept the job.
 pub async fn stop_prompt(connection: &Connection, uid: u32) -> Result<(), PromptUnitError> {
-    ask(connection, "StopUnit", uid).await
+    ask(connection, "StopUnit", uid, &unit_name(uid)).await
+}
+
+/// Asks systemd to start the socket of the KeePassXC bridge of `uid`. A socket that is there already
+/// stays as it is.
+///
+/// # Errors
+///
+/// [`PromptUnitError`] when `uid` is below 1000 or systemd does not accept the job.
+pub async fn start_bridge(connection: &Connection, uid: u32) -> Result<(), PromptUnitError> {
+    let unit = format!("linuxhello-kpxc-bridge@{uid}.socket");
+    ask(connection, "StartUnit", uid, &unit).await
 }
 
 /// Whether systemd says that it knows no prompt unit of `uid`. It forgets the unit when the window
@@ -87,13 +105,17 @@ fn unit_name(uid: u32) -> String {
     format!("linuxhello-prompt@{uid}.service")
 }
 
-/// One call of systemd's manager about the prompt unit of `uid`.
-async fn ask(connection: &Connection, member: &str, uid: u32) -> Result<(), PromptUnitError> {
+/// One call of systemd's manager about `unit`, a unit of `uid`.
+async fn ask(
+    connection: &Connection,
+    member: &str,
+    uid: u32,
+    unit: &str,
+) -> Result<(), PromptUnitError> {
     if uid < FIRST_PERSON_UID {
         return Err(PromptUnitError::NotAPerson);
     }
-    let unit = unit_name(uid);
-    let reply = manager(connection, member, &(unit.as_str(), "replace"))
+    let reply = manager(connection, member, &(unit, "replace"))
         .await
         .map_err(PromptUnitError::Systemd)?;
     reply
@@ -136,6 +158,40 @@ impl WindowUnit for SystemdWindow {
     fn ended(&self, uid: u32) -> bool {
         let asked = async { Some(prompt_ended(&self.connection, uid).await) };
         futures_lite::future::block_on(within_limit(asked)).unwrap_or(false)
+    }
+}
+
+/// The KeePassXC bridge as systemd's socket, one per person. A call blocks the thread it is made on,
+/// the one of the request that needs the bridge: at most five seconds for systemd, five for the socket
+/// to appear, and [`client::ANSWER_LIMIT`] for the answer.
+pub struct SystemdBridge {
+    /// The Agent's connection to the system bus.
+    connection: Connection,
+    /// Where systemd makes the sockets.
+    directory: PathBuf,
+}
+
+impl SystemdBridge {
+    /// The bridges that systemd starts, asked over `connection`, with their sockets in `directory`
+    /// ([`client::SOCKET_DIRECTORY`] outside a test).
+    #[must_use]
+    pub fn new(connection: Connection, directory: impl Into<PathBuf>) -> Self {
+        Self {
+            connection,
+            directory: directory.into(),
+        }
+    }
+
+    /// Asks the bridge of `uid` for one thing.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`]; [`ClientError::Failed`] also when systemd does not accept the start.
+    pub fn ask(&self, uid: u32, request: &Request) -> Result<Answer, ClientError> {
+        let started = async { start_bridge(&self.connection, uid).await.ok() };
+        futures_lite::future::block_on(within_limit(started)).ok_or(ClientError::Failed)?;
+        let socket = client::socket_of(&self.directory, uid);
+        client::ask(&socket, request, client::ANSWER_LIMIT)
     }
 }
 
