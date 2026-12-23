@@ -37,7 +37,7 @@ Choose a long password and keep it somewhere safe, for example in the database t
 | The command says | What it means |
 | :-- | :-- |
 | `The PIN is wrong.` | Nothing was changed. The try counts, as at a sign-in, and too many of them lock the PIN for a while. |
-| `The passkey file was not set up. Your PIN was right, …` | The password does not open the file, the file holds something besides passkeys, or the program that opens it did not run. An administrator can read which in the journal, with the command it names. |
+| `The passkey file was not set up. Your PIN was right, …` | The password does not open the file, the file holds something besides passkeys, or the program that opens it did not run. An administrator can read which in the system journal, the log of all system services, with the command it names. |
 | `This account has no PIN yet.` | Run `linuxhello-ctl pin set` first. |
 
 ## Use the file in KeePassXC as well
