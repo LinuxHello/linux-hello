@@ -14,7 +14,7 @@ date: 2026-12-23
 
 A *passkey* is a key that signs you in to a website without a password. Linux Hello knows two kinds. One kind is locked into this computer and can never leave it. The other kind is *portable*: you can copy it to another computer. This guide is about the file that holds the portable ones. After reading it you can set the file up, open it in the password manager KeePassXC, back it up, and avoid the one situation in which KeePassXC can lose a passkey.
 
-**What works today.** You can set the file up with a command, and Linux Hello then keeps its password. Linux Hello does **not** sign in to websites with these passkeys yet; that part is being built ([issue 580](https://github.com/LinuxHello/linux-hello/issues/580)). The prototype installer does not install the program that opens the file yet either ([issue 705](https://github.com/LinuxHello/linux-hello/issues/705)), so on a computer set up with it the command below ends with "The passkey file was not set up".
+**What works today.** You can set the file up with a command, and Linux Hello then keeps its password. Linux Hello does **not** sign in to websites with these passkeys yet; that part is being built ([issue 580](https://github.com/LinuxHello/linux-hello/issues/580)). Everything the set-up needs comes with the [prototype installer](prototype.md).
 
 ## What the file is
 
@@ -30,7 +30,7 @@ You need a Linux Hello PIN first. If you have none, run `linuxhello-ctl pin set`
 linuxhello-ctl passkey-file
 ```
 
-The command asks for your PIN and then for the password of the file. If there is no file yet, it asks for the new password twice and makes the file. If there is one, for example because you copied it from another computer, the password has to be the one that opens it. The command leaves an existing file as it is.
+You can do the same in System Settings, on the Linux Hello page, under "Passkeys you can copy". The command asks for your PIN and then for the password of the file. If there is no file yet, it asks for the new password twice and makes the file. If there is one, for example because you copied it from another computer, the password has to be the one that opens it. The command leaves an existing file as it is.
 
 Choose a long password and keep it somewhere safe, for example in the database that holds your other passwords. The file needs it on every other computer, and here after a reset. Your PIN cannot replace it. It may have up to 128 bytes, which is 128 plain letters and digits; an accented letter counts as two.
 

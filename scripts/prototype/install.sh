@@ -99,7 +99,7 @@ musl=$root/target/x86_64-unknown-linux-musl/release
 rel=$root/target/release
 if [[ $build == yes ]]; then
   step "building (release): the Agent and the CLI static, the provider and the PAM module for this system"
-  cargo build --release --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl -p linuxhello-face-helper
+  cargo build --release --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl -p linuxhello-face-helper -p linuxhello-kpxc-bridge
   cargo build --release -p linuxhello-tpm-provider -p pam-linuxhello
 fi
 plasma=$root/plasma/target/release
@@ -118,7 +118,7 @@ if [[ $greeter == yes && $build == yes ]]; then
   (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release)
   QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
 fi
-for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$musl/linuxhello-face-helper" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
+for f in "$musl/linuxhello-agent" "$musl/linuxhello-ctl" "$musl/linuxhello-face-helper" "$musl/linuxhello-kpxc-bridge" "$rel/linuxhello-tpm-provider" "$rel/libpam_linuxhello.so"; do
   [[ -f "$f" ]] || die "$f not found (run without --no-build)"
 done
 if ldd "$rel/linuxhello-tpm-provider" | grep -q "not found"; then
@@ -135,21 +135,27 @@ if id -nG linuxhello 2>/dev/null | tr ' ' '\n' | grep -qx tss; then sudo gpasswd
 sudo install -D -m755 "$musl/linuxhello-agent" /usr/libexec/linuxhello/linuxhello-agent
 sudo install -D -m755 "$rel/linuxhello-tpm-provider" /usr/libexec/linuxhello/linuxhello-tpm-provider
 sudo install -D -m755 "$musl/linuxhello-face-helper" /usr/libexec/linuxhello/linuxhello-face-helper
+sudo install -D -m755 "$musl/linuxhello-kpxc-bridge" /usr/libexec/linuxhello/linuxhello-kpxc-bridge
 sudo install -D -m755 "$musl/linuxhello-ctl" /usr/bin/linuxhello-ctl
 sudo install -D -m644 "$root/plasma/autostart/linuxhello-notify.desktop" /etc/xdg/autostart/linuxhello-notify.desktop
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Agent1.conf
 sudo install -D -m644 "$sec/dbus/io.github.LinuxHello.Agent1.service" /usr/share/dbus-1/system-services/io.github.LinuxHello.Agent1.service
 sudo install -m644 "$sec/apparmor/linuxhello-agent" /etc/apparmor.d/linuxhello-agent
 sudo install -m644 "$sec/apparmor/linuxhello-tpm-provider" /etc/apparmor.d/linuxhello-tpm-provider
+sudo install -m644 "$sec/apparmor/linuxhello-kpxc-bridge" /etc/apparmor.d/linuxhello-kpxc-bridge
 sudo install -m644 "$sec/apparmor/linuxhello-face-helper" /etc/apparmor.d/linuxhello-face-helper
 sudo install -m644 "$sec/apparmor/linuxhello-face-enrol" /etc/apparmor.d/linuxhello-face-enrol
 # Ubuntu 24.04 has polkit 124, which cannot name the caller's unit: it has rules of its own (#666).
 rules=$sec/polkit
 if [[ "$(. /etc/os-release && echo "$ID $VERSION_ID")" == "ubuntu 24.04" ]]; then rules=$rules/ubuntu-24.04; fi
 sudo install -D -m644 "$rules/50-linuxhello-agent.rules" /etc/polkit-1/rules.d/50-linuxhello-agent.rules
+# Only the Agent may start the KeePassXC bridge, which opens the person's passkey file (#674).
+sudo install -D -m644 "$rules/52-linuxhello-kpxc-bridge.rules" /etc/polkit-1/rules.d/52-linuxhello-kpxc-bridge.rules
 sudo install -D -m644 "$sec/polkit/io.github.LinuxHello.policy" /usr/share/polkit-1/actions/io.github.LinuxHello.policy
 sudo install -m644 "$sec/systemd/linuxhello-agent.service" /usr/lib/systemd/system/linuxhello-agent.service
 sudo install -m644 "$sec/systemd/linuxhello-tpm-provider.service" /usr/lib/systemd/system/linuxhello-tpm-provider.service
+sudo install -m644 "$sec/systemd/linuxhello-kpxc-bridge@.socket" "/usr/lib/systemd/system/linuxhello-kpxc-bridge@.socket"
+sudo install -m644 "$sec/systemd/linuxhello-kpxc-bridge@.service" "/usr/lib/systemd/system/linuxhello-kpxc-bridge@.service"
 sudo install -m644 "$sec/systemd/linuxhello-face.socket" /usr/lib/systemd/system/linuxhello-face.socket
 sudo install -m644 "$sec/systemd/linuxhello-face@.service" "/usr/lib/systemd/system/linuxhello-face@.service"
 sudo install -m644 "$sec/systemd/linuxhello-face-enrol.socket" /usr/lib/systemd/system/linuxhello-face-enrol.socket
@@ -191,7 +197,7 @@ if [[ $greeter == yes ]]; then
 fi
 
 step "loading the profiles and starting the services"
-sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
+sudo apparmor_parser -r /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-kpxc-bridge /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol
 sudo systemctl reload dbus
 sudo systemctl try-restart polkit || true
 sudo systemctl daemon-reload

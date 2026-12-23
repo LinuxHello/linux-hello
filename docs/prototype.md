@@ -23,6 +23,7 @@ The prototype has these parts, all built and tested in a virtual machine:
 - **The Agent**, a system service that runs the PIN, fingerprint and face checks and keeps the rules about which ones count. It runs as its own user, confined by an AppArmor profile (a set of kernel rules that limits what a program may touch); it refuses to start if that profile is not enforced.
 - **The TPM provider**, a second small service, the only one that talks to the TPM.
 - **`linuxhello-ctl`**, a command to set and change your PIN and to see what Linux Hello thinks of your account.
+- **The KeePassXC bridge**, a small program that opens the file in which you can keep passkeys that may be copied to another computer. It runs only while it answers a request. [Your passkey file](passkey-file.md) says how to set that file up.
 - **The PAM module**, `pam_linuxhello.so`. PAM (Pluggable Authentication Modules) is the library that `sudo`, the login screen and the lock screen use to ask "is this the user?". The module asks the Agent and passes its answer on.
 
 What it does **not** do yet: passkeys in the browser (the virtual security key exists only as an experiment), the system settings page of Plasma, and resetting a forgotten PIN (for now, uninstall with `--purge` and set a new one). A login screen of Linux Hello's own exists as an option (`--greeter`, below).
@@ -238,4 +239,4 @@ Answer 11 is Howdy's exit status for "no face matched in time"; answer 255 means
 scripts/prototype/uninstall.sh
 ```
 
-It removes the Linux Hello lines from the PAM files first, then the services and their files. Your PIN record stays in `/var/lib/linuxhello`, so a reinstall keeps your PIN; `--purge` deletes it too.
+It removes the Linux Hello lines from the PAM files first, then the services and their files. Your PIN record stays in `/var/lib/linuxhello`, so a reinstall keeps your PIN; `--purge` deletes it too. Your [passkey file](passkey-file.md), if you made one, stays in your home directory in both cases.
