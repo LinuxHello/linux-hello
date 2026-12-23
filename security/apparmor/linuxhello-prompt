@@ -35,6 +35,11 @@ profile linuxhello-prompt /usr/libexec/linuxhello/linuxhello-prompt flags=(attac
   /{etc,usr/lib}/os-release r,
   # The fonts of the system, and fontconfig's settings and cache.
   include <abstractions/fonts>
+  # The mouse pointer's pictures, which Qt draws itself under KWin 5 (Ubuntu 24.04). That release
+  # keeps the default theme's description in /etc.
+  /etc/X11/cursors/*.theme r,
+  /usr/share/icons/*/{cursor,index}.theme r,
+  /usr/share/icons/*/cursors/{,*} r,
 
   # Mesa, which draws the window with the processor: which EGL library to load, and its settings. It
   # also looks for a graphics card and for Vulkan; there is none in the unit, and it does without.
