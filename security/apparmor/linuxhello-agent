@@ -1,7 +1,8 @@
 # AppArmor profile of the Linux Hello Agent. Install as /etc/apparmor.d/linuxhello-agent and
 # load in enforce mode; the systemd unit refuses to start otherwise (AGENTS.md invariant 3).
-# It grants: the system bus, the TPM resource manager, its state directory and the read-only
-# admin policy. It grants no network, no capability, no ptrace and no access to home directories.
+# It grants: the system bus, the sockets of the other Linux Hello services, its state directory and
+# the read-only admin policy. The TPM is not among them: only the TPM provider opens it. It grants no
+# network, no capability, no ptrace and no access to home directories.
 abi <abi/4.0>,
 
 include <tunables/global>

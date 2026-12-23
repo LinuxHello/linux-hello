@@ -1,8 +1,8 @@
 //! The real sign-in methods the orchestrator runs (ADR-0023, amendment 2026-11-19, second part).
 //!
 //! Each method is a [`crate::orchestrator::Method`]: it can be asked "try to recognise this user"
-//! and "stop now". So far only the fingerprint method exists ([`fingerprint`]); face (Howdy) and
-//! PIN are later slices of #195.
+//! and "stop now". The three are the fingerprint ([`fingerprint`], through fprintd), the face
+//! ([`face`], through the face helper) and the PIN ([`pin`], through the TPM provider).
 //!
 //! C4 component: `methodOrch` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
