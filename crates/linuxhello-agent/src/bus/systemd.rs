@@ -39,6 +39,7 @@ use zeroize::Zeroizing;
 
 use super::WindowCheck;
 use crate::methods::pin::enrol::PasskeyFiles;
+use crate::passkey::portable::Bridge;
 use crate::passkey::window::WindowUnit;
 use crate::promptpeer::{is_the_agents_prompt, PromptPeer};
 
@@ -194,6 +195,12 @@ impl SystemdBridge {
         futures_lite::future::block_on(within_limit(started)).ok_or(ClientError::Failed)?;
         let socket = client::socket_of(&self.directory, uid);
         client::ask(&socket, request, client::ANSWER_LIMIT)
+    }
+}
+
+impl Bridge for SystemdBridge {
+    fn ask(&self, uid: u32, request: &Request) -> Result<Answer, ClientError> {
+        SystemdBridge::ask(self, uid, request)
     }
 }
 

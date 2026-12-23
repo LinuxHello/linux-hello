@@ -30,7 +30,7 @@ function introduction(fileJson) {
     var next = exists(fileJson) === true
         ? "You have such a file. Type its password once, and your computer's TPM keeps it for Linux Hello."
         : "Choose a password for the file and keep it somewhere safe: without it nobody can open the file, not even with your PIN.";
-    return what + next + " Signing in to websites with these passkeys is not possible yet.";
+    return what + next + " Linux Hello cannot make a passkey in the file yet; KeePassXC can.";
 }
 
 // The words for passkeyFileResult: how the last set-up ended.

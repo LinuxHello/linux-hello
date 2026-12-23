@@ -37,7 +37,7 @@ use linuxhello_agent::methods::pin::{
 };
 use linuxhello_agent::methods::username_of;
 use linuxhello_agent::orchestrator::Method;
-use linuxhello_agent::passkey::portable::{PortablePasskeys, Renewal};
+use linuxhello_agent::passkey::portable::{Bridge, PasskeyFile, PortablePasskeys, Renewal};
 use linuxhello_agent::passkey::window::{
     fingerprint_may_answer, Desk, PinCheck, SensorCheck, WindowPresence,
 };
@@ -390,17 +390,18 @@ async fn run() -> zbus::Result<()> {
     }
     // The file of portable passkeys, which only the KeePassXC bridge opens (ADR-0035, #675), and the list
     // of what is in it (#710). On a connection of its own, like the prompt window's.
-    let bridge: Arc<dyn PasskeyFiles> = Arc::new(SystemdBridge::new(
+    let bridge = Arc::new(SystemdBridge::new(
         Connection::system().await?,
         SOCKET_DIRECTORY,
     ));
     let agent_uid = rustix::process::getuid().as_raw();
-    let tpm = Arc::new(tpm.with_portable_passkeys(Arc::new(Renewal::new(
+    let renewal = Arc::new(Renewal::new(
         Arc::new(PortablePasskeys::new(USER_POLICY_ROOT, agent_uid)),
         PinRecordStore::new(USER_POLICY_ROOT, agent_uid),
         TPM_SOCKET,
-        Arc::clone(&bridge),
-    ))));
+        Arc::clone(&bridge) as Arc<dyn PasskeyFiles>,
+    ));
+    let tpm = Arc::new(tpm.with_portable_passkeys(Arc::clone(&renewal)));
     close_unlock_windows(Arc::clone(&tpm) as Arc<dyn Closer>);
     let ctap_pending = Pending::default();
     // One index for the passkey requests and for `Reset`, so that both take turns writing it.
@@ -422,6 +423,12 @@ async fn run() -> zbus::Result<()> {
     let policies_for_faces = store.clone();
     let policies_for_passkeys = store.clone();
     let passkey_keys = Arc::new(passkey_keys);
+    // The websites routed to KeePassXC sign in with the passkeys in the person's file (#580).
+    let portable = PasskeyFile::new(
+        Arc::clone(&passkey_keys),
+        renewal,
+        Arc::clone(&bridge) as Arc<dyn Bridge>,
+    );
     // The requests that wait for the prompt window: the presence check puts them there, and the
     // window's calls read them.
     let desk = Arc::new(Desk::default());
@@ -487,7 +494,8 @@ async fn run() -> zbus::Result<()> {
                 Arc::new(move |uid, rp_id| Route::of(&policies_for_passkeys.policy_of(uid), rp_id)),
                 Arc::new(Audit::journal()),
             )
-            .with_index(Arc::clone(&credential_index)),
+            .with_index(Arc::clone(&credential_index))
+            .with_portable(Arc::new(portable)),
         )),
         ctap_pending: Some(ctap_pending),
         // Only the window that systemd runs for a waiting request may make these calls (P-75).
