@@ -196,6 +196,58 @@ TestCase {
         }
     }
 
+    Component { id: other; Window { width: 100; height: 100; flags: Qt.Window; transientParent: null } }
+
+    function test_the_window_comes_back_when_another_takes_its_place() {
+        // As Chromium does with its own box, just after this window opened (#735).
+        var component = Qt.createComponent("../qml/Main.qml");
+        var window = createTemporaryObject(component, test, { quit: function () {} });
+        tryVerify(function () { return window.active; });
+        var thief = createTemporaryObject(other, test);
+        for (var i = 1; i <= window.most; i++) {
+            thief.visible = true;
+            thief.requestActivate();
+            tryCompare(window, "comebacks", i);
+            tryVerify(function () { return window.visible; });
+            window.requestActivate();
+            tryVerify(function () { return window.active; });
+        }
+        // Then it leaves the place to the other one.
+        thief.requestActivate();
+        tryVerify(function () { return !window.active; });
+        wait(400);
+        compare(window.comebacks, window.most);
+        verify(window.visible);
+    }
+
+    function test_the_window_stays_where_it_is_once_it_has_been_open_for_a_while() {
+        var component = Qt.createComponent("../qml/Main.qml");
+        var window = createTemporaryObject(component, test, { quit: function () {}, settle: 100 });
+        tryVerify(function () { return window.active; });
+        wait(200);
+        var thief = createTemporaryObject(other, test);
+        thief.visible = true;
+        thief.requestActivate();
+        tryVerify(function () { return !window.active; });
+        wait(400);
+        compare(window.comebacks, 0);
+    }
+
+    function test_a_typed_pin_survives_a_comeback() {
+        var component = Qt.createComponent("../qml/Main.qml");
+        var window = createTemporaryObject(component, test, { quit: function () {} });
+        var prompt = findChild(window, "prompt");
+        prompt.request.pin = true;
+        var field = findChild(prompt, "field");
+        field.text = "24";
+        window.away = true;
+        window.away = false;
+        tryVerify(function () { return window.visible; });
+        compare(field.text, "24");
+        verify(field.focus);
+        compare(prompt.request.calls.indexOf("refuse"), -1);
+    }
+
     function test_the_window_opens_only_when_it_knows_the_website() {
         // The compositor keeps the size a window opens with. One that opened before the Agent had
         // answered cut off a long name in the test VM.

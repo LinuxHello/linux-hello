@@ -92,11 +92,14 @@
 //! error, an index that cannot be trusted or a TPM in lockout never falls back to anything
 //! (`an_untrusted_index_fails_closed_with_0x2e`).
 //!
+//! A refusal is final: the same request is not asked again (`refusals.rs`, #738).
+//!
 //! C4 component: `dbusApi` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl)): it answers the `Ctap*` members. The model has no Agent component for the CTAP back end yet (ADR-0033, point 8; drift noted in #592).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use linuxhello_dbus::{ctap_status, passkey_notice};
 use linuxhello_kpxc_bridge::wire::Named;
@@ -119,9 +122,11 @@ use crate::webauthn::{
 };
 
 pub mod portable;
+pub mod refusals;
 pub mod window;
 
 use portable::{NewPasskey, NoSignature, PortableKeys, SignIn};
+use refusals::Refusals;
 
 #[cfg(test)]
 mod tests;
@@ -556,6 +561,8 @@ pub struct PasskeyBackend {
     index: Option<Arc<CredentialIndex>>,
     /// The portable passkeys; without them a website routed to KeePassXC finds none.
     portable: Option<Arc<dyn PortableKeys>>,
+    /// What each user refused just now.
+    refusals: Refusals,
 }
 
 /// The fields of one request, read once.
@@ -665,7 +672,17 @@ impl PasskeyBackend {
             audit,
             index: None,
             portable: None,
+            refusals: Refusals::default(),
         }
+    }
+
+    /// The answer to `request` when nobody approved it: the person, the policy or the prompt refused.
+    /// The same request is not asked again (`a_refused_request_that_is_repeated_is_not_asked_again`).
+    /// Not for a wrong PIN, which the person may try again.
+    fn refuse(&self, uid: u32, command: Command, request: &Request) -> Answer {
+        self.refusals
+            .note(uid, command, request.client_data_hash, Instant::now());
+        status(OPERATION_DENIED)
     }
 
     /// The same back end, keeping resident passkeys in `index`.
@@ -808,7 +825,7 @@ impl PasskeyBackend {
             return status(NOT_ALLOWED);
         };
         if methods > 1 {
-            return status(OPERATION_DENIED);
+            return self.refuse(uid, Command::MakeCredential, request);
         }
         if !request.algorithms.contains(&ES256) {
             return status(UNSUPPORTED_ALGORITHM);
@@ -824,7 +841,9 @@ impl PasskeyBackend {
             .ask_noting(uid, &request.rp_id, notices, cancel);
         let gesture = match asked {
             Ok(gesture) => gesture,
-            Err(NoGesture::Refused) => return status(OPERATION_DENIED),
+            Err(NoGesture::Refused) => {
+                return self.refuse(uid, Command::MakeCredential, request);
+            }
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
         };
         if excluded {
@@ -896,7 +915,7 @@ impl PasskeyBackend {
         }
         // A request takes one gesture. It never stands for the two the policy asks for.
         if methods > 1 {
-            return status(OPERATION_DENIED);
+            return self.refuse(uid, Command::GetAssertion, request);
         }
         waiting();
         // With several passkeys and no allow list the person picks one first, and it alone goes further.
@@ -916,7 +935,9 @@ impl PasskeyBackend {
         };
         let gesture = match asked {
             Ok(gesture) => gesture,
-            Err(NoGesture::Refused) => return status(OPERATION_DENIED),
+            Err(NoGesture::Refused) => {
+                return self.refuse(uid, Command::GetAssertion, request);
+            }
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
         };
         let verified = if request.uv { FLAG_UV } else { 0 };
@@ -1011,7 +1032,7 @@ impl PasskeyBackend {
         };
         let gesture = match asked {
             Ok(gesture) => gesture,
-            Err(NoGesture::Refused) => return status(OPERATION_DENIED),
+            Err(NoGesture::Refused) => return self.refuse(uid, command, request),
             Err(NoGesture::Cancelled) => return status(ctap_status::KEEPALIVE_CANCEL),
         };
         let (answer, opened) = if excluded {
@@ -1234,6 +1255,17 @@ impl CtapBackend for PasskeyBackend {
         }
         // 1. Routing, before any prompt or key call.
         let route = (self.routing)(uid, &request.rp_id);
+        // Firefox sends a refused request again (#738).
+        let hash = &request.client_data_hash;
+        if self.refusals.repeats(uid, command, hash, Instant::now()) {
+            let provider = match route.provider {
+                RpProvider::Keepassxc => "keepassxc",
+                RpProvider::Tpm | RpProvider::Any => "tpm",
+            };
+            self.audit
+                .record(Event::passkey(uid, command, NOT_ALLOWED, provider, prefix));
+            return Ok(status(NOT_ALLOWED));
+        }
         // Before the gesture, and also when the exclude list will end the creation: the window tells
         // nothing about what is known here.
         let notices: &[&'static str] = if command == Command::MakeCredential && route.remind_second
@@ -1282,7 +1314,9 @@ impl CtapBackend for PasskeyBackend {
                 answer
             }
             // A request takes one gesture. It never stands for the two the policy asks for.
-            RpProvider::Tpm | RpProvider::Any if route.methods > 1 => status(OPERATION_DENIED),
+            RpProvider::Tpm | RpProvider::Any if route.methods > 1 => {
+                self.refuse(uid, command, &request)
+            }
             RpProvider::Tpm | RpProvider::Any => {
                 self.ceremony(command, notices, uid, &request, rp_hash, cancel, waiting)
             }

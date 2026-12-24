@@ -203,6 +203,17 @@ fn a_browser_cancel_becomes_one_ctap_cancel() {
 }
 
 #[test]
+fn a_request_nobody_can_receive_is_cancelled_once() {
+    let (mut key, now) = key();
+    assert!(key.closed().is_empty(), "nothing waits");
+    send(&mut key, 1, CBOR, &get_assertion(), now);
+    assert_eq!(key.closed(), vec![Action::Cancel { request: 1 }]);
+    assert!(key.closed().is_empty());
+    key.answered(1, Outcome::Answer(0x2D, HashMap::new()), now);
+    assert_eq!(calls(&send(&mut key, 2, CBOR, &get_assertion(), now)), 1);
+}
+
+#[test]
 fn a_cancel_with_nothing_in_flight_does_nothing() {
     let (mut key, now) = key();
     assert!(send(&mut key, 1, ctaphid::CANCEL, &[], now).is_empty());

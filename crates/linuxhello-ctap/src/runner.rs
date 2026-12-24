@@ -128,6 +128,7 @@ pub fn run_key<A: Agent, W: Write>(
             Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Input::Event(bytes)) => match uhid::parse(&bytes) {
                 Event::Output(report) => key.report(&report, Instant::now()),
+                Event::Close => key.closed(),
                 Event::Stop | Event::Other => Vec::new(),
             },
             Ok(Input::Status { request, status }) => key.status(request, status),

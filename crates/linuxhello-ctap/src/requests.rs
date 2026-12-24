@@ -254,6 +254,15 @@ impl KeyRequests {
         }
     }
 
+    /// No program has the key open any more, so nobody can receive an answer: the request in flight
+    /// is cancelled as if its browser had cancelled it (#736). A browser that quits sends no cancel.
+    pub fn closed(&mut self) -> Vec<Action> {
+        match &self.in_flight {
+            Some(flight) => self.cancel(flight.cid),
+            None => Vec::new(),
+        }
+    }
+
     /// A whole message `cmd`/`data` on channel `cid`.
     fn message(&mut self, cid: u32, cmd: u8, data: &[u8], now: Instant) -> Vec<Action> {
         if self.in_flight.is_some() {
