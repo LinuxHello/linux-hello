@@ -19,6 +19,7 @@
 //! C4 component: `pinManager` ([workspace.dsl](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl))
 
 use std::io;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -267,11 +268,11 @@ impl PinLockService {
     /// `after_a_stop_no_attempt_changes_the_count`). Every later call on the service, a second
     /// `stop` too, waits until the process ends, so call it once, just before the exit.
     pub fn stop(&self) {
-        let state = self.state();
+        // The counter stays locked, because the guard is never dropped: whatever runs between here
+        // and the exit can neither count a wrong PIN that would not be saved nor let an attempt
+        // through without counting it.
+        let _kept_until_the_exit = ManuallyDrop::new(self.state());
         self.close_writer();
-        // The counter stays locked: whatever runs between here and the exit can neither count a
-        // wrong PIN that would not be saved nor let an attempt through without counting it.
-        std::mem::forget(state);
     }
 
     /// Tells the writer thread to write what is pending and end, and waits for it.

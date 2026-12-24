@@ -176,7 +176,7 @@ PY
 chmod 644 /tmp/auth_flow.py
 
 model_at() { for d in /etc/howdy/models /lib/security/howdy/models /usr/lib/security/howdy/models; do sudo test -s "$d/lh.dat" && echo "$d"; done | sort -u | head -1; }
-check "a_face_model_is_recorded_through_the_enrol_socket" 'a=$(ask /run/linuxhello-face/enrol.sock "add lh ir"); m=$(model_at); echo "answer $a, model in ${m:-no folder}"; [ "$a" = 0 ] && [ -n "$m" ]'
+check "a_face_model_is_recorded_through_the_enrol_socket" 'a=$(ask /run/linuxhello-face/enrol.sock "add lh ir"); m=$(model_at); echo "answer $a, model in ${m:-no folder}"; [[ "$a" = 0 && -n "$m" ]]'
 echo "     the model is in: $(model_at || true); the helper's has: $(ask /run/linuxhello-face/face.sock 'has lh')"
 
 check "a_recorded_face_is_a_success_with_the_real_howdy" 'o=$(sudo -u lh python3 /tmp/auth_flow.py $LHUID); echo "$o"; grep -q "^RESULT success" <<<"$o"'
@@ -208,7 +208,7 @@ sed 's/^/     /' /tmp/budget.figure 2>/dev/null
 compare_accounts_while() { local pid users=""; ask /run/linuxhello-face/face.sock "check lh ir" > /tmp/account.out & pid=$!
   while kill -0 $pid 2>/dev/null; do users+=" $(pgrep -f compare.py | xargs -r -I{} ps -o user:32= -p {} 2>/dev/null | tr '\n' ' ')"; sleep 0.05; done
   users=$(tr ' ' '\n' <<<"$users" | sed '/^$/d' | sort -u | tr '\n' ' '); echo "answer $(cat /tmp/account.out), compare.py ran as: ${users:-nobody seen}"
-  [ -n "$users" ] && [ "$users" = "linuxhello-face " ]; }
+  [[ -n "$users" && "$users" = "linuxhello-face " ]]; }
 check "the_real_howdy_runs_as_the_face_checks_own_account" 'compare_accounts_while'
 
 # A plain grey frame: bright enough for Howdy to look (a black one is "too dark", 13, which at a sign-in
@@ -218,7 +218,7 @@ check "a_picture_without_a_face_is_a_failure_with_a_reason" 'feed GRAY8 videotes
 # A colour-only camera: the helper answers NOT_INFRARED (22) and never starts Howdy's compare script.
 no_compare_while() { local out pid seen=0; ask /run/linuxhello-face/face.sock "check lh ir" > /tmp/ir.out & pid=$!
   while kill -0 $pid 2>/dev/null; do pgrep -f compare.py >/dev/null && seen=1; sleep 0.05; done
-  out=$(cat /tmp/ir.out); echo "answer $out, compare.py seen $seen"; [ "$out" = 22 ] && [ $seen = 0 ]; }
+  out=$(cat /tmp/ir.out); echo "answer $out, compare.py seen $seen"; [[ "$out" = 22 && $seen = 0 ]]; }
 check "a_colour_only_camera_is_refused_with_the_real_howdy" 'picture YUY2 && no_compare_while'
 
 check "the_real_howdy_runs_without_an_apparmor_denial" '! sudo journalctl -k --no-pager --since "@$T0" | grep -E "apparmor=\"DENIED\".*linuxhello-face-(helper|enrol)|type=1326" | head -3 | grep .'
