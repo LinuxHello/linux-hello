@@ -176,12 +176,15 @@ const TPM_SOCKET: &str = "/run/linuxhello-tpm/tpm.sock";
 const AGENT_KEY_FILE: &str = "/var/lib/linuxhello/agent-key.toml";
 
 /// The Agent's TPM key A, from its file, or made now through the provider when there is no file
-/// or it cannot be trusted. `None` when it can be neither read nor made, for example on the first
-/// start when the provider is not running yet: PINs then work as before, with no unlock window,
-/// until the next start.
+/// or it cannot be trusted. Only then does it wait for the provider, for [`KEY_WAIT`] at most (#741).
+/// `None` when it can be neither read nor made, for example when no provider runs: PINs then work
+/// as before, with no unlock window, until the next start.
 fn agent_key() -> Option<Arc<AgentKey>> {
     let store = AgentKeyStore::new(AGENT_KEY_FILE, rustix::process::getuid().as_raw());
-    match store.load_or_make(|auth| TpmClient::new(TPM_SOCKET).make_agent_key(auth)) {
+    match store.load_or_make(|auth| {
+        wait_for_the_provider(KEY_WAIT);
+        TpmClient::new(TPM_SOCKET).make_agent_key(auth)
+    }) {
         Ok((key, origin)) => {
             if origin == Origin::Made {
                 eprintln!(
@@ -208,13 +211,17 @@ const LOGIND_RETRY: Duration = Duration::from_secs(5);
 /// VM after every boot, `unlock-window.sh`).
 const PROVIDER_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the Agent waits for the TPM provider when it has to make its own key. Shorter than
+/// [`PROVIDER_WAIT`], because nobody can reach the Agent meanwhile.
+const KEY_WAIT: Duration = Duration::from_secs(3);
+
 /// How often the Agent asks the TPM provider whether it answers, while it waits at its start.
 const PROVIDER_POLL: Duration = Duration::from_millis(200);
 
-/// Waits until the TPM provider answers, or until [`PROVIDER_WAIT`] has passed: the closes at
-/// start are tried either way, and a close that still finds no provider is audited as not closed.
-fn wait_for_the_provider() {
-    let until = std::time::Instant::now() + PROVIDER_WAIT;
+/// Waits until the TPM provider answers, or until `limit` has passed. What needs the provider is
+/// tried either way: a close that still finds none is audited as not closed.
+fn wait_for_the_provider(limit: Duration) {
+    let until = std::time::Instant::now() + limit;
     while TpmClient::new(TPM_SOCKET).limits().is_err() && std::time::Instant::now() < until {
         std::thread::sleep(PROVIDER_POLL);
     }
@@ -228,7 +235,7 @@ fn close_unlock_windows(closer: Arc<dyn Closer>) {
     let state = UnlockState::new(closer, Arc::new(LogindSessions::system()))
         .with_audit(Arc::new(Audit::journal()));
     std::thread::spawn(move || {
-        wait_for_the_provider();
+        wait_for_the_provider(PROVIDER_WAIT);
         state.handle(UnlockEvent::Started);
         loop {
             let watched = futures_lite::future::block_on(watch(None, |event| {
