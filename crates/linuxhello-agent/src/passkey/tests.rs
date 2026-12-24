@@ -376,6 +376,63 @@ fn no_prompt_advertises_no_uv_and_refuses_every_ceremony() {
     assert!(keys.signs_tried.lock().unwrap().is_empty());
 }
 
+/// #738: Firefox sends a refused request again at once.
+#[test]
+fn a_refused_request_that_is_repeated_is_not_asked_again() {
+    for (command, params) in [
+        (Command::MakeCredential, creation(true)),
+        (Command::GetAssertion, assertion(vec![id(2)], true)),
+    ] {
+        let s = setup(
+            FakePresence::new(Err(NoGesture::Refused)),
+            keys_for(false, &[2]),
+            RpProvider::Tpm,
+        );
+        assert_eq!(run(&s, command, &params).0, OPERATION_DENIED);
+        for _ in 0..3 {
+            assert_eq!(run(&s, command, &params).0, NOT_ALLOWED);
+        }
+        assert_eq!(*s.presence.asked.lock().unwrap(), 1);
+        assert_eq!(s.kept.0.lock().unwrap().len(), 4, "each answer is audited");
+        // The person tries again: the website sends a new challenge.
+        let mut anew = params;
+        anew.insert("client_data_hash".into(), variant(vec![4_u8; 32]));
+        assert_eq!(run(&s, command, &anew).0, OPERATION_DENIED);
+        assert_eq!(*s.presence.asked.lock().unwrap(), 2);
+    }
+}
+
+#[test]
+fn a_request_the_policy_refuses_is_final_when_it_is_repeated() {
+    let route = Route {
+        provider: RpProvider::Tpm,
+        methods: 2,
+        remind_second: false,
+    };
+    let s = setup_routed(FakePresence::new(Ok(())), keys_for(false, &[2]), route);
+    let params = assertion(vec![id(2)], true);
+    assert_eq!(run(&s, Command::GetAssertion, &params).0, OPERATION_DENIED);
+    assert_eq!(run(&s, Command::GetAssertion, &params).0, NOT_ALLOWED);
+}
+
+#[test]
+fn a_wrong_pin_may_be_tried_again_by_the_same_request() {
+    for (command, params) in [
+        (Command::MakeCredential, creation(true)),
+        (Command::GetAssertion, assertion(vec![id(2)], true)),
+    ] {
+        let s = setup(
+            FakePresence::new(Ok(())),
+            keys_for(true, &[2]),
+            RpProvider::Tpm,
+        );
+        assert_eq!(run(&s, command, &params).0, OPERATION_DENIED);
+        assert!(locked_out(&s), "it was the PIN that was wrong");
+        let refusals = &s.backend.refusals;
+        assert!(!refusals.repeats(1000, command, &[3; 32], Instant::now()));
+    }
+}
+
 #[test]
 fn a_passkey_that_needs_two_methods_is_refused_without_a_prompt_or_a_key_call() {
     for provider in [RpProvider::Tpm, RpProvider::Any] {
@@ -1405,7 +1462,8 @@ fn an_excluded_resident_passkey_is_refused_only_after_the_gesture() {
         &dir,
     );
     let unknown = creation_excluding(vec![resident_id(&[6; 16])]);
-    for params in [known, unknown] {
+    for (n, mut params) in [known, unknown].into_iter().enumerate() {
+        params.insert("client_data_hash".into(), variant(vec![n as u8; 32]));
         let (status, _) = run(&s, Command::MakeCredential, &params);
         assert_eq!(status, OPERATION_DENIED);
     }
@@ -1492,7 +1550,9 @@ fn an_excluded_self_contained_passkey_is_refused_only_after_the_gesture() {
         FakeKeys::default(),
         RpProvider::Tpm,
     );
-    for params in [known, creation_excluding(vec![foreign_id(3)])] {
+    let unknown = creation_excluding(vec![foreign_id(3)]);
+    for (n, mut params) in [known, unknown].into_iter().enumerate() {
+        params.insert("client_data_hash".into(), variant(vec![n as u8; 32]));
         let (status, _) = run(&s, Command::MakeCredential, &params);
         assert_eq!(status, OPERATION_DENIED);
     }
@@ -1750,6 +1810,19 @@ mod portable {
         s.backend.portable = one.backend.portable;
         let (status, _) = run(&s, Command::GetAssertion, &assertion(vec![], true));
         assert_eq!((status, prompts(&s)), (OPERATION_DENIED, 0));
+    }
+
+    #[test]
+    fn a_refused_portable_request_that_is_repeated_is_not_asked_again() {
+        for (command, params) in [
+            (Command::GetAssertion, assertion(vec![], true)),
+            (Command::MakeCredential, creation(true)),
+        ] {
+            let (mut s, _) = routed(&[1], Ok(()));
+            s.backend.presence = Arc::new(FakePresence::new(Err(NoGesture::Refused)));
+            assert_eq!(run(&s, command, &params).0, OPERATION_DENIED);
+            assert_eq!(run(&s, command, &params).0, NOT_ALLOWED);
+        }
     }
 
     #[test]

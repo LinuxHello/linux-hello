@@ -17,6 +17,7 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
@@ -34,7 +35,7 @@ use linuxhello_agent::credindex::CredentialIndex;
 use linuxhello_agent::methods::pin::tpm::TpmVerifier;
 use linuxhello_agent::methods::pin::{PinInbox, PinVerifier};
 use linuxhello_agent::passkey::window::{Desk, PinCheck, WindowPresence, WindowUnit};
-use linuxhello_agent::passkey::{PasskeyBackend, Route, TpmKeys, OPERATION_DENIED};
+use linuxhello_agent::passkey::{PasskeyBackend, Route, TpmKeys, NOT_ALLOWED, OPERATION_DENIED};
 use linuxhello_agent::pinkdf::Params;
 use linuxhello_agent::pinlock::service::{Limits, PinLockService};
 use linuxhello_agent::pinlock::store::PinLockFile;
@@ -58,8 +59,6 @@ use zbus::Connection;
 
 /// The right PIN.
 const PIN: &[u8] = b"246810";
-/// What the browser signs over.
-const CLIENT_DATA_HASH: [u8; 32] = [0x5a; 32];
 /// The website the person has passkeys for.
 const HERE: &str = "github.com";
 /// Another website, which wants to use them.
@@ -109,6 +108,9 @@ impl Uhid for Kernel {
 struct Browser {
     device: UnixDatagram,
     channel: u32,
+    /// The client data hash of the last request. It covers the website's challenge, so each request
+    /// has one of its own.
+    hash: Cell<[u8; 32]>,
 }
 
 impl Browser {
@@ -118,6 +120,7 @@ impl Browser {
         let mut browser = Self {
             device,
             channel: BROADCAST,
+            hash: Cell::new([0; 32]),
         };
         let nonce = [7; 8];
         let answer = browser.exchange(INIT, &nonce);
@@ -179,12 +182,18 @@ impl Browser {
         }
     }
 
+    /// The client data hash of a new request.
+    fn new_hash(&self) -> [u8; 32] {
+        self.hash.set([self.hash.get()[0] + 1; 32]);
+        self.hash.get()
+    }
+
     /// Makes a passkey for `website`, one that the key itself keeps if `resident`.
     fn make(&self, website: &str, resident: bool) -> Result<Passkey, u8> {
         let answer = self.ask(
             MAKE_CREDENTIAL,
             vec![
-                (1, Value::Bytes(CLIENT_DATA_HASH.to_vec())),
+                (1, Value::Bytes(self.new_hash().to_vec())),
                 (2, named(vec![("id", website.into())])),
                 (3, named(vec![("id", Value::Bytes(vec![1; 16]))])),
                 (4, Value::Array(vec![public_key(("alg", Value::from(-7)))])),
@@ -208,12 +217,23 @@ impl Browser {
     /// Asks to sign in to `website` with one of `passkeys`, or with any the key keeps when there
     /// are none. `present` is the option `up`: without it the request is a silent probe.
     fn sign_in(&self, website: &str, passkeys: &[&Passkey], present: bool) -> Result<Signed, u8> {
+        self.new_hash();
+        self.send_sign_in(website, passkeys, present)
+    }
+
+    /// [`Browser::sign_in`] with the hash of the last request: the same request once more.
+    fn send_sign_in(
+        &self,
+        website: &str,
+        passkeys: &[&Passkey],
+        present: bool,
+    ) -> Result<Signed, u8> {
         let list = passkeys
             .iter()
             .map(|p| public_key(("id", Value::Bytes(p.id.clone()))));
         let mut fields = vec![
             (1, website.into()),
-            (2, Value::Bytes(CLIENT_DATA_HASH.to_vec())),
+            (2, Value::Bytes(self.hash.get().to_vec())),
             (
                 5,
                 named(vec![("up", present.into()), ("uv", present.into())]),
@@ -231,6 +251,7 @@ impl Browser {
             id: id.clone(),
             data: bytes_of(&answer, 2),
             signature: bytes_of(&answer, 3),
+            hash: self.hash.get(),
         })
     }
 }
@@ -254,6 +275,8 @@ struct Signed {
     id: Vec<u8>,
     data: Vec<u8>,
     signature: Vec<u8>,
+    /// The client data hash it was asked for.
+    hash: [u8; 32],
 }
 
 /// A CBOR map with text keys.
@@ -541,7 +564,7 @@ impl WholePath {
 
     /// Whether the signature of `answer` is by the key of `passkey`.
     fn is_signed_by(&mut self, answer: &Signed, passkey: &Passkey) -> bool {
-        let digest = signed_digest(&answer.data, &CLIENT_DATA_HASH);
+        let digest = signed_digest(&answer.data, &answer.hash);
         let signature = raw_signature(&answer.signature);
         self.judge
             .verify_credential_signature(&passkey.point, &digest, &signature)
@@ -613,6 +636,16 @@ fn signature_without_user_presence_is_refused() {
             assert_eq!(path.windows(), before + 1, "each request asks the person");
         }
     }
+    // The same request once more, as Firefox sends it after a refusal: final, and nobody is asked
+    // (P-90).
+    path.person(Person::Refuses);
+    let answer = path.browser.sign_in(HERE, &[&listed], true);
+    assert_eq!(answer.err(), Some(OPERATION_DENIED));
+    let before = path.windows();
+    path.person(Person::Types(PIN));
+    let answer = path.browser.send_sign_in(HERE, &[&listed], true);
+    assert_eq!(answer.err(), Some(NOT_ALLOWED));
+    assert_eq!(path.windows(), before);
     // No passkey is made either, and the right PIN still works after all that.
     path.person(Person::Refuses);
     let made = path.browser.make(HERE, false);
