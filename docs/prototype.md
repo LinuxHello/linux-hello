@@ -28,7 +28,7 @@ The prototype has these parts, all built and tested in a virtual machine:
 
 Three more parts are options of the installer, described below: a login screen of Linux Hello's own (`--greeter`), a page in Plasma's System Settings (`--settings`), and passkeys (`--passkeys`).
 
-What it does **not** do yet: show its own prompt on the lock screen, which shows Linux Hello's question as text, and lead you through the first setup. If you forget your PIN, the page in System Settings resets it. Without that page, uninstall with `--purge` and set a new PIN. Both ways delete the passkeys kept in the TPM.
+What it does **not** do yet: show its own prompt on the lock screen, which shows Linux Hello's question as text. The [packages](packages.md) have a setup wizard; this installer does not. If you forget your PIN, the page in System Settings resets it. Without that page, uninstall with `--purge` and set a new PIN. Both ways delete the passkeys kept in the TPM.
 
 ## What happens at `sudo`
 

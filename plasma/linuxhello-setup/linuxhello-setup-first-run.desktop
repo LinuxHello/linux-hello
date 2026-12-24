@@ -1,0 +1,10 @@
+# Offers the setup wizard once, at the first login to Plasma of a person who has no PIN. The program
+# decides that itself and opens no window otherwise.
+[Desktop Entry]
+Type=Application
+Name=Set up Linux Hello (first login)
+Exec=/usr/bin/linuxhello-setup --first-run
+Icon=linuxhello
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

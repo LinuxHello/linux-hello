@@ -1,0 +1,18 @@
+Package: linuxhello-setup
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: utils
+Priority: optional
+Depends: @SHLIBS@, linuxhello-qml (= @VERSION@), qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (setup wizard)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package holds the wizard that leads a person through their first PIN and
+ then, if they want, a finger and their face. It opens by itself once, at the
+ first login to Plasma of a person who has no PIN, and is in the application
+ menu afterwards.
+ .
+ Pre-alpha software that has not been audited.

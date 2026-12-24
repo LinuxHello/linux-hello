@@ -22,8 +22,6 @@
 
 use std::process::ExitCode;
 
-use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
-
 /// The window's file when `--qml` is not given.
 const DEFAULT_QML: &str = "/usr/share/linuxhello/greeter/Main.qml";
 
@@ -85,27 +83,14 @@ fn main() -> ExitCode {
     {
         std::env::set_var("QT_QPA_PLATFORM", "wayland");
     }
-    let mut app = QGuiApplication::new();
-    let mut engine = QQmlApplicationEngine::new();
-    let (Some(app), Some(mut engine)) = (app.as_mut(), engine.as_mut()) else {
-        eprintln!("linuxhello-greeter: Qt did not start");
-        return ExitCode::FAILURE;
-    };
-    for dir in &options.imports {
-        engine.as_mut().add_import_path(&QString::from(dir));
-    }
-    engine
-        .as_mut()
-        .on_object_creation_failed(|_, url| {
-            eprintln!("linuxhello-greeter: {url} did not load");
-            std::process::exit(1);
-        })
-        .release();
     let url = format!("file://{}", qml.display());
-    engine.load(&QUrl::from(url.as_str()));
-    match app.exec() {
-        0 => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
+    match linuxhello_window::run("linuxhello-greeter", &url, &options.imports) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(reason) => {
+            eprintln!("linuxhello-greeter: {reason}");
+            ExitCode::FAILURE
+        }
     }
 }
 

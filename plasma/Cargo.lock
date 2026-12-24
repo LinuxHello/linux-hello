@@ -548,6 +548,7 @@ version = "0.0.0"
 dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
+ "linuxhello-window",
 ]
 
 [[package]]
@@ -574,7 +575,25 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "linuxhello-dbus",
+ "linuxhello-window",
  "rustix",
+]
+
+[[package]]
+name = "linuxhello-setup"
+version = "0.0.0"
+dependencies = [
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "linuxhello-window",
+ "rustix",
+]
+
+[[package]]
+name = "linuxhello-window"
+version = "0.0.0"
+dependencies = [
+ "cxx-qt-lib",
 ]
 
 [[package]]
