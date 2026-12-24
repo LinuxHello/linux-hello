@@ -17,7 +17,7 @@ Window {
     // How long a first run waits for the Agent, which may start after the session; the tests shorten it.
     property int patience: 20000
 
-    visible: opened
+    visible: opened && !keeper.away
     title: "Set up Linux Hello"
     width: 560
     height: 480
@@ -34,6 +34,10 @@ Window {
         if (offer === "yes") opened = true;
         else if (offer === "no") leave();
     }
+
+    // At a first login the desktop is still starting, and takes the keyboard when it is ready.
+    KeepsKeyboard { id: keeper; window: window; open: window.opened; settle: window.firstRun ? 20000 : 5000 }
+    property alias comebacks: keeper.comebacks // for the tests
 
     AgentLink {
         id: link

@@ -55,8 +55,6 @@ TestCase {
     function test_nobody_goes_past_the_pin_without_one() {
         var setup = show({});
         keyClick(Qt.Key_Return);
-        compare(setup.step, "welcome", "the window has no focus yet");
-        setup.goOn();
         compare(setup.step, "pin");
         verify(!part(setup, "next").enabled);
         setup.goOn();
@@ -69,7 +67,7 @@ TestCase {
 
     function test_the_whole_way_works_with_the_keyboard() {
         var setup = show({ fingersJson: "[]", faceJson: '{"has":false}' });
-        setup.goOn();
+        keyClick(Qt.Key_Return);
         type("246810"); keyClick(Qt.Key_Return);
         type("246810"); keyClick(Qt.Key_Return);
         compare(setup.settings.calls, ["setPin 246810"]);
@@ -200,6 +198,21 @@ TestCase {
         tryCompare(run.ends, "length", 1);
         compare(run.ends, ["leave"]);
         verify(!run.window.visible);
+        run.window.destroy();
+    }
+
+    Component { id: other; Window { width: 100; height: 100; flags: Qt.Window; transientParent: null } }
+
+    function test_the_window_takes_the_keyboard_back_from_the_starting_desktop() {
+        var run = open("FirstRun.qml", '{"set":false}');
+        run.link.reachable = true;
+        tryVerify(function () { return run.window.active; });
+        var desktop = createTemporaryObject(other, test);
+        desktop.visible = true;
+        desktop.requestActivate();
+        tryCompare(run.window, "comebacks", 1);
+        tryVerify(function () { return run.window.visible; });
+        compare(run.ends, [], "hiding for a moment ends nothing");
         run.window.destroy();
     }
 

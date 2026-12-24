@@ -34,6 +34,7 @@ Rectangle {
         if (step === "done") { finished(); return; }
         if (mayGoOn) step = Steps.after(step, Steps.steps(fingers, face));
     }
+    Component.onCompleted: next.forceActiveFocus()
     onStepChanged: {
         if (step === "pin") newPin.forceActiveFocus();
         else if (step === "finger") fingerPin.forceActiveFocus();

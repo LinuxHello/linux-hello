@@ -89,5 +89,5 @@ fn the_window_starts_no_program() {
             assert!(!text.contains(word), "{} names {word}", path.display());
         }
     }
-    assert!(files >= 7, "the window's files were not found");
+    assert!(files >= 8, "the window's files were not found");
 }
