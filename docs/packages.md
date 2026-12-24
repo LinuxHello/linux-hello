@@ -21,14 +21,15 @@ This guide is for someone who wants to try Linux Hello on Ubuntu 24.04 or 26.04 
 | `linuxhello` | The services in the background and the command `linuxhello-ctl` |
 | `libpam-linuxhello` | The part that `sudo`, the lock screen and the text console ask, and the command `linuxhello-pam` that turns it on |
 | `linuxhello-passkeys` | The virtual security key that browsers see, and the window that asks you to confirm a passkey |
-
-The Linux Hello login screen and its page in System Settings are not in a package yet; the [prototype installer](prototype.md) has both.
+| `linuxhello-greeter` | Linux Hello's own login screen, and the command `linuxhello-greetd` that turns it on |
+| `linuxhello-settings` | Linux Hello's page in KDE's System Settings. Ubuntu 26.04 only: it needs Plasma 6 |
+| `linuxhello-qml` | A part that the three above share. It is installed with them |
 
 ## Before you start
 
 - You need a TPM 2.0 (the chip that keeps your keys): `ls /dev/tpmrm0` must show it.
 - If you installed the prototype with `scripts/prototype/install.sh`, remove it first with `scripts/prototype/uninstall.sh`. Your PIN and your passkeys stay, as long as you do not add `--purge`.
-- Install the build tools and Rust as [the prototype guide](prototype.md#before-you-install) says, and `jq` and `dpkg-dev`.
+- Install the build tools and Rust as [the prototype guide](prototype.md#before-you-install) says, and `jq`, `dpkg-dev`, `qt6-base-dev`, `qt6-base-dev-tools` and `qt6-declarative-dev`. On Ubuntu 26.04 also install `libkf6kcmutils-dev` and `libkf6coreaddons-dev`, for the page in System Settings.
 
 ## Build and install
 
@@ -48,7 +49,24 @@ sudo linuxhello-pam enable sudo
 
 Keep a second terminal open with `sudo -s` while you try `sudo -k; sudo true` in the first. Your account password keeps working: press Enter at the PIN. Then add `unlock` for the Plasma lock screen or `login` for the text console the same way. `linuxhello-pam status` shows what is on, and `sudo linuxhello-pam disable sudo` turns it off.
 
-Passkeys work as soon as a PIN is set: [Try a passkey](prototype.md#try-a-passkey).
+Passkeys work as soon as a PIN is set: [Try a passkey](prototype.md#try-a-passkey). The page is in System Settings under *System*, *Linux Hello*.
+
+## Use the login screen
+
+The login screen runs under greetd, a small login service that is installed with it. Two commands turn it on:
+
+```sh
+sudo linuxhello-pam enable login
+sudo linuxhello-greetd enable
+```
+
+**Know another way in before you restart:** a text console (Ctrl+Alt+F3) with your account password works without the login screen. If another program shows your login screen today, such as SDDM on Kubuntu, make greetd take its place, which ends your session:
+
+```sh
+sudo systemctl disable sddm && sudo systemctl enable greetd && sudo reboot
+```
+
+To go back, run `sudo linuxhello-greetd disable` and enable your old login screen in the same way. Removing the package `linuxhello-greeter` gives greetd its own login screen back too, but it does not switch SDDM on again.
 
 ## Upgrade and remove
 
@@ -58,6 +76,6 @@ Build again after `git pull` and install the new files; your PIN and passkeys st
 sudo apt remove linuxhello
 ```
 
-This removes all three packages and takes Linux Hello out of every sign-in file first. Your PIN record and your passkeys stay on the disk, so that installing again brings them back. `sudo apt purge linuxhello linuxhello-passkeys libpam-linuxhello` **deletes them for good**. A KeePassXC file with portable passkeys is yours and stays.
+This removes all the packages and takes Linux Hello out of every sign-in file first. Your PIN record and your passkeys stay on the disk, so that installing again brings them back. `sudo apt purge 'linuxhello*' libpam-linuxhello` **deletes them for good**. A KeePassXC file with portable passkeys is yours and stays.
 
 See [index](index.md).

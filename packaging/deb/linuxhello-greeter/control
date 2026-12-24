@@ -1,0 +1,18 @@
+Package: linuxhello-greeter
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: x11
+Priority: optional
+Depends: @SHLIBS@, linuxhello-qml (= @VERSION@), libpam-linuxhello (= @VERSION@), greetd, cage, qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (login screen)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package holds Linux Hello's login screen for greetd, a small login
+ service, and the command linuxhello-greetd, which turns the login screen on
+ and off. Installing the package does not turn it on; removing it gives greetd
+ its own login screen back.
+ .
+ Pre-alpha software that has not been audited.

@@ -21,17 +21,24 @@ one() { # package: the only .deb of that package in dir
 lib=usr/libexec/linuxhello
 units=usr/lib/systemd/system
 polkit=usr/share/polkit-1
+qml=usr/lib/x86_64-linux-gnu/qt6/qml/io/github/LinuxHello
 declare -A must=(
   [linuxhello]="$lib/linuxhello-agent $lib/linuxhello-tpm-provider $lib/linuxhello-face-helper $lib/linuxhello-kpxc-bridge usr/bin/linuxhello-ctl $units/linuxhello-agent.service $units/linuxhello-tpm-provider.service $units/linuxhello-kpxc-bridge@.socket $units/linuxhello-kpxc-bridge@.service $units/linuxhello-face.socket $units/linuxhello-face@.service $units/linuxhello-face-enrol.socket $units/linuxhello-face-enrol@.service usr/lib/sysusers.d/linuxhello.conf etc/apparmor.d/linuxhello-agent etc/apparmor.d/linuxhello-tpm-provider etc/apparmor.d/linuxhello-kpxc-bridge etc/apparmor.d/linuxhello-face-helper etc/apparmor.d/linuxhello-face-enrol usr/share/dbus-1/system.d/io.github.LinuxHello.Agent1.conf usr/share/dbus-1/system-services/io.github.LinuxHello.Agent1.service $polkit/rules.d/50-linuxhello-agent.rules $polkit/rules.d/52-linuxhello-kpxc-bridge.rules $polkit/actions/io.github.LinuxHello.policy etc/xdg/autostart/linuxhello-notify.desktop usr/share/doc/linuxhello/copyright"
   [libpam-linuxhello]="usr/lib/x86_64-linux-gnu/security/pam_linuxhello.so usr/sbin/linuxhello-pam usr/share/linuxhello/pam/pam-insert.awk usr/share/linuxhello/pam/lock-screen-pam.sh usr/share/linuxhello/pam/kde-unavailable usr/share/doc/libpam-linuxhello/copyright"
-  [linuxhello-passkeys]="$lib/linuxhello-ctap $lib/linuxhello-prompt usr/share/linuxhello/prompt/Main.qml usr/share/linuxhello/prompt/Prompt.qml usr/lib/linuxhello/qml/io/github/LinuxHello/AgentLink/qmldir usr/lib/linuxhello/qml/io/github/LinuxHello/AgentLink/libio_github_LinuxHello_AgentLink.so usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf $polkit/rules.d/51-linuxhello-prompt.rules etc/apparmor.d/linuxhello-ctap etc/apparmor.d/linuxhello-prompt $units/linuxhello-ctap.service $units/linuxhello-prompt@.service usr/lib/udev/rules.d/70-linuxhello-uhid.rules usr/lib/udev/rules.d/71-linuxhello-session-key.rules usr/lib/udev/rules.d/72-linuxhello-uhid-input.rules usr/share/applications/linuxhello-prompt.desktop usr/share/icons/hicolor/scalable/apps/linuxhello.svg usr/share/doc/linuxhello-passkeys/copyright"
+  [linuxhello-passkeys]="$lib/linuxhello-ctap $lib/linuxhello-prompt usr/share/linuxhello/prompt/Main.qml usr/share/linuxhello/prompt/Prompt.qml usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf $polkit/rules.d/51-linuxhello-prompt.rules etc/apparmor.d/linuxhello-ctap etc/apparmor.d/linuxhello-prompt $units/linuxhello-ctap.service $units/linuxhello-prompt@.service usr/lib/udev/rules.d/70-linuxhello-uhid.rules usr/lib/udev/rules.d/71-linuxhello-session-key.rules usr/lib/udev/rules.d/72-linuxhello-uhid-input.rules usr/share/applications/linuxhello-prompt.desktop usr/share/icons/hicolor/scalable/apps/linuxhello.svg usr/share/doc/linuxhello-passkeys/copyright"
+  [linuxhello-qml]="$qml/AgentLink/qmldir $qml/AgentLink/plugin.qmltypes $qml/AgentLink/libio_github_LinuxHello_AgentLink.so usr/share/doc/linuxhello-qml/copyright"
+  [linuxhello-greeter]="usr/bin/linuxhello-greeter usr/sbin/linuxhello-greetd usr/lib/linuxhello/qml/io/github/LinuxHello/AuthPrompt/qmldir usr/lib/linuxhello/qml/io/github/LinuxHello/AuthPrompt/AuthPrompt.qml usr/share/linuxhello/greeter/Main.qml usr/share/linuxhello/greeter/Greeter.qml usr/share/linuxhello/greeter/greeter.js usr/share/doc/linuxhello-greeter/copyright"
+  [linuxhello-settings]="usr/lib/x86_64-linux-gnu/qt6/plugins/plasma/kcms/systemsettings/kcm_linuxhello.so usr/share/doc/linuxhello-settings/copyright"
 )
-executables="$lib/linuxhello-agent $lib/linuxhello-tpm-provider $lib/linuxhello-face-helper $lib/linuxhello-kpxc-bridge $lib/linuxhello-ctap $lib/linuxhello-prompt usr/bin/linuxhello-ctl usr/sbin/linuxhello-pam"
+executables="$lib/linuxhello-agent $lib/linuxhello-tpm-provider $lib/linuxhello-face-helper $lib/linuxhello-kpxc-bridge $lib/linuxhello-ctap $lib/linuxhello-prompt usr/bin/linuxhello-ctl usr/bin/linuxhello-greeter usr/sbin/linuxhello-pam usr/sbin/linuxhello-greetd"
 
 services="$(one linuxhello)" || { bad "the services package is there" "no single linuxhello_*.deb in $dir"; echo "$pass passed, $fail failed"; exit 1; }
 version="$(dpkg-deb --field "$services" Version)"
 
-for pkg in linuxhello libpam-linuxhello linuxhello-passkeys; do
+# The settings page needs Plasma 6, which Ubuntu 24.04 does not have.
+packages="linuxhello libpam-linuxhello linuxhello-passkeys linuxhello-qml linuxhello-greeter"
+[[ $version == *~ubuntu24.04 ]] || packages="$packages linuxhello-settings"
+for pkg in $packages; do
   deb="$(one "$pkg")" || { bad "$pkg is there" "no single ${pkg}_*.deb"; continue; }
   listing="$(dpkg-deb --contents "$deb")"
   paths="$(awk '{print $6}' <<<"$listing" | sed 's#^\./##')"
@@ -66,6 +73,13 @@ pam="$(one libpam-linuxhello)" && {
   dpkg-deb --ctrl-tarfile "$pam" | tar -tf - | grep -qx './prerm' \
     && ok "the PAM package has a prerm that takes its lines out of PAM" \
     || bad "the PAM package has a prerm that takes its lines out of PAM" "no prerm"
+}
+twice="$(for deb in "$dir"/*.deb; do dpkg-deb --contents "$deb" | awk '$1 ~ /^-/ {print $6}'; done | sort | uniq -d)"
+[[ -z "$twice" ]] && ok "no file is in two packages" || bad "no file is in two packages" "$twice"
+greeter="$(one linuxhello-greeter)" && {
+  dpkg-deb --ctrl-tarfile "$greeter" | tar -xOf - ./prerm 2>/dev/null | grep -q 'linuxhello-greetd disable' \
+    && ok "the greeter package gives greetd its own login screen back on removal" \
+    || bad "the greeter package gives greetd its own login screen back on removal" "no such line in prerm"
 }
 dpkg-deb --field "$services" Depends | grep -q 'libtss2-esys' \
   && ok "the services depend on the TSS2 library the provider links" \

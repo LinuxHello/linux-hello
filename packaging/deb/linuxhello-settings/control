@@ -1,0 +1,17 @@
+Package: linuxhello-settings
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: kde
+Priority: optional
+Depends: @SHLIBS@, linuxhello-qml (= @VERSION@), systemsettings, qml6-module-org-kde-kcmutils, qml6-module-org-kde-kirigami, qml6-module-qtquick-layouts, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (System Settings page)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package adds Linux Hello's page to KDE's System Settings: whether Linux
+ Hello runs, your PIN, fingers and face, where each method works, and what to
+ do when you forgot your PIN. It needs Plasma 6.
+ .
+ Pre-alpha software that has not been audited.

@@ -6,7 +6,12 @@
 #   linuxhello            the Agent, the TPM provider, the face helper, the KeePassXC bridge,
 #                         linuxhello-ctl and their system files
 #   libpam-linuxhello     the PAM module and linuxhello-pam, which adds it to PAM files
-#   linuxhello-passkeys   the virtual security key and the passkey window (needs Qt 6 to build)
+#   linuxhello-passkeys   the virtual security key and the passkey window
+#   linuxhello-greeter    the login screen for greetd, and linuxhello-greetd, which turns it on
+#   linuxhello-settings   the page in KDE's System Settings; it needs Plasma 6, so not on Ubuntu 24.04
+#   linuxhello-qml        the Qt Quick module that the three above share
+#
+# Building needs Qt 6, and for the settings page KDE's KCMUtils.
 #
 #   packaging/deb/build-debs.sh [--out DIR] [--no-build]
 #
@@ -30,7 +35,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out="${2:?--out needs a directory}"; shift ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -54,14 +59,20 @@ export SOURCE_DATE_EPOCH
 musl="$root/target/x86_64-unknown-linux-musl/release"
 rel="$root/target/release"
 plasma="$root/plasma/target/release"
+settings=yes
+if [[ "$VERSION_ID" == 24.04 ]]; then settings=no; fi # Plasma 5
 if [[ $build == yes ]]; then
   # The same build as scripts/prototype/install.sh: what needs no library of the system is static.
   [[ -x /usr/lib/qt6/bin/qmake ]] || die "the passkey window needs Qt 6 (qt6-base-dev qt6-declarative-dev)"
+  if [[ $settings == yes && ! -f /usr/include/KF6/KCMUtilsQuick/KQuickConfigModule ]]; then
+    die "the settings page needs KDE's KCMUtils (libkf6kcmutils-dev libkf6coreaddons-dev)"
+  fi
   cargo build --release --locked --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl \
     -p linuxhello-face-helper -p linuxhello-kpxc-bridge -p linuxhello-ctap
   cargo build --release --locked -p linuxhello-tpm-provider -p pam-linuxhello
-  (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release --locked -p linuxhello-prompt)
+  (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release --locked -p linuxhello-prompt -p linuxhello-greeter)
   QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
+  if [[ $settings == yes ]]; then bash "$root/plasma/kcm/build-kcm.sh" >/dev/null; fi
 fi
 
 work="$(mktemp -d)"
@@ -158,11 +169,9 @@ finish $p
 
 p=linuxhello-passkeys
 window="$root/plasma/linuxhello-prompt"
-link=/io/github/LinuxHello/AgentLink
 put $p 755 "$musl/linuxhello-ctap" /usr/libexec/linuxhello/linuxhello-ctap
 put $p 755 "$plasma/linuxhello-prompt" /usr/libexec/linuxhello/linuxhello-prompt
 for f in "$window"/qml/*.qml; do put $p 644 "$f" "/usr/share/linuxhello/prompt/$(basename "$f")"; done
-for f in libio_github_LinuxHello_AgentLink.so qmldir plugin.qmltypes; do put $p 644 "$plasma/qml$link/$f" "/usr/lib/linuxhello/qml$link/$f"; done
 put $p 644 "$window/linuxhello-prompt.desktop" /usr/share/applications/linuxhello-prompt.desktop
 put $p 644 "$window/linuxhello.svg" /usr/share/icons/hicolor/scalable/apps/linuxhello.svg
 put $p 644 "$sec/dbus/io.github.LinuxHello.Ctap1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf
@@ -171,3 +180,24 @@ for f in ctap prompt; do put $p 644 "$sec/apparmor/linuxhello-$f" "/etc/apparmor
 for f in ctap.service prompt@.service; do put $p 644 "$sec/systemd/linuxhello-$f" "$units/linuxhello-$f"; done
 for f in "$sec"/udev/7[012]-linuxhello-*.rules; do put $p 644 "$f" "/usr/lib/udev/rules.d/$(basename "$f")"; done
 finish $p
+
+# In Qt's own folder: System Settings sets no import path of its own (spike 0450), and the window and
+# the login screen look there too.
+p=linuxhello-qml
+link=/io/github/LinuxHello/AgentLink
+for f in libio_github_LinuxHello_AgentLink.so qmldir plugin.qmltypes; do put $p 644 "$plasma/qml$link/$f" "/usr/lib/x86_64-linux-gnu/qt6/qml$link/$f"; done
+finish $p
+
+p=linuxhello-greeter
+put $p 755 "$plasma/linuxhello-greeter" /usr/bin/linuxhello-greeter
+put $p 755 "$here/linuxhello-greetd" /usr/sbin/linuxhello-greetd
+for f in "$root"/plasma/auth-prompt/io/github/LinuxHello/AuthPrompt/*; do put $p 644 "$f" "/usr/lib/linuxhello/qml/io/github/LinuxHello/AuthPrompt/$(basename "$f")"; done
+for f in "$root"/plasma/linuxhello-greeter/qml/*; do put $p 644 "$f" "/usr/share/linuxhello/greeter/$(basename "$f")"; done
+finish $p
+
+if [[ $settings == yes ]]; then
+  p=linuxhello-settings
+  page=plasma/kcms/systemsettings/kcm_linuxhello.so
+  put $p 644 "$root/plasma/target/kcm/$page" "/usr/lib/x86_64-linux-gnu/qt6/plugins/$page"
+  finish $p
+fi

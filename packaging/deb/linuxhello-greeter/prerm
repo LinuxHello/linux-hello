@@ -1,0 +1,8 @@
+#!/bin/sh
+# On removal greetd gets its own command back first. If that fails the removal stops: greetd would
+# otherwise start a program that is gone, and nobody could sign in there.
+set -e
+
+if [ "$1" = remove ]; then /usr/sbin/linuxhello-greetd disable; fi
+
+exit 0

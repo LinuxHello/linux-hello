@@ -1,0 +1,17 @@
+Package: linuxhello-qml
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: libs
+Priority: optional
+Depends: @SHLIBS@, linuxhello (= @VERSION@)
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (Qt module)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package holds the Agent Link, the Qt Quick module through which the
+ passkey window, the login screen and the page in System Settings talk to the
+ Linux Hello Agent. It is installed with them; you need not choose it.
+ .
+ Pre-alpha software that has not been audited.

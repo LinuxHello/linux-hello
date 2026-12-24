@@ -1,0 +1,10 @@
+#!/bin/sh
+# Says once, on the first install, how to turn the login screen on. Changes no setting of greetd.
+set -e
+
+if [ "$1" = configure ] && [ -z "$2" ]; then
+  echo "linuxhello-greeter: the login screen is installed but not in use. To turn it on:"
+  echo "  sudo linuxhello-pam enable login && sudo linuxhello-greetd enable"
+fi
+
+exit 0
