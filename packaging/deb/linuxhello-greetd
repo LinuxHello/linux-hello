@@ -3,24 +3,36 @@
 # back. Installed as /usr/sbin/linuxhello-greetd by the package linuxhello-greeter, which never
 # changes the login screen by itself: the administrator chooses.
 #
+#   linuxhello-greetd switch    the same as enable, and from the next restart greetd shows the login
+#                               screen of this computer instead of SDDM or whatever does it today
 #   linuxhello-greetd enable    greetd shows the Linux Hello login screen from its next start
-#   linuxhello-greetd disable   greetd gets the command back that it had
+#   linuxhello-greetd disable   greetd gets the command back that it had, and what switch replaced
+#                               shows the login screen again from the next restart
 #   linuxhello-greetd status    says which it is
 #
 # greetd is a small login service; its settings are in /etc/greetd/config.toml. enable changes one
 # line there, the command of [default_session], and keeps the old line in a comment above it, so that
 # disable needs no copy of the file and keeps every other change made meanwhile. It also tells the
 # Agent which account the login screen runs as, because only a named account may follow the sign-in
-# of another person (ADR-0016, amendment of 2026-11-29). Neither starts nor stops greetd.
+# of another person (ADR-0016, amendment of 2026-11-29). No command starts or
+# stops a login screen that runs.
+#
+# Which program shows the login screen is said in two places on Ubuntu: the link display-manager.service
+# of systemd, and /etc/X11/default-display-manager, by which an update of SDDM sets that link again
+# (#747). switch changes both and keeps what they said in STATE.
 set -euo pipefail
 
 CONFIG=${LINUXHELLO_GREETD_CONFIG:-/etc/greetd/config.toml}
 DROPIN=${LINUXHELLO_GREETD_DROPIN:-/etc/systemd/system/linuxhello-agent.service.d/50-greeter-prompt-host.conf}
+LINK=${LINUXHELLO_GREETD_LINK:-/etc/systemd/system/display-manager.service}
+DEFAULT=${LINUXHELLO_GREETD_DEFAULT:-/etc/X11/default-display-manager}
+STATE=${LINUXHELLO_GREETD_STATE:-/var/lib/linuxhello-greeter/display-manager}
+SYSTEMCTL=${LINUXHELLO_GREETD_SYSTEMCTL:-systemctl}
 WAS="# linux-hello, was: "
 OURS='command = "cage -s -- linuxhello-greeter"'
 
 die() { echo "linuxhello-greetd: $*" >&2; exit 1; }
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 enabled() { [[ -f $CONFIG ]] && grep -qF "$WAS" "$CONFIG"; }
 
 # Puts what the awk program $1 makes of the settings in their place, in one step.
@@ -39,12 +51,63 @@ tell_the_agent() {
   systemctl try-restart linuxhello-agent.service
 }
 
+# The unit that shows the login screen, such as sddm.service; empty when there is none.
+shown_by() { if [[ -L $LINK ]]; then basename "$(readlink "$LINK")"; fi; }
+
+# Makes the unit $1 the login screen from the next restart, and $2 (a program's path) Ubuntu's default.
+# The new link takes the place of the old one in one step, so there is always a login screen.
+show_with() {
+  "$SYSTEMCTL" enable --force "$1" >/dev/null 2>&1 || true
+  [[ $(shown_by) == "$1" ]] || return 1
+  if [[ -n $2 ]]; then install -d "$(dirname "$DEFAULT")"; printf '%s\n' "$2" > "$DEFAULT"; else rm -f "$DEFAULT"; fi
+}
+
+switch_to_greetd() {
+  local old was
+  old=$(shown_by)
+  if [[ $old == greetd.service && ! -f $STATE ]]; then
+    echo "greetd shows the login screen of this computer already"
+  else
+    was=; if [[ -f $DEFAULT ]]; then was=$(head -n 1 "$DEFAULT"); fi
+    if [[ ! -f $STATE ]]; then
+      install -d "$(dirname "$STATE")"
+      printf 'unit=%s\ndefault=%s\n' "$old" "$was" > "$STATE"
+    fi
+    if ! show_with greetd.service "$(command -v greetd || echo /usr/sbin/greetd)"; then
+      if [[ -n $old ]]; then show_with "$old" "$was" || true; fi
+      rm -f "$STATE"
+      die "greetd could not take the place of ${old:-the login screen}; nothing was changed there"
+    fi
+  fi
+  echo "after a restart greetd shows the login screen of this computer${old:+ (today: $old)}"
+  echo "to go back: sudo linuxhello-greetd disable"
+}
+
+switch_back() {
+  local old was
+  [[ -f $STATE ]] || return 0
+  old=$(sed -n 's/^unit=//p' "$STATE"); was=$(sed -n 's/^default=//p' "$STATE")
+  if [[ -z $old ]]; then
+    "$SYSTEMCTL" disable greetd.service >/dev/null 2>&1 || true
+    if [[ -n $was ]]; then printf '%s\n' "$was" > "$DEFAULT"; else rm -f "$DEFAULT"; fi
+    echo "after a restart this computer has no login screen again, as before; sign in on the text console"
+  elif show_with "$old" "$was"; then
+    echo "after a restart $old shows the login screen of this computer again"
+  else
+    # It was removed meanwhile. greetd stays, or there would be no login screen at all.
+    show_with greetd.service "$(command -v greetd || echo /usr/sbin/greetd)" || true
+    echo "linuxhello-greetd: $old is gone, so greetd stays, with its own login screen" >&2
+  fi
+  rm -f "$STATE"
+  rmdir --ignore-fail-on-non-empty "$(dirname "$STATE")" 2>/dev/null || true
+}
+
 [[ $# -eq 1 ]] || { usage; exit 2; }
 case "$1" in
-  enable|disable) [[ $EUID -eq 0 || -n ${LINUXHELLO_GREETD_CONFIG:-} ]] || die "run as root (sudo linuxhello-greetd $1)" ;;
+  switch|enable|disable) [[ $EUID -eq 0 || -n ${LINUXHELLO_GREETD_CONFIG:-} ]] || die "run as root (sudo linuxhello-greetd $1)" ;;
 esac
 case "$1" in
-  enable)
+  switch|enable)
     [[ -f $CONFIG ]] || die "$CONFIG not found: is greetd installed?"
     ! grep -qF '# linux-hello prototype' "$CONFIG" \
       || die "$CONFIG was set by the prototype installer; run scripts/prototype/uninstall.sh first"
@@ -64,8 +127,10 @@ case "$1" in
     chmod 644 "$DROPIN"
     tell_the_agent
     echo "greetd shows the Linux Hello login screen from its next start (it runs as $user)"
+    if [[ $1 == switch ]]; then switch_to_greetd; fi
     ;;
   disable)
+    switch_back
     if enabled; then
       # A command the administrator set after enable is kept: then only the comment goes.
       # shellcheck disable=SC2016 # awk's own variables
@@ -80,7 +145,10 @@ case "$1" in
       tell_the_agent
     fi
     ;;
-  status) if enabled; then echo enabled; else echo disabled; fi ;;
+  status)
+    if enabled; then echo enabled; else echo disabled; fi
+    echo "the login screen of this computer: $(shown_by | sed 's/\.service$//; s/^$/none/')"
+    ;;
   -h|--help|help) usage ;;
   *) usage; exit 2 ;;
 esac

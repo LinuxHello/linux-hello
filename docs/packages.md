@@ -55,20 +55,24 @@ Passkeys work as soon as a PIN is set: [Try a passkey](prototype.md#try-a-passke
 
 ## Use the login screen
 
-The login screen runs under greetd, a small login service that is installed with it. Two commands turn it on:
+The login screen runs under greetd, a small login service that is installed with it. Two commands put it in the place of the login screen you have today, such as SDDM on Kubuntu:
 
 ```sh
 sudo linuxhello-pam enable login
-sudo linuxhello-greetd enable
+sudo linuxhello-greetd switch
 ```
 
-**Know another way in before you restart:** a text console (Ctrl+Alt+F3) with your account password works without the login screen. If another program shows your login screen today, such as SDDM on Kubuntu, make greetd take its place, which ends your session:
+Nothing changes until you restart the computer.
+
+**Know another way in before you restart.** If the login screen does not work, press Ctrl+Alt+F3 for a text console and type your user name. It asks for your PIN; press Enter without one, and it asks for your account password. From there, or whenever you want your old login screen back:
 
 ```sh
-sudo systemctl disable sddm && sudo systemctl enable greetd && sudo reboot
+sudo linuxhello-greetd disable
 ```
 
-To go back, run `sudo linuxhello-greetd disable` and enable your old login screen in the same way. Removing the package `linuxhello-greeter` gives greetd its own login screen back too, but it does not switch SDDM on again.
+and restart. Removing the package `linuxhello-greeter` does the same. `linuxhello-greetd status` says which program shows the login screen.
+
+While the packages are installed you may see `Failed to preset unit` from greetd. It means that your login screen stays as it is, which is what you want at that point.
 
 ## Upgrade and remove
 

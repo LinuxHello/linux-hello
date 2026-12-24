@@ -11,8 +11,8 @@ Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (login
  instead of the account password.
  .
  This package holds Linux Hello's login screen for greetd, a small login
- service, and the command linuxhello-greetd, which turns the login screen on
- and off. Installing the package does not turn it on; removing it gives greetd
- its own login screen back.
+ service, and the command linuxhello-greetd, which puts it in the place of the
+ login screen you have and back. Installing the package changes nothing;
+ removing it brings your old login screen back.
  .
  Pre-alpha software that has not been audited.
