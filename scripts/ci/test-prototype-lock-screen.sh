@@ -17,7 +17,7 @@ fresh() {
   dir="$(mktemp -d)"; mkdir -p "$dir/etc" "$dir/vendor" "$dir/xdg"
   printf 'auth requisite pam_nologin.so\n@include common-auth\n' > "$dir/vendor/kde"
   printf 'auth required pam_fprintd.so\n' > "$dir/vendor/kde-fingerprint"
-  export LH_PAM_ETC="$dir/etc" LH_PAM_VENDOR="$dir/vendor" LH_XDG="$dir/xdg" LH_SUDO=""
+  export LH_PAM_ETC="$dir/etc" LH_PAM_VENDOR="$dir/vendor" LH_XDG="$dir/xdg" LH_SUDO="" LH_KSL_GREETER="$dir/no-greeter"
   # shellcheck source=scripts/prototype/lock-screen-pam.sh
   source "$repo/scripts/prototype/lock-screen-pam.sh"
 }
@@ -50,6 +50,27 @@ rm -rf "$dir"
 fresh
 rm "$dir/vendor/kde"
 if lock_screen_prepare_kde >/dev/null 2>&1; then bad no_kde_service_at_all_is_refused "it succeeded"; else ok no_kde_service_at_all_is_refused; fi
+rm -rf "$dir"
+
+# without_a_kde_service_the_lock_screen_uses_other (Ubuntu 24.04, #748): "other" is copied, and an
+# uninstall removes the copy and leaves "other" alone. Without an "other" file it is refused.
+fresh
+rm "$dir/vendor/kde"; touch "$dir/greeter"; LH_KSL_GREETER="$dir/greet*"
+if lock_screen_prepare_kde >/dev/null 2>&1; then bad no_other_file_is_refused "it succeeded"; else ok no_other_file_is_refused; fi
+printf '@include common-auth\n@include common-account\n' > "$dir/etc/other"
+before=$(snapshot)
+install_all >/dev/null
+if grep -q '^@include common-auth' "$dir/etc/kde" && grep -qF "$LH_PAM_MARK" "$dir/etc/kde" && ! grep -qF "$LH_PAM_MARK" "$dir/etc/other"; then
+  ok "without_a_kde_service_the_lock_screen_uses_other (install)"
+else bad "without_a_kde_service_the_lock_screen_uses_other (install)" "$(snapshot)"; fi
+uninstall_all >/dev/null
+if [[ "$(snapshot)" == "$before" ]]; then ok "without_a_kde_service_the_lock_screen_uses_other (uninstall)"; else bad "without_a_kde_service_the_lock_screen_uses_other (uninstall)" "$(snapshot)"; fi
+rm -rf "$dir"
+
+# a_mark_of_an_earlier_version_still_uninstalls: it was empty and meant Plasma's file.
+fresh
+before=$(snapshot); install_all >/dev/null; : > "$dir/etc/kde.linuxhello-copied"; uninstall_all >/dev/null
+if [[ "$(snapshot)" == "$before" ]]; then ok a_mark_of_an_earlier_version_still_uninstalls; else bad a_mark_of_an_earlier_version_still_uninstalls "$(snapshot)"; fi
 rm -rf "$dir"
 
 # kde_fingerprint_and_kde_face_answer_unavailable: both services get the stack whose only auth line

@@ -9,6 +9,7 @@
 # Where the files live can be changed for tests (scripts/ci/test-prototype-lock-screen.sh):
 #   LH_PAM_ETC     the administrator's PAM files (/etc/pam.d), which take the place of
 #   LH_PAM_VENDOR  the files the distribution ships (/usr/lib/pam.d on Ubuntu 26.04)
+#   LH_KSL_GREETER where KDE's lock screen program is (a pattern), to know that it is installed
 #   LH_SUDO        the command that runs a change as root ("sudo"; empty in tests)
 #   LH_XDG         the system-wide KDE settings (/etc/xdg), where kscreenlockerrc lives
 # Every function is idempotent. The marker line "# linux-hello prototype" finds Linux Hello's
@@ -16,6 +17,7 @@
 
 LH_PAM_ETC=${LH_PAM_ETC:-/etc/pam.d}
 LH_PAM_VENDOR=${LH_PAM_VENDOR:-/usr/lib/pam.d}
+LH_KSL_GREETER=${LH_KSL_GREETER:-/usr/lib/*/libexec/kscreenlocker_greet}
 LH_SUDO=${LH_SUDO-sudo}
 LH_XDG=${LH_XDG:-/etc/xdg}
 LH_PAM_MARK="# linux-hello prototype"
@@ -27,15 +29,19 @@ lh_root() { if [[ -n "$LH_SUDO" ]]; then "$LH_SUDO" "$@"; else "$@"; fi; }
 
 # Makes sure the administrator's "kde" file exists. Where Plasma ships it only in LH_PAM_VENDOR, it
 # is copied there (a file in /etc/pam.d takes the place of the one in /usr/lib/pam.d), and a mark
-# <file>.linuxhello-copied tells lock_screen_uninstall to remove the copy again. Fails when Plasma
-# ships no "kde" service at all.
+# <file>.linuxhello-copied, which names the source, tells lock_screen_uninstall to remove the copy
+# again. Ubuntu 24.04 ships no "kde" service at all: PAM then uses the service "other" for the lock
+# screen, so that file is what is copied there (#748). Fails when Plasma's lock screen is not installed.
 lock_screen_prepare_kde() {
-  local etc=$LH_PAM_ETC/kde
+  local etc=$LH_PAM_ETC/kde from=$LH_PAM_VENDOR/kde
   [[ -f "$etc" ]] && return 0
-  [[ -f "$LH_PAM_VENDOR/kde" ]] || return 1
-  lh_root cp -p "$LH_PAM_VENDOR/kde" "$etc"
-  lh_root touch "$etc.linuxhello-copied"
-  echo "   copied $LH_PAM_VENDOR/kde to $etc"
+  if [[ ! -f "$from" ]]; then
+    from=$LH_PAM_ETC/other
+    compgen -G "$LH_KSL_GREETER" >/dev/null && [[ -f "$from" ]] || return 1
+  fi
+  lh_root cp -p "$from" "$etc"
+  echo "$from" | lh_root tee "$etc.linuxhello-copied" >/dev/null
+  echo "   copied $from to $etc"
 }
 
 # Installs the "unavailable" stack (the file $1) as each service of LH_KDE_BLOCKED, keeping a file
@@ -123,10 +129,10 @@ lock_screen_hide_prompt() {
 }
 
 # Undoes lock_screen_show_prompt, lock_screen_block_kde_services and lock_screen_prepare_kde. Run it after the Linux Hello
-# line is gone from the "kde" file: a copy is removed only when it equals Plasma's file again, so
+# line is gone from the "kde" file: a copy is removed only when it equals its source again, so
 # that a change the administrator made to it is kept.
 lock_screen_uninstall() {
-  local service file etc=$LH_PAM_ETC/kde
+  local service file from etc=$LH_PAM_ETC/kde
   lock_screen_hide_prompt
   for service in "${LH_KDE_BLOCKED[@]}"; do
     file=$LH_PAM_ETC/$service
@@ -144,10 +150,12 @@ lock_screen_uninstall() {
     fi
   done
   [[ -f "$etc.linuxhello-copied" ]] || return 0
-  if [[ ! -f "$etc" ]] || cmp -s "$etc" "$LH_PAM_VENDOR/kde"; then
+  from=$(head -n 1 "$etc.linuxhello-copied")
+  from=${from:-$LH_PAM_VENDOR/kde} # a mark of an earlier version is empty
+  if [[ ! -f "$etc" ]] || cmp -s "$etc" "$from"; then
     lh_root rm -f "$etc" "$etc.linuxhello-copied"
-    echo "removed the copy $etc (Plasma's $LH_PAM_VENDOR/kde applies again)"
+    echo "removed the copy $etc ($from applies again)"
   else
-    echo "kept $etc: it differs from $LH_PAM_VENDOR/kde, so it was changed after the install" >&2
+    echo "kept $etc: it differs from $from, so it was changed after the install" >&2
   fi
 }

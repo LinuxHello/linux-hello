@@ -6,7 +6,7 @@ set -e
 
 if [ "$1" = configure ] && [ -z "$2" ]; then
   linuxhello-pam enable sudo || echo "linuxhello-desktop: sudo stays as it was" >&2
-  if [ -e /etc/pam.d/kde ] || [ -e /usr/lib/pam.d/kde ]; then
+  if ls /usr/lib/*/libexec/kscreenlocker_greet >/dev/null 2>&1; then
     linuxhello-pam enable unlock || echo "linuxhello-desktop: the lock screen stays as it was" >&2
   fi
   if [ ! -c /dev/tpmrm0 ]; then
