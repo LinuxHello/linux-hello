@@ -8,6 +8,12 @@ license = "LGPL-3.0-or-later"
 repository = "https://github.com/LinuxHello/linux-hello"
 publish = false
 
+[lib]
+# No test program: Qt's start-up code is linked by the build scripts of the programs that use this
+# library, and their tests open windows through it.
+test = false
+doctest = false
+
 [dependencies]
 cxx-qt-lib = { version = "0.10.0", features = ["qt_gui", "qt_qml", "link_qt_object_files"] }
 
