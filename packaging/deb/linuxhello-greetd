@@ -19,7 +19,9 @@
 #
 # Which program shows the login screen is said in two places on Ubuntu: the link display-manager.service
 # of systemd, and /etc/X11/default-display-manager, by which an update of SDDM sets that link again
-# (#747). switch changes both and keeps what they said in STATE.
+# (#747). switch changes both and keeps what they said in STATE. An update of SDDM still writes itself into
+# both, because Ubuntu's list of login programs does not have greetd; the package then runs "keep", which
+# renews a switch and does nothing without one.
 set -euo pipefail
 
 CONFIG=${LINUXHELLO_GREETD_CONFIG:-/etc/greetd/config.toml}
@@ -47,8 +49,9 @@ rewrite() {
 # The Agent reads its prompt hosts when it starts.
 tell_the_agent() {
   [[ -d /run/systemd/system && -z ${LINUXHELLO_GREETD_CONFIG:-} ]] || return 0
-  systemctl daemon-reload
-  systemctl try-restart linuxhello-agent.service
+  # An Agent that does not restart must not stop a switch half way: it reads them at its next start.
+  systemctl daemon-reload || true
+  systemctl try-restart linuxhello-agent.service 2>/dev/null || true
 }
 
 # The unit that shows the login screen, such as sddm.service; empty when there is none.
@@ -63,23 +66,26 @@ show_with() {
 }
 
 switch_to_greetd() {
-  local old was
+  local old was greetd
+  greetd=$(command -v greetd || echo /usr/sbin/greetd)
   old=$(shown_by)
-  if [[ $old == greetd.service && ! -f $STATE ]]; then
+  was=; if [[ -f $DEFAULT ]]; then was=$(head -n 1 "$DEFAULT"); fi
+  # Changed by hand in the first place only: the program in the second one is what it replaced.
+  if [[ $old == greetd.service && -n $was && $was != "$greetd" ]]; then old=$(basename "$was").service; fi
+  if [[ $old == greetd.service ]]; then
     echo "greetd shows the login screen of this computer already"
-  else
-    was=; if [[ -f $DEFAULT ]]; then was=$(head -n 1 "$DEFAULT"); fi
-    if [[ ! -f $STATE ]]; then
-      install -d "$(dirname "$STATE")"
-      printf 'unit=%s\ndefault=%s\n' "$old" "$was" > "$STATE"
-    fi
-    if ! show_with greetd.service "$(command -v greetd || echo /usr/sbin/greetd)"; then
-      if [[ -n $old ]]; then show_with "$old" "$was" || true; fi
-      rm -f "$STATE"
-      die "greetd could not take the place of ${old:-the login screen}; nothing was changed there"
-    fi
+    return
   fi
-  echo "after a restart greetd shows the login screen of this computer${old:+ (today: $old)}"
+  if [[ ! -f $STATE ]]; then
+    install -d "$(dirname "$STATE")"
+    printf 'unit=%s\ndefault=%s\n' "$old" "$was" > "$STATE"
+  fi
+  if ! show_with greetd.service "$greetd"; then
+    if [[ -n $old ]]; then show_with "$old" "$was" || true; fi
+    rm -f "$STATE"
+    die "greetd could not take the place of ${old:-the login screen}; nothing was changed there"
+  fi
+  echo "after a restart greetd shows the login screen of this computer, in the place of ${old:-none}"
   echo "to go back: sudo linuxhello-greetd disable"
 }
 
@@ -104,7 +110,7 @@ switch_back() {
 
 [[ $# -eq 1 ]] || { usage; exit 2; }
 case "$1" in
-  switch|enable|disable) [[ $EUID -eq 0 || -n ${LINUXHELLO_GREETD_CONFIG:-} ]] || die "run as root (sudo linuxhello-greetd $1)" ;;
+  switch|enable|disable|keep) [[ $EUID -eq 0 || -n ${LINUXHELLO_GREETD_CONFIG:-} ]] || die "run as root (sudo linuxhello-greetd $1)" ;;
 esac
 case "$1" in
   switch|enable)
@@ -128,6 +134,12 @@ case "$1" in
     tell_the_agent
     echo "greetd shows the Linux Hello login screen from its next start (it runs as $user)"
     if [[ $1 == switch ]]; then switch_to_greetd; fi
+    ;;
+  keep)
+    if [[ -f $STATE && $(shown_by) != greetd.service ]]; then
+      show_with greetd.service "$(command -v greetd || echo /usr/sbin/greetd)" || die "could not renew the switch to greetd"
+      echo "linuxhello-greetd: an update chose another login screen; greetd shows it again, as you chose"
+    fi
     ;;
   disable)
     switch_back

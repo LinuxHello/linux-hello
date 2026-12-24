@@ -3,6 +3,7 @@
 # directory (default dist/deb). For trying Linux Hello on your own machine: nothing is signed or
 # published, and the names can still change until the first release.
 #
+#   linuxhello-desktop    all a Plasma desktop needs, turned on for sudo and the lock screen
 #   linuxhello            the Agent, the TPM provider, the face helper, the KeePassXC bridge,
 #                         linuxhello-ctl and their system files
 #   libpam-linuxhello     the PAM module and linuxhello-pam, which adds it to PAM files
@@ -36,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out="${2:?--out needs a directory}"; shift ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -118,11 +119,13 @@ EOF
   deps="$(shlibs "$pkg")"
   mkdir -p "$dir/DEBIAN"
   sed -e "s/@VERSION@/$debversion/g" -e "s/@SHLIBS@, //" "$here/$pkg/control" > "$dir/DEBIAN/control"
+  if [[ $settings == no ]]; then sed -i "s/, linuxhello-settings (= $debversion)//" "$dir/DEBIAN/control"; fi
   if [[ -n "$deps" ]]; then sed -i "s/^Depends: /Depends: $deps, /" "$dir/DEBIAN/control"; fi
   printf 'Installed-Size: %s\n' "$(du -sk --exclude=DEBIAN "$dir" | cut -f1)" >> "$dir/DEBIAN/control"
   for script in preinst postinst prerm postrm; do
     if [[ -f "$here/$pkg/$script" ]]; then install -m755 "$here/$pkg/$script" "$dir/DEBIAN/$script"; fi
   done
+  if [[ -f "$here/$pkg/triggers" ]]; then install -m644 "$here/$pkg/triggers" "$dir/DEBIAN/triggers"; fi
   # Every file under /etc is a conffile: dpkg keeps the administrator's changes on an upgrade.
   if [[ -d "$dir/etc" ]]; then
     (cd "$dir" && find etc -type f | sort | sed 's#^#/#') > "$dir/DEBIAN/conffiles"
@@ -210,3 +213,8 @@ if [[ $settings == yes ]]; then
   put $p 644 "$root/plasma/target/kcm/$page" "/usr/lib/x86_64-linux-gnu/qt6/plugins/$page"
   finish $p
 fi
+
+# Only dependencies and the scripts that turn Linux Hello on and off.
+p=linuxhello-desktop
+mkdir -p "$work/$p"
+finish $p

@@ -18,6 +18,7 @@ This guide is for someone who wants to try Linux Hello on Ubuntu 24.04 or 26.04 
 
 | Package | What it holds |
 | :-- | :-- |
+| `linuxhello-desktop` | Everything below but the login screen, **turned on** for `sudo` and the lock screen |
 | `linuxhello` | The services in the background and the command `linuxhello-ctl` |
 | `libpam-linuxhello` | The part that `sudo`, the lock screen and the text console ask, and the command `linuxhello-pam` that turns it on |
 | `linuxhello-passkeys` | The virtual security key that browsers see, and the window that asks you to confirm a passkey |
@@ -36,26 +37,29 @@ This guide is for someone who wants to try Linux Hello on Ubuntu 24.04 or 26.04 
 
 ```sh
 make debs
+rm dist/deb/linuxhello-greeter_*.deb
 sudo apt install ./dist/deb/*.deb
 ```
 
-Build on the Ubuntu release you install on. Installing starts the services and changes nothing about how you sign in.
+Build on the Ubuntu release you install on. The second line leaves out the login screen; [below](#use-the-login-screen) is how to use it.
 
-## Turn it on
+That is all. The setup wizard opens at your next login and leads you through the PIN, a finger and your face; you can also open **Set up Linux Hello** from the application menu at once. From then on:
 
-Set a PIN first. Open **Set up Linux Hello** from the application menu, or run `linuxhello-ctl pin set`. Then turn Linux Hello on for `sudo`:
+- `sudo` and the Plasma lock screen ask for your PIN, or take your finger or face. **Your account password still works: press Enter at the PIN.**
+- Passkeys work in your browser: [Try a passkey](prototype.md#try-a-passkey).
+- On Ubuntu 26.04 there is a page in System Settings under *System*, *Linux Hello*.
 
-```sh
-sudo linuxhello-pam enable sudo
-```
+Keep a terminal open with `sudo -s` until you have seen `sudo -k; sudo true` work in another one.
 
-Keep a second terminal open with `sudo -s` while you try `sudo -k; sudo true` in the first. Your account password keeps working: press Enter at the PIN. Then add `unlock` for the Plasma lock screen or `login` for the text console the same way. `linuxhello-pam status` shows what is on, and `sudo linuxhello-pam disable sudo` turns it off.
+## Turn parts on and off
 
-Passkeys work as soon as a PIN is set: [Try a passkey](prototype.md#try-a-passkey). The page is in System Settings under *System*, *Linux Hello*.
+`linuxhello-pam status` shows where Linux Hello is on. `sudo linuxhello-pam disable sudo` turns it off for `sudo`; `unlock` is the lock screen and `login` the text console, and `enable` turns them on. An upgrade does not turn on again what you turned off.
+
+If you install the packages without `linuxhello-desktop`, nothing about how you sign in changes until you turn it on this way.
 
 ## Use the login screen
 
-The login screen runs under greetd, a small login service that is installed with it. Two commands put it in the place of the login screen you have today, such as SDDM on Kubuntu:
+The login screen is in the package `linuxhello-greeter`. It runs under greetd, a small login service that is installed with it. After installing the package, two commands put it in the place of the login screen you have today, such as SDDM on Kubuntu:
 
 ```sh
 sudo linuxhello-pam enable login

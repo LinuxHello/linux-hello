@@ -78,6 +78,10 @@ check "status names it" '"$cmd" status | grep -qx "the login screen of this comp
 check "switch twice remembers the first one" '"$cmd" switch && grep -qx unit=sddm.service "$LINUXHELLO_GREETD_STATE"'
 check "disable gives the login screen back in both places" '"$cmd" disable && [ "$(shown)" = "sddm.service /usr/bin/sddm" ]'
 check "and greetd its settings, and leaves nothing behind" 'cmp -s "$config" "$dir/before" && [ ! -e "$dir/state" ]'
+"$cmd" switch >/dev/null; ln -sfn /lib/systemd/system/sddm.service "$dir/dm.service"; echo /usr/bin/sddm > "$dir/X11/default"
+check "after an update of SDDM keep renews the switch" '"$cmd" keep && [ "$(shown | sed "s# .*/# #")" = "greetd.service greetd" ]'
+check "which can still be undone" '"$cmd" disable && [ "$(shown)" = "sddm.service /usr/bin/sddm" ]'
+check "without a switch keep changes nothing" '"$cmd" keep && [ "$(shown)" = "sddm.service /usr/bin/sddm" ]'
 reset; rm "$dir/units/greetd.service"
 check "a switch that fails changes no login screen" '! "$cmd" switch && [ "$(shown)" = "sddm.service /usr/bin/sddm" ] && [ ! -e "$LINUXHELLO_GREETD_STATE" ]'
 reset; "$cmd" switch >/dev/null; rm "$dir/units/sddm.service"
@@ -85,7 +89,10 @@ check "with the old one gone greetd stays, so there is a login screen" '"$cmd" d
 reset; rm "$dir/dm.service" "$dir/X11/default"; "$cmd" switch >/dev/null
 check "a computer without a login screen gets none back" '"$cmd" disable && [ ! -L "$dir/dm.service" ] && [ ! -e "$dir/X11/default" ]'
 reset; ln -sfn /usr/lib/systemd/system/greetd.service "$dir/dm.service"
+echo "$(command -v greetd || echo /usr/sbin/greetd)" > "$dir/X11/default"
 check "where greetd is the login screen already, disable leaves it" '"$cmd" switch && "$cmd" disable && [ "$(basename "$(readlink "$dir/dm.service")")" = greetd.service ]'
+reset; ln -sfn /usr/lib/systemd/system/greetd.service "$dir/dm.service"
+check "a switch made by hand in one place is completed, and can be undone" '"$cmd" switch && [ "$(shown | sed "s# .*/# #")" = "greetd.service greetd" ] && "$cmd" disable && [ "$(shown)" = "sddm.service /usr/bin/sddm" ]'
 reset
 rm "$config"
 check "without greetd enable is refused and disable is no failure" '! "$cmd" enable && "$cmd" disable'

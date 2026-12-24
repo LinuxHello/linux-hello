@@ -1,0 +1,5 @@
+# An update of another login program writes itself into Ubuntu's settings; the postinst then renews a
+# switch the administrator made (linuxhello-greetd keep, #747).
+interest-noawait /usr/bin/sddm
+interest-noawait /usr/sbin/gdm3
+interest-noawait /usr/sbin/lightdm

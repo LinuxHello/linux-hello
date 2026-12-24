@@ -7,4 +7,7 @@ if [ "$1" = configure ] && [ -z "$2" ]; then
   echo "  sudo linuxhello-pam enable login && sudo linuxhello-greetd switch"
 fi
 
+# See the file triggers of this package. A failure here must not break the update of the other program.
+if [ "$1" = triggered ]; then /usr/sbin/linuxhello-greetd keep || true; fi
+
 exit 0
