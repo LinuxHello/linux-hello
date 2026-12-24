@@ -400,7 +400,7 @@ fn agent_profile_denies_property_changes_it_never_reads_without_logging() {
     // `PropertiesChanged` of the manager, the users and the seats, which it never acts on. A `deny`
     // rule refuses them without a line in the kernel log and permits nothing (#619, #665).
     let denied = statements("deny dbus receive");
-    assert_eq!(denied.len(), 1, "one quiet refusal: {denied:?}");
+    assert_eq!(denied.len(), 2, "two quiet refusals: {denied:?}");
     for part in [
         "path=/org/freedesktop/login1{,/user/*,/seat/*} ",
         "interface=org.freedesktop.DBus.Properties ",
@@ -408,6 +408,27 @@ fn agent_profile_denies_property_changes_it_never_reads_without_logging() {
         "peer=(label=unconfined)",
     ] {
         assert!(denied[0].contains(part), "{part}: {denied:?}");
+    }
+}
+
+#[test]
+fn agent_profile_denies_the_manager_signals_it_never_reads_without_logging() {
+    // The same for the manager's signals about users, seats and a shutdown (#743). The three it does
+    // read stay allowed.
+    let denied = &statements("deny dbus receive")[1];
+    for part in [
+        "path=/org/freedesktop/login1 ",
+        "interface=org.freedesktop.login1.Manager ",
+        "member={UserNew,UserRemoved,SeatNew,SeatRemoved,PrepareForShutdown,PrepareForShutdownWithMetadata} ",
+        "peer=(label=unconfined)",
+    ] {
+        assert!(denied.contains(part), "{part}: {denied}");
+    }
+    for read in ["PrepareForSleep", "SessionNew", "SessionRemoved"] {
+        assert!(!denied.contains(read), "{read}");
+        assert!(statements("dbus receive")
+            .iter()
+            .any(|r| r.contains(&format!("member={read} "))));
     }
 }
 

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# linuxhello-greetd: makes Linux Hello's login screen the one greetd shows, or gives greetd its own
+# back. Installed as /usr/sbin/linuxhello-greetd by the package linuxhello-greeter, which never
+# changes the login screen by itself: the administrator chooses.
+#
+#   linuxhello-greetd enable    greetd shows the Linux Hello login screen from its next start
+#   linuxhello-greetd disable   greetd gets the command back that it had
+#   linuxhello-greetd status    says which it is
+#
+# greetd is a small login service; its settings are in /etc/greetd/config.toml. enable changes one
+# line there, the command of [default_session], and keeps the old line in a comment above it, so that
+# disable needs no copy of the file and keeps every other change made meanwhile. It also tells the
+# Agent which account the login screen runs as, because only a named account may follow the sign-in
+# of another person (ADR-0016, amendment of 2026-11-29). Neither starts nor stops greetd.
+set -euo pipefail
+
+CONFIG=${LINUXHELLO_GREETD_CONFIG:-/etc/greetd/config.toml}
+DROPIN=${LINUXHELLO_GREETD_DROPIN:-/etc/systemd/system/linuxhello-agent.service.d/50-greeter-prompt-host.conf}
+WAS="# linux-hello, was: "
+OURS='command = "cage -s -- linuxhello-greeter"'
+
+die() { echo "linuxhello-greetd: $*" >&2; exit 1; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+enabled() { [[ -f $CONFIG ]] && grep -qF "$WAS" "$CONFIG"; }
+
+# Puts what the awk program $1 makes of the settings in their place, in one step.
+rewrite() {
+  local tmp
+  tmp=$(mktemp "$CONFIG.XXXXXX")
+  if ! awk -v was="$WAS" -v ours="$OURS" "$1" "$CONFIG" > "$tmp"; then rm -f "$tmp"; return 1; fi
+  chmod --reference="$CONFIG" "$tmp"
+  mv "$tmp" "$CONFIG"
+}
+
+# The Agent reads its prompt hosts when it starts.
+tell_the_agent() {
+  [[ -d /run/systemd/system && -z ${LINUXHELLO_GREETD_CONFIG:-} ]] || return 0
+  systemctl daemon-reload
+  systemctl try-restart linuxhello-agent.service
+}
+
+[[ $# -eq 1 ]] || { usage; exit 2; }
+case "$1" in
+  enable|disable) [[ $EUID -eq 0 || -n ${LINUXHELLO_GREETD_CONFIG:-} ]] || die "run as root (sudo linuxhello-greetd $1)" ;;
+esac
+case "$1" in
+  enable)
+    [[ -f $CONFIG ]] || die "$CONFIG not found: is greetd installed?"
+    ! grep -qF '# linux-hello prototype' "$CONFIG" \
+      || die "$CONFIG was set by the prototype installer; run scripts/prototype/uninstall.sh first"
+    user=$(awk -F= '/^[ \t]*\[/ { s = $0; gsub(/[ \t]/, "", s) }
+      s == "[default_session]" && $1 ~ /^[ \t]*user[ \t]*$/ { gsub(/[ \t"]/, "", $2); print $2; exit }' "$CONFIG")
+    [[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "$CONFIG names no user in [default_session]"
+    if ! enabled; then
+      # shellcheck disable=SC2016 # awk's own variables
+      rewrite '/^[ \t]*\[/ { s = $0; gsub(/[ \t]/, "", s) }
+        s == "[default_session]" && !done && /^[ \t]*command[ \t]*=/ { print was $0; print ours; done = 1; next }
+        { print }
+        END { exit !done }' || die "$CONFIG has no command in [default_session]"
+    fi
+    install -d "$(dirname "$DROPIN")"
+    printf '%s\n' "# linux-hello: the login screen's account may follow login attempts" '[Service]' \
+      "Environment=LINUXHELLO_PROMPT_HOSTS=$user" > "$DROPIN"
+    chmod 644 "$DROPIN"
+    tell_the_agent
+    echo "greetd shows the Linux Hello login screen from its next start (it runs as $user)"
+    ;;
+  disable)
+    if enabled; then
+      # A command the administrator set after enable is kept: then only the comment goes.
+      # shellcheck disable=SC2016 # awk's own variables
+      rewrite 'index($0, was) == 1 { old = substr($0, length(was) + 1); held = 1; next }
+        held { held = 0; if ($0 == ours) { print old; next } }
+        { print }' || die "could not change $CONFIG"
+      echo "greetd has its own login screen back from its next start"
+    fi
+    if [[ -f $DROPIN ]]; then
+      rm -f "$DROPIN"
+      rmdir --ignore-fail-on-non-empty "$(dirname "$DROPIN")"
+      tell_the_agent
+    fi
+    ;;
+  status) if enabled; then echo enabled; else echo disabled; fi ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

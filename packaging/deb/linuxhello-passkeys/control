@@ -4,7 +4,7 @@ Architecture: amd64
 Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
 Section: admin
 Priority: optional
-Depends: @SHLIBS@, linuxhello (= @VERSION@), udev, qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
+Depends: @SHLIBS@, linuxhello (= @VERSION@), linuxhello-qml (= @VERSION@), udev, qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
 Homepage: https://linuxhello.github.io/
 Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (passkeys)
  Linux Hello lets you prove who you are with a PIN, a fingerprint or your face

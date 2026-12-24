@@ -1,0 +1,11 @@
+#!/bin/sh
+# A purge also deletes what the login screen kept in the home directory of greetd's account: compiled
+# QML, which Qt writes there.
+set -e
+
+if [ "$1" = purge ]; then
+  home=$(getent passwd _greetd | cut -d: -f6)
+  if [ -n "$home" ]; then rm -rf "$home/.cache/linuxhello-greeter"; fi
+fi
+
+exit 0
