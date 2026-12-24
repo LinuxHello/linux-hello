@@ -1,0 +1,10 @@
+#!/bin/sh
+# On removal, take Linux Hello out of every PAM file first, so that no service names a module that
+# is gone. An upgrade keeps the lines: the new module replaces the old one.
+set -e
+
+if [ "$1" = remove ] && [ -x /usr/sbin/linuxhello-pam ]; then
+  /usr/sbin/linuxhello-pam disable --all || true
+fi
+
+exit 0

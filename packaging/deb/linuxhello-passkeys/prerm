@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stops the helper, and every virtual key with it, before the files go.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  deb-systemd-invoke stop linuxhello-ctap.service >/dev/null || true
+  systemctl stop 'linuxhello-prompt@*.service' >/dev/null 2>&1 || true
+  # Never take a profile from a program that still runs: it would go on without confinement.
+  if [ -z "$(systemctl list-units --state=active,activating,deactivating --no-legend --plain linuxhello-ctap.service 'linuxhello-prompt@*.service')" ] \
+      && aa-enabled --quiet 2>/dev/null; then
+    apparmor_parser -R /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt 2>/dev/null || true
+  fi
+fi
+
+exit 0

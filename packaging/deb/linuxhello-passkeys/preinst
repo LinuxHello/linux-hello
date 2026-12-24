@@ -1,0 +1,16 @@
+#!/bin/sh
+# On the first install, sets aside what the prototype installer left under /etc, as the package
+# linuxhello does for its own files.
+set -e
+
+if [ "$1" = install ] && [ -z "$2" ]; then
+  for file in /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt \
+      /etc/polkit-1/rules.d/51-linuxhello-prompt.rules; do
+    if [ -e "$file" ] && ! dpkg-query -S "$file" >/dev/null 2>&1; then
+      mv "$file" "$file.linuxhello-prototype"
+      echo "linuxhello-passkeys: $file was left by the prototype installer; kept as $file.linuxhello-prototype"
+    fi
+  done
+fi
+
+exit 0

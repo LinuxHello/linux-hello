@@ -1,0 +1,31 @@
+#!/bin/sh
+# Loads the two profiles and the udev rules, then starts the helper. The rules come first: they let
+# the helper's group, and nobody else, open /dev/uhid, and give each virtual key to its owner.
+set -e
+
+if [ "$1" = configure ]; then
+  if aa-enabled --quiet 2>/dev/null; then
+    apparmor_parser -r -T -W /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt
+  else
+    echo "linuxhello-passkeys: AppArmor is not enabled; passkeys do not work without it" >&2
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+    systemctl reload dbus >/dev/null 2>&1 || true
+    systemctl try-restart polkit >/dev/null 2>&1 || true
+    modprobe uhid 2>/dev/null \
+      || echo "linuxhello-passkeys: this kernel has no uhid module; on Ubuntu 24.04 it is in linux-modules-extra-$(uname -r)" >&2
+    udevadm control --reload || true
+    udevadm trigger --action=add /sys/devices/virtual/misc/uhid 2>/dev/null || true
+    udevadm settle || true
+  fi
+  deb-systemd-helper unmask linuxhello-ctap.service >/dev/null || true
+  if [ -z "$2" ] || deb-systemd-helper --quiet was-enabled linuxhello-ctap.service; then
+    deb-systemd-helper enable linuxhello-ctap.service >/dev/null || true
+  else
+    deb-systemd-helper update-state linuxhello-ctap.service >/dev/null || true
+  fi
+  if [ -d /run/systemd/system ]; then deb-systemd-invoke restart linuxhello-ctap.service >/dev/null || true; fi
+fi
+
+exit 0

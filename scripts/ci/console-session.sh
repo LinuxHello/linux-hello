@@ -61,9 +61,10 @@ RUNNER
   done
 }
 
-# logind's ids of the user's logins on the spare terminal.
+# logind's ids of the user's logins on the spare terminal. Which column names the terminal depends on
+# the release of systemd.
 console_sessions() {
-  loginctl list-sessions --no-legend | awk -v u="$console_user" -v t="$console_tty" '$3 == u && $7 == t {print $1}'
+  loginctl list-sessions --no-legend | awk -v u="$console_user" -v t="$console_tty" '$3 == u { for (i = 4; i <= NF; i++) if ($i == t) print $1 }'
 }
 
 # Whether logind says the login is at this machine: what the module asks of a session for sudo.

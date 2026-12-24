@@ -1,0 +1,19 @@
+Package: libpam-linuxhello
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: admin
+Priority: optional
+Depends: @SHLIBS@, linuxhello (= @VERSION@), libpam-runtime
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (PAM module)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package holds pam_linuxhello.so, the PAM module that asks the Linux
+ Hello Agent, and the command linuxhello-pam, which adds the module to the
+ PAM files of sudo, the Plasma lock screen and the console login. Installing
+ the package changes no PAM file; removing it takes the module out of every
+ file it was added to. The account password keeps working after the module.
+ .
+ Pre-alpha software that has not been audited.

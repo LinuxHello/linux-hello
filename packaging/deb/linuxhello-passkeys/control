@@ -1,0 +1,19 @@
+Package: linuxhello-passkeys
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: admin
+Priority: optional
+Depends: @SHLIBS@, linuxhello (= @VERSION@), udev, qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-window, qml6-module-qtqml-workerscript
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (passkeys)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password.
+ .
+ This package makes browsers see Linux Hello as a security key. It holds the
+ small helper that creates the virtual key through /dev/uhid and the window
+ that asks you to confirm each passkey, with their systemd units, AppArmor
+ profiles, udev rules, D-Bus policy and polkit rule. The passkeys are kept in
+ the TPM or, if your policy says so, in a KeePassXC file.
+ .
+ Pre-alpha software that has not been audited.

@@ -1,0 +1,23 @@
+#!/bin/sh
+# After removal: tell systemd and the bus the files are gone. A purge also deletes
+# /var/lib/linuxhello, the PIN key blobs and the lockout record: a PIN set later starts afresh.
+# The passkey files of the users are theirs and stay, and so do the system users, as Debian's policy asks;
+# userdel removes them.
+set -e
+
+case "$1" in
+  remove|purge)
+    if [ -d /run/systemd/system ]; then
+      systemctl --system daemon-reload >/dev/null || true
+      systemctl reload dbus >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+if [ "$1" = purge ]; then
+  for unit in linuxhello-agent.service linuxhello-tpm-provider.service; do
+    deb-systemd-helper purge "$unit" >/dev/null || true
+  done
+  rm -rf /var/lib/linuxhello
+fi
+
+exit 0

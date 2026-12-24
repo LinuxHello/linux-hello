@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stops the services before their files go. On an upgrade they keep running until postinst
+# restarts them with the new programs.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl disable --now linuxhello-face.socket linuxhello-face-enrol.socket >/dev/null 2>&1 || true
+  systemctl stop 'linuxhello-face@*.service' 'linuxhello-face-enrol@*.service' \
+    'linuxhello-kpxc-bridge@*.socket' 'linuxhello-kpxc-bridge@*.service' >/dev/null 2>&1 || true
+  deb-systemd-invoke stop linuxhello-agent.service linuxhello-tpm-provider.service >/dev/null || true
+  # Never take a profile from a program that still runs: it would go on without confinement.
+  if [ -n "$(systemctl list-units --state=active,activating,deactivating --no-legend --plain 'linuxhello-*')" ]; then
+    echo "linuxhello: a Linux Hello service is still running; its AppArmor profile stays loaded until the next start" >&2
+    exit 0
+  fi
+  if aa-enabled --quiet 2>/dev/null; then
+    apparmor_parser -R /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider /etc/apparmor.d/linuxhello-kpxc-bridge \
+      /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol 2>/dev/null || true
+  fi
+fi
+
+exit 0

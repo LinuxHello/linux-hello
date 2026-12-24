@@ -1,0 +1,23 @@
+#!/bin/sh
+# On the first install, sets aside what the prototype installer (scripts/prototype/install.sh) left
+# under /etc: files that no package owns and that this package would install, or that the
+# installer put where the package does not (its polkit rule in /etc). Without this, dpkg stops and
+# asks whether to keep each "file created by you or by a script", and an older AppArmor profile
+# kept that way may not fit the new Agent. Each file is renamed to <file>.linuxhello-prototype, so
+# nothing is lost; the programs under /usr, which no package owns either, dpkg simply replaces.
+# The prototype's lines in /etc/pam.d keep working; linuxhello-pam enable or disable replaces them.
+set -e
+
+if [ "$1" = install ] && [ -z "$2" ]; then
+  for file in /etc/apparmor.d/linuxhello-agent /etc/apparmor.d/linuxhello-tpm-provider \
+      /etc/apparmor.d/linuxhello-kpxc-bridge /etc/apparmor.d/linuxhello-face-helper /etc/apparmor.d/linuxhello-face-enrol \
+      /etc/xdg/autostart/linuxhello-notify.desktop /etc/polkit-1/rules.d/50-linuxhello-agent.rules \
+      /etc/polkit-1/rules.d/52-linuxhello-kpxc-bridge.rules; do
+    if [ -e "$file" ] && ! dpkg-query -S "$file" >/dev/null 2>&1; then
+      mv "$file" "$file.linuxhello-prototype"
+      echo "linuxhello: $file was left by the prototype installer; kept as $file.linuxhello-prototype"
+    fi
+  done
+fi
+
+exit 0

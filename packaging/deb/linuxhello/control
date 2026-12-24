@@ -1,0 +1,21 @@
+Package: linuxhello
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Linux Hello maintainers <https://github.com/LinuxHello/linux-hello/issues>
+Section: admin
+Priority: optional
+Depends: @SHLIBS@, libtss2-tcti-device0t64, apparmor, dbus-system-bus | dbus, polkitd, systemd (>= 254)
+Recommends: libpam-linuxhello
+Suggests: linuxhello-passkeys, fprintd, keepassxc
+Homepage: https://linuxhello.github.io/
+Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (services)
+ Linux Hello lets you prove who you are with a PIN, a fingerprint or your face
+ instead of the account password. The PIN opens a key kept by the TPM.
+ .
+ This package holds the Linux Hello Agent, the TPM provider, the face helper
+ and the KeePassXC bridge, with their systemd units, AppArmor profiles, D-Bus
+ policy and polkit files, and the command linuxhello-ctl. It changes no PAM
+ file: install libpam-linuxhello and run linuxhello-pam to use it at sudo, the
+ lock screen or the console login. linuxhello-passkeys adds passkeys.
+ .
+ Pre-alpha software that has not been audited.
