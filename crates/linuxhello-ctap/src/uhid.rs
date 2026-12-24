@@ -9,14 +9,17 @@
 //! `UHID_OUTPUT` record carrying it; to answer, the helper writes a `UHID_INPUT2` record. This
 //! module reads the one and writes the other, as spike 0094 did. It also reads `UHID_STOP`, which
 //! the kernel queues when the device goes away after `UHID_DESTROY` (#578): the key's reader ends
-//! on it. Anything else the kernel sends (start, open, close) changes nothing here, and a record
-//! of the wrong shape is dropped. `UHID_CLOSE` in particular is no end: the kernel sends it each
-//! time the last program that had the key's hidraw node open closes it, while the key stays.
+//! on it. And it reads `UHID_CLOSE`, which the kernel sends each time the last program that had the
+//! key's hidraw node open closes it. The key stays, but nobody is left to receive an answer, so a
+//! request that waits is cancelled (#736). Anything else the kernel sends (start, open) changes
+//! nothing here, and a record of the wrong shape is dropped.
 
 use crate::ctaphid::REPORT_LEN;
 
 /// `UHID_STOP` in `enum uhid_event_type`.
 const UHID_STOP: u32 = 3;
+/// `UHID_CLOSE` in `enum uhid_event_type`.
+const UHID_CLOSE: u32 = 5;
 /// `UHID_OUTPUT` in `enum uhid_event_type`.
 const UHID_OUTPUT: u32 = 6;
 /// `UHID_INPUT2` in `enum uhid_event_type`.
@@ -40,11 +43,14 @@ pub enum Event {
     Output([u8; REPORT_LEN]),
     /// `UHID_STOP`: the device is going away; nothing more comes that matters.
     Stop,
+    /// `UHID_CLOSE`: no program has the key open any more; the key stays.
+    Close,
     /// Anything else, or a record of the wrong shape: nothing to do.
     Other,
 }
 
-/// Reads one record. `UHID_STOP` is [`Event::Stop`], whatever follows its type. A report of 65 bytes that starts with report id 0, as hidraw passes it,
+/// Reads one record. `UHID_STOP` is [`Event::Stop`] and `UHID_CLOSE` is [`Event::Close`], whatever
+/// follows the type. A report of 65 bytes that starts with report id 0, as hidraw passes it,
 /// loses that byte; one of 64 bytes is taken as is; anything else is [`Event::Other`].
 #[must_use]
 pub fn parse(event: &[u8]) -> Event {
@@ -53,6 +59,9 @@ pub fn parse(event: &[u8]) -> Event {
     };
     if kind == UHID_STOP.to_le_bytes() {
         return Event::Stop;
+    }
+    if kind == UHID_CLOSE.to_le_bytes() {
+        return Event::Close;
     }
     if kind != UHID_OUTPUT.to_le_bytes() {
         return Event::Other;

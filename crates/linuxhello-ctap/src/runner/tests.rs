@@ -298,6 +298,35 @@ fn a_browser_cancel_calls_ctap_cancel_once() {
     stop(running);
 }
 
+/// #736: a browser that quits sends no cancel, but the kernel says that it closed the key.
+#[test]
+fn a_request_ends_when_the_last_program_closes_the_key() {
+    let (agent, release) = Fake::new(false);
+    let running = start(Arc::clone(&agent));
+    send(&running, CID, CBOR, &get_assertion());
+    wait_for(|| !agent.calls().is_empty());
+    running
+        .to
+        .send(Input::Event(close_record()))
+        .expect("runner is up");
+    wait_for(|| agent.calls().contains(&Call::Cancel(UID, 1)));
+    release.send(()).expect("fake waits");
+    stop(running);
+}
+
+#[test]
+fn the_key_serves_the_next_browser_after_a_close() {
+    let (agent, _release) = Fake::new(false);
+    let running = start(Arc::clone(&agent));
+    running
+        .to
+        .send(Input::Event(close_record()))
+        .expect("runner is up");
+    send(&running, CID, CBOR, &[GET_INFO]);
+    wait_for(|| agent.calls() == vec![Call::GetInfo(UID)]);
+    stop(running);
+}
+
 #[test]
 fn a_second_request_while_one_is_pending_is_told_the_channel_is_busy() {
     let (agent, release) = Fake::new(false);
@@ -387,15 +416,20 @@ pub(crate) fn stop_record() -> Vec<u8> {
     e
 }
 
+/// A `UHID_CLOSE` record (type 5), as the kernel queues it when the last program that had the key's
+/// hidraw node open closes it, while the key stays.
+fn close_record() -> Vec<u8> {
+    let mut e = vec![0u8; uhid::READ_LEN];
+    e[..4].copy_from_slice(&5u32.to_le_bytes());
+    e
+}
+
 #[test]
 fn a_stop_event_parses_as_stop_and_a_close_does_not() {
     assert_eq!(uhid::parse(&stop_record()), Event::Stop);
     assert_eq!(uhid::parse(&3u32.to_le_bytes()), Event::Stop);
-    // UHID_CLOSE (5) comes each time the last reader of the hidraw node closes it, while the
-    // key stays: it must not end the reader.
-    let mut close = vec![0u8; uhid::READ_LEN];
-    close[..4].copy_from_slice(&5u32.to_le_bytes());
-    assert_eq!(uhid::parse(&close), Event::Other);
+    // The key stays: a close must not end the reader.
+    assert_eq!(uhid::parse(&close_record()), Event::Close);
 }
 
 #[test]
