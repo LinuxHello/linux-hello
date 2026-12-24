@@ -3,8 +3,11 @@
 set -e
 
 if [ "$1" = configure ] && [ -z "$2" ]; then
-  echo "linuxhello-greeter: the login screen is installed but not in use. To turn it on:"
-  echo "  sudo linuxhello-pam enable login && sudo linuxhello-greetd enable"
+  echo "linuxhello-greeter: the login screen is installed but not in use. To use it from the next restart on:"
+  echo "  sudo linuxhello-pam enable login && sudo linuxhello-greetd switch"
 fi
+
+# See the file triggers of this package. A failure here must not break the update of the other program.
+if [ "$1" = triggered ]; then /usr/sbin/linuxhello-greetd keep || true; fi
 
 exit 0

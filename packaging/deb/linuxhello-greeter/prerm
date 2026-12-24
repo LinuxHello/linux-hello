@@ -1,5 +1,6 @@
 #!/bin/sh
-# On removal greetd gets its own command back first. If that fails the removal stops: greetd would
+# On removal greetd gets its own command back first, and the login screen that it replaced, such as SDDM,
+# comes back. If that fails the removal stops: greetd would
 # otherwise start a program that is gone, and nobody could sign in there.
 set -e
 

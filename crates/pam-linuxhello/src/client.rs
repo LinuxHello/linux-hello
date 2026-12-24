@@ -330,6 +330,10 @@ pub fn is_local_host(host: &str) -> bool {
 const SESSION_ID_FILE: &str = "/proc/self/sessionid";
 /// The directory of those files.
 const SESSIONS_DIR: &str = "/run/systemd/sessions";
+/// The directory of logind's files about users, which name each user's graphical session.
+const USERS_DIR: &str = "/run/systemd/users";
+/// Where the kernel names the control group of this process, which systemd sets.
+const CGROUP_FILE: &str = "/proc/self/cgroup";
 
 /// The contexts in which the person may be anywhere: `sudo` runs inside whatever session the
 /// program was started from, an SSH session included. At the login and lock screens the person is
@@ -348,7 +352,12 @@ pub fn session_at_this_machine(session_id_file: &Path, sessions_dir: &Path) -> b
     };
     let id = id.trim();
     // 4294967295 is "no session".
-    if id.is_empty() || id == "4294967295" || !id.bytes().all(|b| b.is_ascii_digit()) {
+    id != "4294967295" && named_session_is_here(id, sessions_dir)
+}
+
+/// Whether the logind session `id` has a seat, is not remote and is in front.
+fn named_session_is_here(id: &str, sessions_dir: &Path) -> bool {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(sessions_dir.join(id)) else {
@@ -363,15 +372,57 @@ pub fn session_at_this_machine(session_id_file: &Path, sessions_dir: &Path) -> b
         && value("SEAT").is_some_and(|seat| !seat.is_empty())
 }
 
+/// The user whose service manager (`systemd --user`) started this process, read from the text of
+/// `/proc/self/cgroup`; `None` for a process that was started in any other way.
+fn service_manager_user(cgroup: &str) -> Option<&str> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let (uid, rest) = path
+        .strip_prefix("/user.slice/user-")?
+        .split_once(".slice/user@")?;
+    let (manager, _) = rest.split_once(".service/")?;
+    (manager == uid && !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit())).then_some(uid)
+}
+
+/// Whether this process runs under its user's service manager while that user's graphical session is
+/// at this machine and in front. Plasma starts every program of its menu this way, a terminal
+/// included, so `sudo` there is in no session of its own (#749).
+///
+/// This does not show that the person is here: a shell over SSH can start a program under the same
+/// manager. It is enough to ask the Agent, which makes its own check (P-48) and offers such a
+/// caller the PIN only, never a sensor; the PIN may be typed from anywhere (ADR-0023).
+pub fn managed_beside_a_local_session(
+    cgroup_file: &Path,
+    users_dir: &Path,
+    sessions_dir: &Path,
+) -> bool {
+    let Ok(cgroup) = std::fs::read_to_string(cgroup_file) else {
+        return false;
+    };
+    let Some(uid) = service_manager_user(&cgroup) else {
+        return false;
+    };
+    let Ok(user) = std::fs::read_to_string(users_dir.join(uid)) else {
+        return false;
+    };
+    user.lines()
+        .find_map(|line| line.strip_prefix("DISPLAY="))
+        .is_some_and(|id| named_session_is_here(id, sessions_dir))
+}
+
 /// Authenticates `request` against the Agent on the system bus, asking through `conversation`.
 /// For `sudo` and `session` the process must be in a logind session at this machine
-/// ([`session_at_this_machine`]); otherwise nothing is asked of the Agent and the answer is
+/// ([`session_at_this_machine`]) or beside one ([`managed_beside_a_local_session`]); otherwise nothing is asked of the Agent and the answer is
 /// "unavailable", so that a shell reached over SSH asks for the password.
 pub fn authenticate(request: &Request<'_>, conversation: &mut dyn Conversation) -> Code {
     if request
         .context
         .is_some_and(|context| NEEDS_LOCAL_SEAT.contains(&context))
         && !session_at_this_machine(Path::new(SESSION_ID_FILE), Path::new(SESSIONS_DIR))
+        && !managed_beside_a_local_session(
+            Path::new(CGROUP_FILE),
+            Path::new(USERS_DIR),
+            Path::new(SESSIONS_DIR),
+        )
     {
         return Code::Unavailable;
     }

@@ -437,6 +437,63 @@ fn a_session_is_at_this_machine_only_when_logind_says_so() {
 }
 
 #[test]
+fn a_program_of_the_service_manager_counts_only_beside_a_local_session() {
+    const TERMINAL: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-konsole.service\n";
+    const LOCAL: &str = "ACTIVE=1\nREMOTE=0\nSEAT=seat0\nTYPE=wayland\n";
+    let asked = |cgroup: &str, user: &str, session: &str| {
+        let (dir, _own, sessions) = logind("2", session);
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::write(users.join("1000"), user).unwrap();
+        let file = dir.path().join("cgroup");
+        std::fs::write(&file, cgroup).unwrap();
+        managed_beside_a_local_session(&file, &users, &sessions)
+    };
+    assert!(asked(TERMINAL, "NAME=u\nDISPLAY=2\n", LOCAL));
+    for (what, cgroup) in [
+        (
+            "an SSH session",
+            "0::/user.slice/user-1000.slice/session-7.scope\n",
+        ),
+        ("a system service", "0::/system.slice/cron.service\n"),
+        (
+            "another user's manager",
+            "0::/user.slice/user-1000.slice/user@1001.service/app.slice/a.service\n",
+        ),
+        (
+            "a manager's name further down",
+            "0::/system.slice/x.service/user.slice/user-1000.slice/user@1000.service/a\n",
+        ),
+        (
+            "an id that is no number",
+            "0::/user.slice/user-../x.slice/user@../x.service/a\n",
+        ),
+        ("nothing", ""),
+    ] {
+        assert!(!asked(cgroup, "DISPLAY=2\n", LOCAL), "{what}");
+    }
+    for (what, user, session) in [
+        (
+            "only an SSH session",
+            "DISPLAY=2\n",
+            "ACTIVE=1\nREMOTE=1\nTYPE=tty\n",
+        ),
+        (
+            "a graphical session behind another one",
+            "DISPLAY=2\n",
+            "ACTIVE=0\nREMOTE=0\nSEAT=seat0\n",
+        ),
+        ("no graphical session", "NAME=u\n", LOCAL),
+        ("an empty name of a session", "DISPLAY=\n", LOCAL),
+        ("a session logind does not know", "DISPLAY=9\n", LOCAL),
+        ("a name that is a path", "DISPLAY=../sessions/2\n", LOCAL),
+    ] {
+        assert!(!asked(TERMINAL, user, session), "{what}");
+    }
+}
+
+#[test]
 fn a_session_at_this_machine_is_not_remote() {
     for host in ["", "localhost", "127.0.0.1", "::1"] {
         assert!(is_local_host(host), "{host}");
