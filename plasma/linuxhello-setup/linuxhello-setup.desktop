@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Set up Linux Hello
+GenericName=PIN, fingerprint and face
+Comment=Choose your PIN, and add a finger or your face
+Exec=/usr/bin/linuxhello-setup
+Icon=linuxhello
+Categories=Settings;Security;
+Keywords=PIN;fingerprint;face;passkey;sign in;

@@ -23,7 +23,8 @@ This guide is for someone who wants to try Linux Hello on Ubuntu 24.04 or 26.04 
 | `linuxhello-passkeys` | The virtual security key that browsers see, and the window that asks you to confirm a passkey |
 | `linuxhello-greeter` | Linux Hello's own login screen, and the command `linuxhello-greetd` that turns it on |
 | `linuxhello-settings` | Linux Hello's page in KDE's System Settings. Ubuntu 26.04 only: it needs Plasma 6 |
-| `linuxhello-qml` | A part that the three above share. It is installed with them |
+| `linuxhello-setup` | A setup wizard: it opens once by itself at your next login, if you have no PIN, and leads you through the PIN, a finger and your face |
+| `linuxhello-qml` | A part that the four above share. It is installed with them |
 
 ## Before you start
 
@@ -42,8 +43,9 @@ Build on the Ubuntu release you install on. Installing starts the services and c
 
 ## Turn it on
 
+Set a PIN first. Open **Set up Linux Hello** from the application menu, or run `linuxhello-ctl pin set`. Then turn Linux Hello on for `sudo`:
+
 ```sh
-linuxhello-ctl pin set
 sudo linuxhello-pam enable sudo
 ```
 

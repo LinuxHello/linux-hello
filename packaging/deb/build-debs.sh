@@ -9,7 +9,8 @@
 #   linuxhello-passkeys   the virtual security key and the passkey window
 #   linuxhello-greeter    the login screen for greetd, and linuxhello-greetd, which turns it on
 #   linuxhello-settings   the page in KDE's System Settings; it needs Plasma 6, so not on Ubuntu 24.04
-#   linuxhello-qml        the Qt Quick module that the three above share
+#   linuxhello-setup      the setup wizard for the first run
+#   linuxhello-qml        the Qt Quick module that the four above share, and the icon
 #
 # Building needs Qt 6, and for the settings page KDE's KCMUtils.
 #
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out="${2:?--out needs a directory}"; shift ;;
     --no-build) build=no ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -70,7 +71,7 @@ if [[ $build == yes ]]; then
   cargo build --release --locked --target x86_64-unknown-linux-musl -p linuxhello-agent -p linuxhello-ctl \
     -p linuxhello-face-helper -p linuxhello-kpxc-bridge -p linuxhello-ctap
   cargo build --release --locked -p linuxhello-tpm-provider -p pam-linuxhello
-  (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release --locked -p linuxhello-prompt -p linuxhello-greeter)
+  (cd "$root/plasma" && QMAKE=/usr/lib/qt6/bin/qmake cargo build --release --locked -p linuxhello-prompt -p linuxhello-greeter -p linuxhello-setup)
   QMAKE=/usr/lib/qt6/bin/qmake bash "$root/plasma/linuxhello-plasma/build-plugin.sh" >/dev/null
   if [[ $settings == yes ]]; then bash "$root/plasma/kcm/build-kcm.sh" >/dev/null; fi
 fi
@@ -173,7 +174,6 @@ put $p 755 "$musl/linuxhello-ctap" /usr/libexec/linuxhello/linuxhello-ctap
 put $p 755 "$plasma/linuxhello-prompt" /usr/libexec/linuxhello/linuxhello-prompt
 for f in "$window"/qml/*.qml; do put $p 644 "$f" "/usr/share/linuxhello/prompt/$(basename "$f")"; done
 put $p 644 "$window/linuxhello-prompt.desktop" /usr/share/applications/linuxhello-prompt.desktop
-put $p 644 "$window/linuxhello.svg" /usr/share/icons/hicolor/scalable/apps/linuxhello.svg
 put $p 644 "$sec/dbus/io.github.LinuxHello.Ctap1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf
 put $p 644 "$rules/51-linuxhello-prompt.rules" $polkit/rules.d/51-linuxhello-prompt.rules
 for f in ctap prompt; do put $p 644 "$sec/apparmor/linuxhello-$f" "/etc/apparmor.d/linuxhello-$f"; done
@@ -186,6 +186,15 @@ finish $p
 p=linuxhello-qml
 link=/io/github/LinuxHello/AgentLink
 for f in libio_github_LinuxHello_AgentLink.so qmldir plugin.qmltypes; do put $p 644 "$plasma/qml$link/$f" "/usr/lib/x86_64-linux-gnu/qt6/qml$link/$f"; done
+put $p 644 "$window/linuxhello.svg" /usr/share/icons/hicolor/scalable/apps/linuxhello.svg
+finish $p
+
+p=linuxhello-setup
+wizard="$root/plasma/linuxhello-setup"
+put $p 755 "$plasma/linuxhello-setup" /usr/bin/linuxhello-setup
+for f in "$wizard"/qml/*; do put $p 644 "$f" "/usr/share/linuxhello/setup/$(basename "$f")"; done
+put $p 644 "$wizard/linuxhello-setup.desktop" /usr/share/applications/linuxhello-setup.desktop
+put $p 644 "$wizard/linuxhello-setup-first-run.desktop" /etc/xdg/autostart/linuxhello-setup-first-run.desktop
 finish $p
 
 p=linuxhello-greeter

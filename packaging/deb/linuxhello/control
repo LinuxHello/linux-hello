@@ -6,7 +6,7 @@ Section: admin
 Priority: optional
 Depends: @SHLIBS@, libtss2-tcti-device0t64, apparmor, dbus-system-bus | dbus, polkitd, systemd (>= 254)
 Recommends: libpam-linuxhello
-Suggests: linuxhello-passkeys, linuxhello-greeter, linuxhello-settings, fprintd, keepassxc
+Suggests: linuxhello-setup, linuxhello-passkeys, linuxhello-greeter, linuxhello-settings, fprintd, keepassxc
 Homepage: https://linuxhello.github.io/
 Description: PIN-rooted, biometric-unlocked sign-in for the Linux desktop (services)
  Linux Hello lets you prove who you are with a PIN, a fingerprint or your face

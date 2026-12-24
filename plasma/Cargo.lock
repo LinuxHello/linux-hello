@@ -578,6 +578,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "linuxhello-setup"
+version = "0.0.0"
+dependencies = [
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "rustix",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
