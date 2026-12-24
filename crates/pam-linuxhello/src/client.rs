@@ -388,8 +388,8 @@ fn service_manager_user(cgroup: &str) -> Option<&str> {
 /// included, so `sudo` there is in no session of its own (#749).
 ///
 /// This does not show that the person is here: a shell over SSH can start a program under the same
-/// manager. It is enough to ask the Agent, which makes its own check (P-48) and offers such a
-/// caller the PIN only, never a sensor; the PIN may be typed from anywhere (ADR-0023).
+/// manager. It is enough to ask the Agent, which makes its own check before it starts a sensor (P-48);
+/// the PIN may be typed from anywhere (ADR-0023).
 pub fn managed_beside_a_local_session(
     cgroup_file: &Path,
     users_dir: &Path,

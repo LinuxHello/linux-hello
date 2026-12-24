@@ -58,9 +58,13 @@ profile linuxhello-agent /usr/libexec/linuxhello/linuxhello-agent flags=(attach_
   # Where the caller is (ADR-0023, amendment of 2026-11-23; review finding R-04, #347): before it
   # starts a sensor for a `sudo` or `session` prompt, the Agent asks logind which session the
   # caller's process is in, and reads that session's Remote, Seat and Active. It never locks or ends
-  # a session.
+  # a session. For a program that the user's service manager started, such as a terminal from Plasma's
+  # menu, it asks which user the process belongs to (amendment of 2026-12-24, #750).
   dbus send bus=system path=/org/freedesktop/login1
        interface=org.freedesktop.login1.Manager member=GetSessionByPID
+       peer=(name=org.freedesktop.login1),
+  dbus send bus=system path=/org/freedesktop/login1
+       interface=org.freedesktop.login1.Manager member=GetUserByPID
        peer=(name=org.freedesktop.login1),
   dbus send bus=system path=/org/freedesktop/login1/session/*
        interface=org.freedesktop.DBus.Properties member=GetAll

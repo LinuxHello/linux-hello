@@ -1,6 +1,6 @@
 //! The Agent asks logind, about the process the bus names, whether a `sudo` or `session` caller is
-//! at this machine before it starts a sensor (ADR-0023, amendment of 2026-11-23; review finding R-04,
-//! #347). The bus is a real private `dbus-daemon` and logind is a fake on it that answers by process
+//! at this machine before it starts a sensor (ADR-0023, amendments of 2026-11-23 and 2026-12-24; review
+//! finding R-04, #347). The bus is a real private `dbus-daemon` and logind is a fake on it that answers by process
 //! id. Needs the `dbus-daemon` binary (package `dbus-daemon`).
 
 mod common;
@@ -29,6 +29,12 @@ struct Facts {
     seat: &'static str,
     /// `Active`: in front.
     active: bool,
+    /// `Class`: `user`, `greeter`, `manager` and so on.
+    class: &'static str,
+    /// `LockedHint`: the screen is locked.
+    locked: bool,
+    /// Whether it belongs to another user than the one who runs the test.
+    foreign: bool,
 }
 
 /// The local, active session on `seat0`: the one that may use a sensor.
@@ -36,6 +42,23 @@ const LOCAL: Facts = Facts {
     remote: false,
     seat: "seat0",
     active: true,
+    class: "user",
+    locked: false,
+    foreign: false,
+};
+
+/// A session over SSH.
+const REMOTE: Facts = Facts {
+    remote: true,
+    seat: "",
+    ..LOCAL
+};
+
+/// The session of a user's service manager itself.
+const MANAGER_OWN: Facts = Facts {
+    seat: "",
+    class: "manager",
+    ..LOCAL
 };
 
 /// The error of logind for a process that is in no session.
@@ -47,6 +70,8 @@ enum LoginError {
     ZBus(zbus::Error),
     /// The process is not in a session.
     NoSessionForPID(String),
+    /// The process belongs to no user logind knows.
+    NoUserForPID(String),
 }
 
 /// What the fake logind does when it is asked for a session.
@@ -58,6 +83,27 @@ enum Mode {
     NoSession,
     /// Never answers.
     Silent,
+    /// Says the process is in no session but belongs to the user with this uid, who has these
+    /// sessions: a program that the user's service manager started.
+    Managed(u32, &'static [Facts]),
+    /// The same, where logind names the service manager's own session, as systemd 256 and later may.
+    ManagerSession(u32, &'static [Facts]),
+}
+
+impl Mode {
+    /// The sessions the fake keeps, `_1` first.
+    fn sessions(self) -> Vec<Facts> {
+        match self {
+            Self::Session(facts) => vec![facts],
+            Self::NoSession | Self::Silent => vec![LOCAL],
+            Self::Managed(_, sessions) => sessions.to_vec(),
+            Self::ManagerSession(_, sessions) => {
+                let mut all = vec![MANAGER_OWN];
+                all.extend_from_slice(sessions);
+                all
+            }
+        }
+    }
 }
 
 /// The fake `org.freedesktop.login1.Manager`.
@@ -75,13 +121,39 @@ impl Manager {
     async fn get_session_by_pid(&self, pid: u32) -> Result<OwnedObjectPath, LoginError> {
         self.asked.lock().unwrap().push(pid);
         match self.mode {
-            Mode::Session(_) => Ok(
-                OwnedObjectPath::try_from("/org/freedesktop/login1/session/_1")
-                    .expect("a valid path"),
-            ),
-            Mode::NoSession => Err(LoginError::NoSessionForPID("no session".into())),
+            Mode::Session(_) | Mode::ManagerSession(..) => Ok(OwnedObjectPath::try_from(
+                "/org/freedesktop/login1/session/_1",
+            )
+            .expect("a valid path")),
+            Mode::NoSession | Mode::Managed(..) => {
+                Err(LoginError::NoSessionForPID("no session".into()))
+            }
             Mode::Silent => std::future::pending().await,
         }
+    }
+
+    /// The user a process belongs to.
+    #[zbus(name = "GetUserByPID")]
+    async fn get_user_by_pid(&self, _pid: u32) -> Result<OwnedObjectPath, LoginError> {
+        match self.mode {
+            Mode::Managed(uid, _) | Mode::ManagerSession(uid, _) => Ok(OwnedObjectPath::try_from(
+                format!("/org/freedesktop/login1/user/_{uid}"),
+            )
+            .expect("a valid path")),
+            _ => Err(LoginError::NoUserForPID("no user".into())),
+        }
+    }
+
+    /// Every session.
+    async fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+        (1..=self.mode.sessions().len())
+            .map(|n| {
+                let path =
+                    OwnedObjectPath::try_from(format!("/org/freedesktop/login1/session/_{n}"))
+                        .expect("a valid path");
+                (n.to_string(), my_uid(), String::new(), String::new(), path)
+            })
+            .collect()
     }
 }
 
@@ -100,6 +172,26 @@ impl Session {
     #[zbus(property)]
     fn active(&self) -> bool {
         self.0.active
+    }
+
+    /// The class of the session.
+    #[zbus(property)]
+    fn class(&self) -> String {
+        self.0.class.to_string()
+    }
+
+    /// Whether the session is locked.
+    #[zbus(property)]
+    fn locked_hint(&self) -> bool {
+        self.0.locked
+    }
+
+    /// The user of the session.
+    #[zbus(property)]
+    fn user(&self) -> (u32, OwnedObjectPath) {
+        let uid = my_uid() + u32::from(self.0.foreign);
+        let path = format!("/org/freedesktop/login1/user/_{uid}");
+        (uid, OwnedObjectPath::try_from(path).expect("a valid path"))
     }
 
     /// The seat of the session: its id and its object path.
@@ -188,13 +280,13 @@ fn offered(
         let _logind = match logind {
             None => None,
             Some(mode) => {
-                let facts = match mode {
-                    Mode::Session(facts) => facts,
-                    _ => LOCAL,
-                };
+                let mut bus = Builder::address(daemon.address.as_str());
+                for (n, facts) in mode.sessions().into_iter().enumerate() {
+                    let path = format!("/org/freedesktop/login1/session/_{}", n + 1);
+                    bus = bus.serve_at(path, Session(facts));
+                }
                 Some(
-                    Builder::address(daemon.address.as_str())
-                        .name("org.freedesktop.login1")
+                    bus.name("org.freedesktop.login1")
                         .serve_at(
                             "/org/freedesktop/login1",
                             Manager {
@@ -202,7 +294,6 @@ fn offered(
                                 asked: Arc::clone(&asked),
                             },
                         )
-                        .serve_at("/org/freedesktop/login1/session/_1", Session(facts))
                         .build()
                         .await
                         .expect("serve the fake logind"),
@@ -329,6 +420,78 @@ fn a_process_that_is_in_no_session_gets_no_sensor() {
         refusals,
         [("sensors_refused".to_string(), "no-seat".to_string())]
     );
+}
+
+/// What a program of the service manager of `uid`, who has `sessions`, is offered for `sudo` and why
+/// the sensors are refused, asked both ways in which logind may name such a program.
+fn managed(uid: u32, sessions: &'static [Facts]) -> (Vec<String>, Vec<String>) {
+    let both = [
+        Mode::Managed(uid, sessions),
+        Mode::ManagerSession(uid, sessions),
+    ]
+    .map(|mode| {
+        let (methods, refusals, _) = offered("sudo", Some(mode), LIMIT);
+        let why = refusals.into_iter().map(|(_, reason)| reason).collect();
+        (sorted(methods), why)
+    });
+    assert_eq!(both[0], both[1], "both answers of logind mean the same");
+    both[0].clone()
+}
+
+#[test]
+fn a_program_of_the_service_manager_gets_a_finger_beside_a_local_session() {
+    // #750: a terminal opened from Plasma's menu.
+    let (methods, why) = managed(my_uid(), &[LOCAL]);
+    assert_eq!(methods, ["fingerprint", "pin"]);
+    assert!(why.is_empty(), "{why:?}");
+}
+
+#[test]
+fn a_program_of_the_service_manager_gets_no_sensor_while_a_remote_session_is_open() {
+    // A shell over SSH can start a program under the same manager.
+    for sessions in [&[LOCAL, REMOTE] as &[Facts], &[REMOTE, LOCAL], &[REMOTE]] {
+        let (methods, why) = managed(my_uid(), sessions);
+        assert_eq!(methods, ["pin"]);
+        assert_eq!(why, ["remote"]);
+    }
+}
+
+#[test]
+fn a_program_of_the_service_manager_gets_no_sensor_without_the_users_own_open_session() {
+    const BEHIND: Facts = Facts {
+        active: false,
+        ..LOCAL
+    };
+    const LOCKED: Facts = Facts {
+        locked: true,
+        ..LOCAL
+    };
+    const GREETER: Facts = Facts {
+        class: "greeter",
+        ..LOCAL
+    };
+    const FOREIGN: Facts = Facts {
+        foreign: true,
+        ..LOCAL
+    };
+    for (what, sessions, reason) in [
+        ("no session", &[] as &[Facts], "no-seat"),
+        ("a session behind another one", &[BEHIND], "inactive"),
+        ("a locked screen", &[LOCKED], "inactive"),
+        ("a login screen", &[GREETER], "no-seat"),
+        ("another user's session", &[FOREIGN], "no-seat"),
+    ] {
+        let (methods, why) = managed(my_uid(), sessions);
+        assert_eq!(methods, ["pin"], "{what}");
+        assert_eq!(why, [reason], "{what}");
+    }
+}
+
+#[test]
+fn a_program_of_another_users_service_manager_gets_no_sensor() {
+    let (methods, why) = managed(my_uid() + 1, &[LOCAL]);
+    assert_eq!(methods, ["pin"]);
+    assert_eq!(why, ["no-seat"]);
 }
 
 #[test]

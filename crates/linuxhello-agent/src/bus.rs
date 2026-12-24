@@ -1363,7 +1363,8 @@ impl AgentService {
             let mut methods = methods;
             if let Some((probe, audit)) = seat_check {
                 // The PIN is never refused for this reason: it is what the TPM checks, from anywhere.
-                let locality = process.map_or(Locality::Unknown, |pid| probe.locality(pid));
+                let locality =
+                    process.map_or(Locality::Unknown, |pid| probe.locality(pid, start.subject));
                 if let Some(why) = locality.refusal() {
                     audit.record(Event::sensors_refused(start.subject, why));
                     methods.retain(|method| method.kind() == AuthMethod::Pin);
