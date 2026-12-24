@@ -1,7 +1,7 @@
 # The Rust crates of Linux Hello's Plasma screens: the Agent Link plugin, the greeter,
-# the prompt and the setup wizard.
+# the prompt, the setup wizard, and what these three share to open a window.
 # A workspace of its own: these crates need Qt to build, and the main workspace's gates do not
 # install it (ADR-0028). Its CI jobs are `plasma` and `plasma-deny` in .github/workflows/ci.yml.
 [workspace]
 resolver = "2"
-members = ["linuxhello-plasma", "linuxhello-greeter", "linuxhello-prompt", "linuxhello-setup"]
+members = ["linuxhello-plasma", "linuxhello-greeter", "linuxhello-prompt", "linuxhello-setup", "linuxhello-window"]

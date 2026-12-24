@@ -1,0 +1,20 @@
+[package]
+name = "linuxhello-window"
+description = "Opens one QML window and runs it: shared by Linux Hello's greeter, passkey window and setup wizard"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/LinuxHello/linux-hello"
+publish = false
+
+[dependencies]
+cxx-qt-lib = { version = "0.10.0", features = ["qt_gui", "qt_qml", "link_qt_object_files"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+missing_docs_in_private_items = "deny"

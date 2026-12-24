@@ -22,8 +22,6 @@
 
 use std::process::ExitCode;
 
-use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
-
 /// The AppArmor profile the program runs under.
 const PROFILE: &str = "linuxhello-prompt";
 
@@ -66,24 +64,13 @@ fn main() -> ExitCode {
         eprintln!("linuxhello-prompt: {reason}");
         return ExitCode::FAILURE;
     }
-    let mut app = QGuiApplication::new();
-    let mut engine = QQmlApplicationEngine::new();
-    let (Some(app), Some(mut engine)) = (app.as_mut(), engine.as_mut()) else {
-        eprintln!("linuxhello-prompt: Qt did not start");
-        return ExitCode::FAILURE;
-    };
-    engine.as_mut().add_import_path(&QString::from(IMPORT));
-    engine
-        .as_mut()
-        .on_object_creation_failed(|_, url| {
-            eprintln!("linuxhello-prompt: {url} did not load");
-            std::process::exit(1);
-        })
-        .release();
-    engine.load(&QUrl::from(QML));
-    match app.exec() {
-        0 => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
+    match linuxhello_window::run("linuxhello-prompt", QML, &[IMPORT.to_string()]) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(reason) => {
+            eprintln!("linuxhello-prompt: {reason}");
+            ExitCode::FAILURE
+        }
     }
 }
 

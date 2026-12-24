@@ -9,6 +9,7 @@ repository = "https://github.com/LinuxHello/linux-hello"
 publish = false
 
 [dependencies]
+linuxhello-window = { path = "../linuxhello-window" }
 cxx-qt-lib = { version = "0.10.0", features = ["qt_gui", "qt_qml", "link_qt_object_files"] }
 # Marks the process not dumpable, without unsafe code of its own.
 rustix = { version = "1", default-features = false, features = ["std", "process"] }

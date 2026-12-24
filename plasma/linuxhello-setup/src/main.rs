@@ -20,8 +20,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
-
 /// The window's file.
 const QML: &str = "file:///usr/share/linuxhello/setup/Main.qml";
 
@@ -85,28 +83,21 @@ fn main() -> ExitCode {
     }
     let offered = offered_file(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"));
     // Without a place to remember it, a first run would come back at every login: then never.
-    if first && !offered.as_deref().is_some_and(|file| !file.exists()) {
+    if first && offered.as_deref().is_none_or(Path::exists) {
         return ExitCode::SUCCESS;
     }
-    let mut app = QGuiApplication::new();
-    let mut engine = QQmlApplicationEngine::new();
-    let (Some(app), Some(mut engine)) = (app.as_mut(), engine.as_mut()) else {
-        eprintln!("linuxhello-setup: Qt did not start");
-        return ExitCode::FAILURE;
-    };
-    engine.as_mut().add_import_path(&QString::from(IMPORT));
-    engine
-        .as_mut()
-        .on_object_creation_failed(|_, url| {
-            eprintln!("linuxhello-setup: {url} did not load");
-            std::process::exit(1);
-        })
-        .release();
-    engine.load(&QUrl::from(if first { FIRST_RUN_QML } else { QML }));
-    match app.exec() {
-        0 => {}
-        NOT_SHOWN => return ExitCode::SUCCESS,
-        _ => return ExitCode::FAILURE,
+    match linuxhello_window::run(
+        "linuxhello-setup",
+        if first { FIRST_RUN_QML } else { QML },
+        &[IMPORT.to_string()],
+    ) {
+        Ok(0) => {}
+        Ok(NOT_SHOWN) => return ExitCode::SUCCESS,
+        Ok(_) => return ExitCode::FAILURE,
+        Err(reason) => {
+            eprintln!("linuxhello-setup: {reason}");
+            return ExitCode::FAILURE;
+        }
     }
     if let (true, Some(file)) = (first, offered) {
         if let Err(error) = remember(&file) {
