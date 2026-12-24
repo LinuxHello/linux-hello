@@ -104,12 +104,14 @@ The option also installs three udev rules (udev decides who may open a device fi
 
 ## Try a passkey
 
-This section needs `--passkeys` and a PIN. In a virtual machine, a program that speaks to the virtual key as a browser does made passkeys and signed in with them. **No real browser has been tried yet**, so yours may be the first, and a failure is a finding. Use a website made for testing passkeys or a throwaway account, never an account you cannot lose: the prototype may lose your passkeys.
+This section needs `--passkeys` and a PIN. In a virtual machine Firefox 162 and Chromium 159, installed as Ubuntu ships them (as Snaps), made passkeys and signed in with them, on a small website made for the test. **No real website and no hardware TPM has been tried yet**, so yours may be the first, and a failure is a finding. Use a website made for testing passkeys or a throwaway account, never an account you cannot lose: the prototype may lose your passkeys.
 
 1. Look for the key. `linuxhello-ctl status` must report nothing severe, and `systemctl is-active linuxhello-ctap` must say `active`.
 2. On the website, choose to create a passkey. When the browser asks where to keep it, choose **security key**, not "this device" and not a phone.
 3. A Linux Hello window opens and names the website. Touch the fingerprint reader, or type your PIN and press Enter. **Refuse** or the Escape key makes nothing.
-4. Sign out of the website and sign in again with the passkey. The same window opens.
+4. Sign out of the website and sign in again with the passkey. The same window opens. If the website did not ask for your user name, Chromium shows the account afterwards and wants you to press **Continue**.
+
+Chromium also shows a box of its own, "Use your security key". It can cover the Linux Hello window for a moment; the window then comes back by itself. Type your PIN only while you see the Linux Hello window.
 
 If you made several passkeys for the website, the window asks first which account you mean. The passkey is kept in the TPM and cannot leave this computer. A website that your policy sends to KeePassXC gets a portable one instead; [Your passkey file](passkey-file.md) says how to set that up.
 
