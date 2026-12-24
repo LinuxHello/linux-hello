@@ -503,8 +503,8 @@ fn the_agent_profile_asks_logind_for_a_session_its_facts_who_is_logged_in_and_a_
         .into_iter()
         .filter(|r| r.contains("org.freedesktop.login1"))
         .collect();
-    assert_eq!(to_logind.len(), 5, "{to_logind:?}");
-    for member in ["ListSessions", "Inhibit"] {
+    assert_eq!(to_logind.len(), 6, "{to_logind:?}");
+    for member in ["ListSessions", "Inhibit", "GetUserByPID"] {
         assert!(
             to_logind
                 .iter()

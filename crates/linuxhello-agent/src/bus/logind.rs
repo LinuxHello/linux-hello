@@ -100,10 +100,35 @@ pub fn judge(remote: bool, seat: &str, active: bool) -> Locality {
     }
 }
 
-/// Something that says where the process `pid` is.
+/// The verdict for a program that the service manager of `uid` started, from the facts of every
+/// session (ADR-0023, amendment of 2026-12-24; #750). Such a program is in no session of its own,
+/// and a shell over SSH can start one just as Plasma's menu does. So it counts as local only while
+/// no session of the user is remote and the user's own session has a seat, is in front and is not
+/// locked: a finger that unlocks the screen must not answer a waiting `sudo`.
+pub fn judge_managed(uid: u32, sessions: &[SessionFacts]) -> Locality {
+    let own = || {
+        sessions
+            .iter()
+            .filter(|session| session.uid == uid && session.class == "user")
+    };
+    if sessions
+        .iter()
+        .any(|session| session.uid == uid && session.remote)
+    {
+        Locality::Remote
+    } else if own().any(SessionFacts::is_in_front) {
+        Locality::Local
+    } else if own().any(|session| !session.seat.is_empty()) {
+        Locality::Inactive
+    } else {
+        Locality::NoSeat
+    }
+}
+
+/// Something that says where the process `pid` is, which asks for the user `subject`.
 pub trait SessionProbe: Send + Sync {
     /// The locality of the process; [`Locality::Unknown`] when it cannot be told.
-    fn locality(&self, pid: u32) -> Locality;
+    fn locality(&self, pid: u32, subject: u32) -> Locality;
 }
 
 /// The probe that asks logind over the system bus.
@@ -133,13 +158,13 @@ impl LogindProbe {
 }
 
 impl SessionProbe for LogindProbe {
-    fn locality(&self, pid: u32) -> Locality {
+    fn locality(&self, pid: u32, subject: u32) -> Locality {
         let address = self.address.clone();
         // The question runs on a thread of its own so that the limit holds even when logind never
         // answers; such a thread is left to end by itself.
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(futures_lite::future::block_on(ask(address, pid)));
+            let _ = sender.send(futures_lite::future::block_on(ask(address, pid, subject)));
         });
         receiver
             .recv_timeout(self.limit)
@@ -150,17 +175,10 @@ impl SessionProbe for LogindProbe {
 /// The name logind owns on the system bus.
 const LOGIND: &str = "org.freedesktop.login1";
 
-/// Asks logind for the session of `pid` and its three facts.
-async fn ask(address: Option<String>, pid: u32) -> Locality {
-    let connection = match address {
-        Some(address) => {
-            zbus::connection::Builder::address(address.as_str())
-                .build()
-                .await
-        }
-        None => Connection::system().await,
-    };
-    let Ok(connection) = connection else {
+/// Asks logind for the session of `pid` and its facts; for a process in no session of its own, asks
+/// [`ask_managed`].
+async fn ask(address: Option<String>, pid: u32, subject: u32) -> Locality {
+    let Ok(connection) = connect(address.as_deref()).await else {
         return Locality::Unknown;
     };
     let session = match connection
@@ -177,11 +195,10 @@ async fn ask(address: Option<String>, pid: u32) -> Locality {
             Ok(path) => path,
             Err(_) => return Locality::Unknown,
         },
-        // A process that is in no session is not at a seat of this machine.
         Err(zbus::Error::MethodError(name, _, _))
             if name.as_str() == "org.freedesktop.login1.NoSessionForPID" =>
         {
-            return Locality::NoSeat
+            return ask_managed(&connection, pid, subject).await
         }
         Err(_) => return Locality::Unknown,
     };
@@ -200,8 +217,46 @@ async fn ask(address: Option<String>, pid: u32) -> Locality {
     let Ok(properties) = reply.body().deserialize::<HashMap<String, OwnedVariant>>() else {
         return Locality::Unknown;
     };
+    // From systemd 256 the user's service manager may have a session of its own.
+    if class_of(&properties).is_some_and(|class| class.starts_with("manager")) {
+        return ask_managed(&connection, pid, subject).await;
+    }
     match facts_of(&properties) {
         Some((remote, seat, active)) => judge(remote, &seat, active),
+        None => Locality::Unknown,
+    }
+}
+
+/// Where a process without a session of its own is: [`judge_managed`] when logind says that it belongs
+/// to `subject`, and no seat when it belongs to nobody or to another user, whose session says nothing
+/// about the person who is asked for (`a_program_of_another_users_service_manager_gets_no_sensor`).
+async fn ask_managed(connection: &Connection, pid: u32, subject: u32) -> Locality {
+    let reply = connection
+        .call_method(
+            Some(LOGIND),
+            MANAGER_PATH,
+            Some(MANAGER),
+            "GetUserByPID",
+            &(pid,),
+        )
+        .await;
+    let user = match reply {
+        Ok(reply) => match reply.body().deserialize::<OwnedObjectPath>() {
+            Ok(path) => path,
+            Err(_) => return Locality::Unknown,
+        },
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.login1.NoUserForPID" =>
+        {
+            return Locality::NoSeat
+        }
+        Err(_) => return Locality::Unknown,
+    };
+    if user.as_str() != format!("{MANAGER_PATH}/user/_{subject}") {
+        return Locality::NoSeat;
+    }
+    match sessions_on(connection).await {
+        Some(sessions) => judge_managed(subject, &sessions),
         None => Locality::Unknown,
     }
 }
@@ -448,7 +503,11 @@ impl LogindFront {
 
 /// `ListSessions`, then the properties of each session.
 async fn read_sessions(address: Option<String>) -> Option<Vec<SessionFacts>> {
-    let connection = connect(address.as_deref()).await.ok()?;
+    sessions_on(&connect(address.as_deref()).await.ok()?).await
+}
+
+/// [`read_sessions`] over a `connection` that is there already.
+async fn sessions_on(connection: &Connection) -> Option<Vec<SessionFacts>> {
     let reply = connection
         .call_method(
             Some(LOGIND),
@@ -487,7 +546,7 @@ fn session_facts(properties: &HashMap<String, OwnedVariant>) -> Option<SessionFa
         properties.get("User")?.try_clone().ok()?.try_into().ok()?;
     let (seat, _seat): (String, OwnedObjectPath) =
         properties.get("Seat")?.try_clone().ok()?.try_into().ok()?;
-    let class = String::try_from(properties.get("Class")?.try_clone().ok()?).ok()?;
+    let class = class_of(properties)?;
     Some(SessionFacts {
         uid,
         seat,
@@ -558,6 +617,11 @@ pub async fn watch_sessions(
         }
     }
     Ok(())
+}
+
+/// The `Class` of a session from its properties.
+fn class_of(properties: &HashMap<String, OwnedVariant>) -> Option<String> {
+    String::try_from(properties.get("Class")?.try_clone().ok()?).ok()
 }
 
 /// `Remote`, the id of `Seat` and `Active` from the properties of a session, `None` when one is
