@@ -1,0 +1,13 @@
+#!/bin/sh
+# After removal: tell systemd, the bus and udev that the files are gone.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  systemctl --system daemon-reload >/dev/null || true
+  systemctl reload dbus >/dev/null 2>&1 || true
+  udevadm control --reload || true
+  udevadm trigger --action=add /sys/devices/virtual/misc/uhid 2>/dev/null || true
+fi
+if [ "$1" = purge ]; then deb-systemd-helper purge linuxhello-ctap.service >/dev/null || true; fi
+
+exit 0

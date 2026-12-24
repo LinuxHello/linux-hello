@@ -19,7 +19,7 @@ This folder is an Obsidian vault and renders on GitHub. Links are standard relat
 | Architecture | [Arc42 sections](https://github.com/LinuxHello/linux-hello-architecture/blob/main/arc42/README.md), [Policy semantics](architecture/policy-semantics.md), [C4 workspace](https://github.com/LinuxHello/linux-hello-architecture/blob/main/workspace.dsl) |
 | Decisions | [ADR index](https://github.com/LinuxHello/linux-hello-architecture/blob/main/adr/README.md), in the architecture repository; also at `architecture/adr/` in the submodule |
 | Spikes (Milestone 0) | [Spikes](https://github.com/LinuxHello/linux-hello-architecture/blob/main/spikes/README.md) |
-| Guides | [Trying the first prototype](prototype.md), and [Your passkey file](passkey-file.md): the file that holds the passkeys you can copy to another computer |
+| Guides | [Trying the first prototype](prototype.md), [Building and installing the packages](packages.md), and [Your passkey file](passkey-file.md): the file that holds the passkeys you can copy to another computer |
 | Security | [Threat model and properties](security/) |
 | Governance | [GOVERNANCE.md](../GOVERNANCE.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md) |
 | Backlog | [How the backlog is ordered and what is next](project/backlog.md) |

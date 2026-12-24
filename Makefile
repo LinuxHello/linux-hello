@@ -1,6 +1,6 @@
 # Local entry points for the CI gates (AGENTS.md, Gates). Agents and humans run
 # `make fix` after writing code and `make gates` before opening a pull request.
-.PHONY: help fmt fix gates fmt-check clippy test deny audit unsafe-policy hygiene no-tpm-in-agent fuzz bench docs docs-site hooks verify-gate next backlog backlog-check
+.PHONY: help fmt fix gates fmt-check clippy test deny audit unsafe-policy hygiene no-tpm-in-agent fuzz bench docs docs-site hooks verify-gate next backlog backlog-check debs
 
 FUZZ_SECONDS ?= 60
 
@@ -54,6 +54,7 @@ hygiene:
 	bash scripts/ci/test-prototype-lock-screen.sh
 	bash scripts/ci/test-verify-quality-gate.sh
 	bash scripts/ci/test-unsafe-policy.sh
+	bash packaging/deb/test-linuxhello-pam.sh
 	bash scripts/ci/test-dco-check.sh
 
 no-tpm-in-agent:
@@ -61,6 +62,12 @@ no-tpm-in-agent:
 
 fuzz:
 	scripts/ci/fuzz.sh $(FUZZ_SECONDS)
+
+# Debian packages for the Ubuntu release this runs on, in dist/deb (docs/packages.md).
+debs:
+	rm -rf dist/deb
+	bash packaging/deb/build-debs.sh
+	bash packaging/deb/test-debs.sh dist/deb
 
 bench:
 	cargo bench -p linuxhello-agent --bench latency

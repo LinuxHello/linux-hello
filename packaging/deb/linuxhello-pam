@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# linuxhello-pam: adds Linux Hello to, or removes it from, the PAM files of sudo, the Plasma lock
+# screen and the console login. Installed as /usr/sbin/linuxhello-pam by the package
+# libpam-linuxhello, which never changes a PAM file by itself: the administrator chooses.
+#
+#   linuxhello-pam enable sudo|unlock|login ...   add the Linux Hello line (once per file)
+#   linuxhello-pam disable sudo|unlock|login ...  remove it
+#   linuxhello-pam disable --all                  remove it from every file that has it
+#   linuxhello-pam status                         show which files have it
+#
+# The contexts are the ones the Agent knows (ADR-0023): sudo is /etc/pam.d/sudo; unlock is the
+# Plasma lock screen's /etc/pam.d/kde; login is the text console's /etc/pam.d/login, which greetd's
+# PAM file includes on Ubuntu.
+#
+# The line goes directly before "@include common-auth" (pam-insert.awk), so /etc/nologin and the
+# delay after a failure still apply. Its controls let the account password work when Linux Hello
+# fails or its module cannot be loaded (#359). The first change of a file keeps the original as
+# <file>.linuxhello-orig; disable removes that copy when the file equals it again. What the lock
+# screen needs besides the line is in lock-screen-pam.sh, which the prototype installer uses too.
+set -euo pipefail
+
+SHARE=${LINUXHELLO_SHARE:-/usr/share/linuxhello/pam}
+PAMDIR=${LH_PAM_ETC:-/etc/pam.d}
+MARK="# linux-hello"
+LH_SUDO=
+# shellcheck source=scripts/prototype/lock-screen-pam.sh
+source "$SHARE/lock-screen-pam.sh"
+
+die() { echo "linuxhello-pam: $*" >&2; exit 1; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+
+file_of() {
+  case "$1" in
+    sudo) echo "$PAMDIR/sudo" ;;
+    unlock) echo "$PAMDIR/kde" ;;
+    login) echo "$PAMDIR/login" ;;
+    *) die "unknown context '$1' (sudo, unlock or login)" ;;
+  esac
+}
+
+# Puts $2 in place of the file $1 in one step, with the mode a PAM file has.
+replace() { chmod 644 "$2"; mv "$2" "$1"; }
+
+enable_context() {
+  local file tmp status=0
+  file=$(file_of "$1")
+  if [[ $1 == unlock ]]; then
+    lock_screen_prepare_kde || die "no PAM service kde: is Plasma's lock screen installed?"
+  fi
+  [[ -f $file ]] || die "$file not found: is the program that uses it installed?"
+  tmp=$(mktemp "$file.XXXXXX")
+  awk -v mark="$MARK" -f "$SHARE/pam-insert.awk" \
+    -v line="auth [success=done authinfo_unavail=ignore module_unknown=ignore default=die] pam_linuxhello.so context=$1 $MARK" \
+    "$file" > "$tmp" || status=$?
+  if [[ $status -ne 0 ]]; then
+    rm -f "$tmp"
+    [[ $status -ne 4 ]] || die "$file already loads pam_linuxhello.so from a line this command did not write; take that line out first"
+    die "$file has no auth line to put Linux Hello before"
+  fi
+  [[ -f $file.linuxhello-orig ]] || cp -p "$file" "$file.linuxhello-orig"
+  replace "$file" "$tmp"
+  echo "$file: $(grep -F "$MARK" "$file")"
+  if [[ $1 == unlock ]]; then
+    lock_screen_block_kde_services "$SHARE/kde-unavailable"
+    lock_screen_show_prompt
+  fi
+}
+
+disable_file() {
+  local file=$1 tmp
+  if [[ -f $file ]] && grep -qF "$MARK" "$file"; then
+    tmp=$(mktemp "$file.XXXXXX")
+    grep -vF "$MARK" "$file" > "$tmp" || true
+    replace "$file" "$tmp"
+    echo "$file: Linux Hello removed"
+  fi
+  if [[ -f $file.linuxhello-orig ]] && cmp -s "$file" "$file.linuxhello-orig"; then rm -f "$file.linuxhello-orig"; fi
+  if [[ $file == "$PAMDIR/kde" ]]; then lock_screen_uninstall; fi
+}
+
+[[ $# -ge 1 ]] || { usage; exit 2; }
+command=$1; shift
+case "$command" in
+  enable|disable)
+    [[ $EUID -eq 0 || -n ${LH_PAM_ETC_TEST:-} ]] || die "run as root (sudo linuxhello-pam $command ...)"
+    [[ $# -ge 1 ]] || die "name at least one context: sudo, unlock or login"
+    ;;
+esac
+case "$command" in
+  enable)
+    for context in "$@"; do file_of "$context" >/dev/null; done
+    for context in "$@"; do enable_context "$context"; done
+    ;;
+  disable)
+    if [[ $1 == --all ]]; then
+      for file in sudo kde login greetd; do disable_file "$PAMDIR/$file"; done
+    else
+      for context in "$@"; do disable_file "$(file_of "$context")"; done
+    fi
+    ;;
+  status)
+    for context in sudo unlock login; do
+      file=$(file_of "$context")
+      if [[ -f $file ]] && grep -qF "$MARK" "$file"; then state=enabled
+      elif [[ -f $file ]]; then state=disabled
+      else state="no $file"; fi
+      printf '%-7s %s\n' "$context" "$state"
+    done
+    ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

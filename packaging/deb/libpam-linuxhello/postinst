@@ -1,0 +1,12 @@
+#!/bin/sh
+# Says once, on the first install, how to turn Linux Hello on. Changes no PAM file.
+set -e
+
+if [ "$1" = configure ] && [ -z "$2" ]; then
+  if ! grep -qsF "pam_linuxhello.so" /etc/pam.d/sudo /etc/pam.d/kde /etc/pam.d/login; then
+    echo "libpam-linuxhello: no PAM file uses Linux Hello yet. Turn it on with, for example:"
+    echo "  sudo linuxhello-pam enable sudo"
+  fi
+fi
+
+exit 0
