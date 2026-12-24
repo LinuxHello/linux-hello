@@ -226,6 +226,8 @@ if [[ $passkeys == yes ]]; then
   sudo install -D -m755 "$musl/linuxhello-ctap" /usr/libexec/linuxhello/linuxhello-ctap
   sudo install -D -m755 "$plasma/linuxhello-prompt" /usr/libexec/linuxhello/linuxhello-prompt
   sudo install -D -m644 -t /usr/share/linuxhello/prompt "$root"/plasma/linuxhello-prompt/qml/*.qml
+  sudo install -D -m644 "$root/plasma/linuxhello-prompt/linuxhello-prompt.desktop" /usr/share/applications/linuxhello-prompt.desktop
+  sudo install -D -m644 "$root/plasma/linuxhello-prompt/linuxhello.svg" /usr/share/icons/hicolor/scalable/apps/linuxhello.svg
   sudo install -D -m644 -t /usr/lib/linuxhello/qml/io/github/LinuxHello/AgentLink \
     "$plasma"/qml/io/github/LinuxHello/AgentLink/{libio_github_LinuxHello_AgentLink.so,qmldir,plugin.qmltypes}
   sudo install -m644 "$sec/dbus/io.github.LinuxHello.Ctap1.conf" /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf

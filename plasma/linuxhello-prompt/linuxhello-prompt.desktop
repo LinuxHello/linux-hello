@@ -1,0 +1,9 @@
+# Gives the passkey window its name and icon in the title bar and the task bar: the desktop finds this
+# file by the program's name. Not for starting it, which only the Linux Hello Agent does (ADR-0034).
+[Desktop Entry]
+Type=Application
+Name=Linux Hello
+Comment=Confirms the use of a passkey
+Exec=/usr/libexec/linuxhello/linuxhello-prompt
+Icon=linuxhello
+NoDisplay=true

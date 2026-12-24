@@ -62,6 +62,7 @@ sudo apparmor_parser -R /etc/apparmor.d/linuxhello-prompt 2>/dev/null || true
 sudo rm -f /usr/libexec/linuxhello/linuxhello-ctap /usr/libexec/linuxhello/linuxhello-prompt \
   /etc/apparmor.d/linuxhello-ctap /etc/apparmor.d/linuxhello-prompt \
   /etc/polkit-1/rules.d/51-linuxhello-prompt.rules \
+  /usr/share/applications/linuxhello-prompt.desktop /usr/share/icons/hicolor/scalable/apps/linuxhello.svg \
   /usr/share/dbus-1/system.d/io.github.LinuxHello.Ctap1.conf \
   /usr/lib/systemd/system/linuxhello-ctap.service /usr/lib/systemd/system/linuxhello-prompt@.service
 if compgen -G '/usr/lib/udev/rules.d/7[012]-linuxhello-*.rules' >/dev/null; then
