@@ -107,7 +107,7 @@ use linuxhello_tpm_provider::client::{ClientError, TpmClient};
 use linuxhello_tpm_provider::wire::{Auth, Blobs, MadeCredential, Password, Unlock};
 use zbus::OwnedVariant;
 
-use crate::agentkey::AgentKey;
+use crate::agentkey::{AgentKey, AgentKeySlot};
 use crate::api::ApiError;
 use crate::audit::{Audit, Event};
 use crate::bus::ctap::{Answer, Cancel, Command, CtapBackend, Fields};
@@ -338,8 +338,8 @@ pub struct TpmKeys {
     records: PinRecordStore,
     /// The provider.
     client: TpmClient,
-    /// The Agent's TPM key A; without it a match gesture opens nothing.
-    agent: Option<Arc<AgentKey>>,
+    /// The place of the Agent's TPM key A; without the key a match gesture opens nothing.
+    agent: Option<Arc<AgentKeySlot>>,
 }
 
 impl TpmKeys {
@@ -355,8 +355,14 @@ impl TpmKeys {
     /// The same keys with the Agent's key `agent`, which a match gesture needs.
     #[must_use]
     pub fn with_agent_key(self, agent: Arc<AgentKey>) -> Self {
+        self.with_agent_key_slot(Arc::new(AgentKeySlot::filled(agent)))
+    }
+
+    /// The same keys with the Agent's key in `slot`, where it may come later (#753).
+    #[must_use]
+    pub fn with_agent_key_slot(self, slot: Arc<AgentKeySlot>) -> Self {
         Self {
-            agent: Some(agent),
+            agent: Some(slot),
             ..self
         }
     }
@@ -373,7 +379,7 @@ impl TpmKeys {
     /// with the Agent's current key. The same rule as `TpmVerifier::openable`.
     fn openable<'a>(&'a self, record: &'a PinRecord) -> Option<(&'a Unlock, &'a AgentKey)> {
         let unlock = record.unlock.as_ref()?;
-        let agent = self.agent.as_deref()?;
+        let agent = self.agent.as_ref()?.get()?;
         (agent.blobs.public == unlock.agent_public).then_some((&unlock.unlock, agent))
     }
 

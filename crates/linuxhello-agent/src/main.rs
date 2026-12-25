@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use linuxhello_agent::agentkey::{AgentKey, AgentKeyStore, Origin};
+use linuxhello_agent::agentkey::{AgentKeySlot, AgentKeyStore};
 use linuxhello_agent::audit::Audit;
 use linuxhello_agent::bus::ctap::Pending;
 use linuxhello_agent::bus::logind::{
@@ -175,31 +175,14 @@ const TPM_SOCKET: &str = "/run/linuxhello-tpm/tpm.sock";
 /// The file that keeps the Agent's own TPM key A (ADR-0029, decision 4), in the state directory.
 const AGENT_KEY_FILE: &str = "/var/lib/linuxhello/agent-key.toml";
 
-/// The Agent's TPM key A, from its file, or made now through the provider when there is no file
-/// or it cannot be trusted. Only then does it wait for the provider, for [`KEY_WAIT`] at most (#741).
-/// `None` when it can be neither read nor made, for example when no provider runs: PINs then work
-/// as before, with no unlock window, until the next start.
-fn agent_key() -> Option<Arc<AgentKey>> {
+/// The place of the Agent's TPM key A: read from its file now, or made through the provider when
+/// there is no file or it cannot be trusted. Making it happens on a thread of its own, because a
+/// TPM can need seconds before the provider answers and the Agent serves the bus meanwhile (#753).
+fn agent_key() -> Arc<AgentKeySlot> {
     let store = AgentKeyStore::new(AGENT_KEY_FILE, rustix::process::getuid().as_raw());
-    match store.load_or_make(|auth| {
-        wait_for_the_provider(KEY_WAIT);
-        TpmClient::new(TPM_SOCKET).make_agent_key(auth)
-    }) {
-        Ok((key, origin)) => {
-            if origin == Origin::Made {
-                eprintln!(
-                    "linuxhello-agent: made a new Agent TPM key; unlock windows made with an earlier one stay closed until the PIN is set again"
-                );
-            }
-            Some(Arc::new(key))
-        }
-        Err(error) => {
-            eprintln!(
-                "linuxhello-agent: no Agent TPM key ({error:?}); a PIN opens no unlock window until the next start"
-            );
-            None
-        }
-    }
+    let slot = Arc::new(AgentKeySlot::new(store, TPM_SOCKET));
+    Arc::clone(&slot).keep_trying();
+    slot
 }
 
 /// How long the Agent waits before it listens to logind again after the bus closed.
@@ -210,10 +193,6 @@ const LOGIND_RETRY: Duration = Duration::from_secs(5);
 /// Agent's first close could otherwise find no provider and leave a window open (seen in the test
 /// VM after every boot, `unlock-window.sh`).
 const PROVIDER_WAIT: Duration = Duration::from_secs(10);
-
-/// How long the Agent waits for the TPM provider when it has to make its own key. Shorter than
-/// [`PROVIDER_WAIT`], because nobody can reach the Agent meanwhile.
-const KEY_WAIT: Duration = Duration::from_secs(3);
 
 /// How often the Agent asks the TPM provider whether it answers, while it waits at its start.
 const PROVIDER_POLL: Duration = Duration::from_millis(200);
@@ -386,19 +365,18 @@ async fn run() -> zbus::Result<()> {
     if !lock.tpm_limit_known() {
         cap_when_the_tpm_answers(Arc::clone(&lock));
     }
-    let mut tpm = TpmVerifier::new(
+    let agent_key = agent_key();
+    let tpm = TpmVerifier::new(
         PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
         TPM_SOCKET,
     )
-    .with_audit(Arc::new(Audit::journal()));
-    let mut passkey_keys = TpmKeys::new(
+    .with_audit(Arc::new(Audit::journal()))
+    .with_agent_key_slot(Arc::clone(&agent_key));
+    let passkey_keys = TpmKeys::new(
         PinRecordStore::new(USER_POLICY_ROOT, rustix::process::getuid().as_raw()),
         TPM_SOCKET,
-    );
-    if let Some(agent) = agent_key() {
-        passkey_keys = passkey_keys.with_agent_key(Arc::clone(&agent));
-        tpm = tpm.with_agent_key(agent);
-    }
+    )
+    .with_agent_key_slot(agent_key);
     // The file of portable passkeys, which only the KeePassXC bridge opens (ADR-0035, #675), and the list
     // of what is in it (#710). On a connection of its own, like the prompt window's.
     let bridge = Arc::new(SystemdBridge::new(

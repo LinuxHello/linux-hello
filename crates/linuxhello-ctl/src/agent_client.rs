@@ -36,8 +36,9 @@ use zbus::{Connection, MatchRule, MessageStream};
 use zeroize::Zeroizing;
 
 /// How long to wait for the outcome after the last PIN was sent. A change stretches two PINs and
-/// asks the TPM, which takes well under a second; a lockout reply is as quick.
-const OUTCOME_WAIT: Duration = Duration::from_secs(20);
+/// asks the TPM, which takes about a second; a lockout reply is as quick. A first PIN makes keys in the
+/// TPM, for which the Agent waits up to 50 seconds (#753).
+const OUTCOME_WAIT: Duration = Duration::from_secs(60);
 
 /// How long to wait for the outcome of `passkey-file`. The bridge opens the file twice when it makes it,
 /// which is slow on purpose, and the Agent gives it up to 40 seconds.

@@ -5,9 +5,12 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-use linuxhello_agent::agentkey::{AgentKey, AgentKeyError, AgentKeyStore, Origin};
+use linuxhello_agent::agentkey::{
+    AgentKey, AgentKeyError, AgentKeySlot, AgentKeyStore, NoKey, Origin,
+};
 use linuxhello_tpm_provider::client::{ClientError, TpmClient};
 use linuxhello_tpm_provider::server::Server;
 use linuxhello_tpm_provider::testing::SoftTpm;
@@ -214,4 +217,85 @@ fn each_agent_key_has_its_own_random_password() {
     assert_ne!(*first.password(), *second.password());
     assert_ne!(*first.password(), [0_u8; 32]);
     assert_ne!(*second.password(), [0_u8; 32]);
+}
+
+/// Serves `soft` at `socket` on a thread, once `after` has passed, as a provider whose TPM is slow.
+fn serve_late(soft: &SoftTpm, socket: &Path, after: Duration) -> mpsc::Sender<()> {
+    let (tpm, socket) = (soft.open(), socket.to_path_buf());
+    let (stop, stopped) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        let mut server = Server::bind(&socket, me(), me(), my_gid(), tpm).unwrap();
+        while stopped.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
+            let _ = server.serve_one();
+        }
+    });
+    stop
+}
+
+#[test]
+fn the_agent_gets_its_key_from_a_provider_that_starts_late() {
+    // #753: longer than the three seconds after which the Agent once gave up until its next start.
+    let Some(soft) = SoftTpm::start() else { return };
+    let dir = private_tempdir();
+    let socket = dir.path().join("tpm.sock");
+    let _stop = serve_late(&soft, &socket, Duration::from_secs(4));
+    let store = AgentKeyStore::new(dir.path().join("agent-key.toml"), me());
+    let started = Instant::now();
+    let slot = Arc::new(AgentKeySlot::new(store, &socket));
+    Arc::clone(&slot).keep_trying();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the Agent does not wait for it"
+    );
+    assert!(slot.get().is_none());
+    while slot.get().is_none() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(slot.get().is_some(), "without a restart");
+    assert!(kept(&dir.path().join("agent-key.toml")), "and it is stored");
+}
+
+#[test]
+fn a_slot_has_the_stored_agent_key_at_once() {
+    let Some(w) = world() else { return };
+    let (key, _) = w.load_or_make();
+    // Nobody answers at this socket: the file is enough.
+    let slot = AgentKeySlot::new(w.store(), w.state.path().join("none.sock"));
+    assert_eq!(slot.get().map(|kept| (**kept).clone()), Some(key));
+}
+
+#[test]
+fn a_provider_that_does_not_answer_has_refused_nothing() {
+    let dir = private_tempdir();
+    let store = AgentKeyStore::new(dir.path().join("agent-key.toml"), me());
+    let slot = AgentKeySlot::new(store, dir.path().join("none.sock"))
+        .with_patience(Duration::from_millis(600));
+    assert_eq!(slot.get_or_make(), Err(NoKey::NotYet));
+    let started = Instant::now();
+    assert_eq!(slot.wait(), Err(NoKey::NotYet));
+    assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+#[test]
+fn a_key_that_cannot_be_stored_is_a_refusal() {
+    let Some(w) = world() else { return };
+    let dir = w.state.path().join("gone");
+    let store = AgentKeyStore::new(dir.join("agent-key.toml"), me());
+    let slot = AgentKeySlot::new(store, w._dir.path().join("tpm.sock"));
+    assert_eq!(slot.get_or_make(), Err(NoKey::Refused));
+    assert!(slot.get().is_none());
+}
+
+#[test]
+fn two_that_ask_at_once_get_the_same_agent_key() {
+    let Some(w) = world() else { return };
+    let slot = AgentKeySlot::new(w.store(), w._dir.path().join("tpm.sock"));
+    let (first, second) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| slot.get_or_make().unwrap());
+        let two = scope.spawn(|| slot.get_or_make().unwrap());
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_eq!(first, second);
+    assert_eq!(w.load_or_make().1, Origin::Kept);
 }
