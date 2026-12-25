@@ -910,6 +910,56 @@ fn a_pin_set_with_the_agent_key_makes_an_unlock_index() {
     assert_eq!(verifier.verify(1000, b"1235"), Ok(false));
 }
 
+/// A verifier whose Agent has no key yet and makes it through the provider at `socket`.
+fn without_a_key_yet(s: &Stack, socket: &std::path::Path, notes: &Notes) -> TpmVerifier {
+    use linuxhello_agent::agentkey::{AgentKeySlot, AgentKeyStore};
+    let file = s.records.parent().unwrap().join("agent-key.toml");
+    let slot = AgentKeySlot::new(AgentKeyStore::new(file, me()), socket)
+        .with_patience(Duration::from_millis(100));
+    TpmVerifier::new(PinRecordStore::new(&s.records, me()), &s.socket)
+        .with_params(Params::MINIMUM)
+        .with_agent_key_slot(Arc::new(slot))
+        .with_audit(Arc::new(linuxhello_agent::audit::Audit::new(Box::new(
+            notes.clone(),
+        ))))
+}
+
+#[test]
+fn a_pin_set_before_the_agent_has_its_key_waits_for_the_key() {
+    let Some(s) = stack() else { return };
+    let notes = Notes::default();
+    let verifier = without_a_key_yet(&s, &s.socket, &notes);
+    verifier.enrol(1000, b"1234").unwrap();
+    assert!(notes.reasons().is_empty(), "no PIN-only enrolment");
+    let agent = agent_key(&s, "agent-key.toml");
+    assert_eq!(
+        record_1000(&s)
+            .unlock
+            .expect("an unlock index")
+            .agent_public,
+        agent.blobs.public
+    );
+    close(&s, &agent);
+    assert_eq!(verifier.verify_and_open(1000, b"1234", true), Ok(true));
+    assert!(match_opens(&s, &agent), "the same verifier uses it");
+}
+
+#[test]
+fn a_pin_is_not_set_before_the_provider_answers() {
+    // #753: on a slow TPM such a PIN had no window, and only starting over repaired it. The PIN's own
+    // provider answers here, so that only the missing key can refuse it.
+    let Some(s) = stack() else { return };
+    let notes = Notes::default();
+    let none = s.records.parent().unwrap().join("none.sock");
+    let verifier = without_a_key_yet(&s, &none, &notes);
+    assert!(matches!(
+        verifier.enrol(1000, b"1234"),
+        Err(EnrolError::Tpm(_))
+    ));
+    assert!(!verifier.available(1000), "no record was written");
+    assert!(notes.reasons().is_empty());
+}
+
 #[test]
 fn a_right_pin_at_the_lock_screen_opens_the_window() {
     let Some(s) = stack() else { return };

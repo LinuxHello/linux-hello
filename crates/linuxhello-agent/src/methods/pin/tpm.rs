@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 
 use super::enrol::PinEnrolment;
 use super::{KeyProbe, PinVerifier, VerifyError};
-use crate::agentkey::AgentKey;
+use crate::agentkey::{AgentKey, AgentKeySlot, NoKey};
 use crate::audit::{Audit, Event, WindowNote};
 use crate::passkey::portable::Renewal;
 use crate::pinkdf::{stretch, KdfError, Params, SALT_BYTES};
@@ -72,8 +72,9 @@ pub struct TpmVerifier {
     client: TpmClient,
     /// The cost a new PIN is stretched with.
     params: Params,
-    /// The Agent's TPM key A; without it a new PIN gets no unlock index and no window is opened.
-    agent: Option<Arc<AgentKey>>,
+    /// The place of the Agent's TPM key A; without one a new PIN gets no unlock index and no window is
+    /// opened.
+    agent: Option<Arc<AgentKeySlot>>,
     /// Where a window left closed is recorded.
     audit: Option<Arc<Audit>>,
     /// What renews the list of portable passkeys after a PIN entry; without it there is no list.
@@ -98,10 +99,23 @@ impl TpmVerifier {
     /// and a right PIN at the login or lock screen opens the window of a record made with it.
     #[must_use]
     pub fn with_agent_key(self, agent: Arc<AgentKey>) -> Self {
+        self.with_agent_key_slot(Arc::new(AgentKeySlot::filled(agent)))
+    }
+
+    /// The same verifier with the Agent's key in `slot`, where it may come later. A PIN is then set
+    /// only when the key is there or the TPM refuses to make one, never because the provider was slow
+    /// to start (#753).
+    #[must_use]
+    pub fn with_agent_key_slot(self, slot: Arc<AgentKeySlot>) -> Self {
         Self {
-            agent: Some(agent),
+            agent: Some(slot),
             ..self
         }
+    }
+
+    /// The Agent's key when it is there now.
+    fn agent_now(&self) -> Option<&Arc<AgentKey>> {
+        self.agent.as_ref()?.get()
     }
 
     /// The same verifier recording to `audit` each window it leaves closed ([`WindowNote`]).
@@ -135,7 +149,7 @@ impl TpmVerifier {
     /// Agent can close; `None` without an index or without that key.
     fn ours<'a>(&self, record: &'a PinRecord) -> Option<&'a Unlock> {
         let unlock = record.unlock.as_ref()?;
-        let agent = self.agent.as_ref()?;
+        let agent = self.agent_now()?;
         (agent.blobs.public == unlock.agent_public).then_some(&unlock.unlock)
     }
 
@@ -143,7 +157,7 @@ impl TpmVerifier {
     /// Agent's current key. An index of an earlier key is recorded and left closed.
     fn openable<'a>(&self, uid: u32, record: &'a PinRecord) -> Option<&'a Unlock> {
         let unlock = record.unlock.as_ref()?;
-        match &self.agent {
+        match self.agent_now() {
             Some(agent) if agent.blobs.public == unlock.agent_public => Some(&unlock.unlock),
             _ => {
                 self.note(uid, WindowNote::EarlierAgentKey);
@@ -171,10 +185,17 @@ impl TpmVerifier {
         }
         let salt = random_salt().ok_or(EnrolError::Record)?;
         let auth = authorisation(pin, &salt, &self.params, uid).map_err(EnrolError::BadPin)?;
+        // A provider that does not answer yet is no reason for a PIN without a window: such a PIN
+        // could only be repaired by starting over (`a_pin_is_not_set_before_the_provider_answers`).
+        let agent = match self.agent.as_ref().map(|slot| slot.wait()) {
+            Some(Ok(agent)) => Some(agent),
+            Some(Err(NoKey::NotYet)) => return Err(EnrolError::Tpm(ClientError::Failed)),
+            Some(Err(NoKey::Refused)) | None => None,
+        };
         // With A the root key gets the match branch and the user an unlock index, whose window the
         // PIN opens at once (`a_pin_set_with_the_agent_key_makes_an_unlock_index`). A failure there is
         // the enrolment's failure: no PIN-only key is made in its place.
-        let (blobs, unlock) = match &self.agent {
+        let (blobs, unlock) = match &agent {
             Some(agent) => {
                 let (blobs, unlock) = self
                     .client
@@ -601,7 +622,7 @@ impl Closer for TpmVerifier {
         let Ok(Some(record)) = self.records.load(uid) else {
             return Err(CloseFault);
         };
-        let (Some(unlock), Some(agent)) = (self.ours(&record).cloned(), self.agent.as_ref()) else {
+        let (Some(unlock), Some(agent)) = (self.ours(&record).cloned(), self.agent_now()) else {
             return Err(CloseFault);
         };
         self.client

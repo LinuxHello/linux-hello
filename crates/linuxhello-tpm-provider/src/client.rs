@@ -23,6 +23,20 @@ use crate::wire::{
 /// busy chip a few.
 const CALL_LIMIT: Duration = Duration::from_secs(15);
 
+/// How long a call that sets a PIN may take. The TPM makes an RSA key for it, which took 5 seconds on
+/// one hardware TPM and takes longer when the TPM is unlucky with its prime numbers. Giving up while
+/// the provider still works would leave an unlock index in the TPM that no record names (#753). It
+/// stays below the 45 seconds after which the provider counts as stuck.
+const MAKE_LIMIT: Duration = Duration::from_secs(40);
+
+/// How long the call `request` may take.
+fn limit_of(request: &Request) -> Duration {
+    match request {
+        Request::Enrol { .. } | Request::EnrolWithUnlock { .. } => MAKE_LIMIT,
+        _ => CALL_LIMIT,
+    }
+}
+
 /// Why a call did not give an answer about the PIN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientError {
@@ -571,7 +585,7 @@ impl TpmClient {
         let body = encode_request(request).ok_or(ClientError::Failed)?;
         let mut stream = UnixStream::connect(&self.path).map_err(|_| ClientError::Failed)?;
         stream
-            .set_read_timeout(Some(CALL_LIMIT))
+            .set_read_timeout(Some(limit_of(request)))
             .and_then(|()| stream.set_write_timeout(Some(CALL_LIMIT)))
             .map_err(|_| ClientError::Failed)?;
         write_frame(&mut stream, &body).map_err(|_| ClientError::Failed)?;
