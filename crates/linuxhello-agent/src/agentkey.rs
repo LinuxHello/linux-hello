@@ -335,7 +335,7 @@ impl AgentKeySlot {
     }
 
     /// Makes the key on a thread of its own when it is not there: asks until the provider answers,
-    /// however long that takes, and gives up only after [`MOST_REFUSALS`]
+    /// however long that takes, and gives up only when the TPM refuses it five times
     /// (`the_agent_gets_its_key_from_a_provider_that_starts_late`).
     pub fn keep_trying(self: Arc<Self>) {
         if self.get().is_some() {
