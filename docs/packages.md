@@ -46,7 +46,7 @@ Build on the Ubuntu release you install on. The second line leaves out the login
 That is all. The setup wizard opens at your next login and leads you through the PIN, a finger and your face; you can also open **Set up Linux Hello** from the application menu at once. From then on:
 
 - `sudo` and the Plasma lock screen ask for your PIN. Both also take your finger, and the lock screen your face. **Your account password still works: press Enter at the PIN.**
-- The field on the lock screen still says "Password", because KDE's lock screen before Plasma 6.8 shows no other text. Type your PIN there. To use your finger, touch the reader and press Enter. For your account password, press Enter in the empty field, once more three seconds later if you have a finger enrolled, and then type it.
+- The field on the lock screen still says "Password", because KDE's lock screen before Plasma 6.8 shows no other text. Type your PIN there. To use your finger, touch the reader and press Enter; if the screen woke more than a minute ago, press Enter first and then touch it. For your account password, press Enter in the empty field, once more three seconds later if you have a finger enrolled, and then type it.
 - In a terminal that you open from Plasma's menu, `sudo` takes no finger while you are also signed in over the network (SSH), because Linux Hello cannot tell which of the two started it. The PIN works.
 - Passkeys work in your browser: [Try a passkey](prototype.md#try-a-passkey).
 - On Ubuntu 26.04 there is a page in System Settings under *System*, *Linux Hello*.

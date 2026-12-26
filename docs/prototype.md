@@ -211,6 +211,7 @@ The question names the methods that run. While it waits for your PIN, the finger
 - **A finger or a face that matches** signs you in once you press Enter.
 - **A finger or a face that does not match** ends only that method. The question comes back without it, and the other methods, the PIN among them, still work. The attempt fails only when every method has failed.
 - **An empty Enter** with only the PIN left gives you the password. While the reader or the camera is still working, it waits 3 seconds for them and then asks again; a second empty Enter gives you the password.
+- **A question that stays open for more than a minute**, as on a lock screen that woke long ago, still takes your PIN. The reader has stopped by then: press Enter first, and touch it within 3 seconds.
 - **A wrong PIN** ends the attempt at once with "Wrong PIN.", also when the reader or the camera is still working. `sudo` and the lock screen then ask again. You are not given the password in its place.
 
 | Where | How | The question you should see |

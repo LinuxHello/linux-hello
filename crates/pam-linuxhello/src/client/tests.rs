@@ -23,6 +23,8 @@ struct Script {
     asked_status: Vec<String>,
     /// When the signals are used up the connection fails, instead of "nothing before the deadline".
     then_fail: bool,
+    /// What the Agent sent while each question was open, up to and including the `None` that ends it.
+    meanwhile: VecDeque<Option<Signal>>,
 }
 
 impl Agent for Script {
@@ -47,6 +49,10 @@ impl Agent for Script {
             None if self.then_fail => Err(Fault),
             next => Ok(next.flatten()),
         }
+    }
+
+    fn waiting(&mut self, _prompt: &str) -> Result<Option<Signal>, Fault> {
+        Ok(self.meanwhile.pop_front().flatten())
     }
 
     fn conditions(
@@ -1087,6 +1093,263 @@ fn an_enter_pressed_before_the_second_question_does_not_answer_it() {
         assert_eq!(got, code, "{last:?}");
         assert_eq!(person.asked.len(), 3, "{last:?}");
     }
+}
+
+/// Runs attempts with the reader and the PIN where the person gives `answers`, the Agent sent
+/// `meanwhile` while the questions were open, and `signals` when the module listened.
+fn at_a_screen_that_woke_long_ago(
+    answers: &[&'static str],
+    meanwhile: Vec<Option<Signal>>,
+    signals: Vec<Option<Signal>>,
+) -> (Code, Person, Socket, Script) {
+    let mut agent = Script {
+        signals: signals.into(),
+        meanwhile: meanwhile.into(),
+        ..Script::default()
+    };
+    let mut socket = Socket {
+        accept: true,
+        ..Socket::default()
+    };
+    let mut person = Person {
+        answers: answers.iter().map(|a| Some(*a)).collect(),
+        ..Person::default()
+    };
+    let code = go(&mut agent, &mut socket, &mut person);
+    (code, person, socket, agent)
+}
+
+/// The prompts that `agent` was told to `member`, in order.
+fn prompts_of(agent: &Script, member: &str) -> Vec<String> {
+    agent
+        .calls
+        .iter()
+        .filter_map(|call| call.strip_prefix(member)?.strip_prefix('('))
+        .map(|rest| rest.trim_end_matches(')').split(',').next().unwrap().into())
+        .collect()
+}
+
+const BOTH: &[&str] = &["fingerprint", "pin"];
+
+#[test]
+fn a_pin_typed_after_the_attempt_ended_is_used_in_a_new_one() {
+    // #758: KDE starts the sign-in when the screen wakes, and the Agent gives up after a minute.
+    for ended in [result("failure", "timeout", 0), Some(Signal::Closed)] {
+        let (code, person, socket, agent) = at_a_screen_that_woke_long_ago(
+            &["2468"],
+            vec![ended.clone()],
+            vec![active(BOTH), active(BOTH), result("success", "", 0)],
+        );
+        assert_eq!(code, Code::Success, "{ended:?}");
+        assert_eq!(person.asked.len(), 1, "the person types it once");
+        assert_eq!(socket.sent, [b"2468".to_vec()]);
+        let opened = prompts_of(&agent, "OpenPrompt");
+        assert_eq!(opened.len(), 2);
+        assert_ne!(opened[0], opened[1]);
+        assert_eq!(prompts_of(&agent, "ExpectPin"), [opened[1].clone()]);
+        assert_eq!(prompts_of(&agent, "ClosePrompt"), opened, "both are closed");
+    }
+}
+
+#[test]
+fn an_empty_answer_after_the_attempt_ended_starts_the_sensor_again() {
+    let (code, person, socket, agent) = at_a_screen_that_woke_long_ago(
+        &[""],
+        vec![result("failure", "timeout", 0)],
+        vec![active(BOTH), active(BOTH), result("success", "", 0)],
+    );
+    assert_eq!(code, Code::Success);
+    assert_eq!(person.asked.len(), 1);
+    assert!(socket.sent.is_empty());
+    assert_eq!(prompts_of(&agent, "OpenPrompt").len(), 2);
+    // Without a match it asks again, and a PIN works there.
+    let (code, person, socket, _) = at_a_screen_that_woke_long_ago(
+        &["", "2468"],
+        vec![result("failure", "timeout", 0)],
+        vec![active(BOTH), active(BOTH), None, result("success", "", 0)],
+    );
+    assert_eq!(code, Code::Success);
+    assert_eq!(person.asked.len(), 2);
+    assert_eq!(socket.sent, [b"2468".to_vec()]);
+}
+
+#[test]
+fn two_empty_answers_give_the_password_across_attempts() {
+    // The second one comes in time, or after the new attempt has ended too: never a third attempt.
+    for second in [None, result("failure", "timeout", 0)] {
+        let (code, person, socket, agent) = at_a_screen_that_woke_long_ago(
+            &["", "", "2468"],
+            vec![result("failure", "timeout", 0), second],
+            vec![active(BOTH), active(BOTH), None, None],
+        );
+        assert_eq!(code, Code::Unavailable);
+        assert_eq!(person.asked.len(), 2);
+        assert!(socket.sent.is_empty());
+        assert_eq!(prompts_of(&agent, "OpenPrompt").len(), 2);
+    }
+}
+
+#[test]
+fn a_pin_is_never_sent_to_two_attempts() {
+    // The attempt times out after the PIN was sent: nobody can tell what became of it.
+    let (code, _, socket, agent) = at_a_screen_that_woke_long_ago(
+        &["2468"],
+        vec![None],
+        vec![active(BOTH), result("failure", "timeout", 0), active(BOTH)],
+    );
+    assert_eq!(code, Code::Unavailable);
+    assert_eq!(socket.sent.len(), 1);
+    assert_eq!(prompts_of(&agent, "OpenPrompt").len(), 1);
+}
+
+#[test]
+fn a_result_other_than_a_timeout_opens_no_new_attempt() {
+    for (said, code) in [
+        (result("success", "", 0), Code::Success),
+        (result("locked-out", "", 61), Code::Denied),
+        (result("cancelled", "", 0), Code::Unavailable),
+        (Some(Signal::AgentLeft), Code::Unavailable),
+    ] {
+        for answer in ["2468", ""] {
+            // The reader stopped first: what it left running asks nothing again.
+            let (got, person, socket, agent) = at_a_screen_that_woke_long_ago(
+                &[answer],
+                vec![active(&["pin"]), said.clone()],
+                vec![active(BOTH), active(BOTH)],
+            );
+            assert_eq!(got, code, "{said:?} {answer:?}");
+            assert_eq!(person.asked.len(), 1, "{said:?} {answer:?}");
+            assert!(socket.sent.is_empty(), "{said:?}: the PIN is not sent");
+            assert_eq!(prompts_of(&agent, "OpenPrompt").len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_wrong_pin_in_the_new_attempt_never_gives_the_password() {
+    for end in [pin_ended("failed", 0), active(&["fingerprint"])] {
+        let (code, person, _, _) = at_a_screen_that_woke_long_ago(
+            &["1111"],
+            vec![result("failure", "timeout", 0)],
+            vec![active(BOTH), active(BOTH), end.clone(), None],
+        );
+        assert_eq!(code, Code::Denied, "{end:?}");
+        assert_eq!(
+            person.shown.last().map(String::as_str),
+            Some("error: Wrong PIN.")
+        );
+    }
+}
+
+#[test]
+fn a_pin_that_the_new_attempt_does_not_offer_is_not_sent() {
+    let (code, person, socket, _) = at_a_screen_that_woke_long_ago(
+        &["2468"],
+        vec![result("failure", "timeout", 0)],
+        vec![
+            active(BOTH),
+            active(&["fingerprint"]),
+            result("success", "", 0),
+        ],
+    );
+    assert_eq!(code, Code::Success);
+    assert_eq!(person.shown, ["info: Touch the fingerprint sensor."]);
+    assert!(socket.sent.is_empty());
+}
+
+#[test]
+fn a_new_attempt_that_cannot_open_gives_the_password() {
+    // The Agent ends the new attempt at once, as it does when no method can run.
+    let (code, _, socket, agent) = at_a_screen_that_woke_long_ago(
+        &["2468"],
+        vec![result("failure", "timeout", 0)],
+        vec![active(BOTH), result("failure", "", 0)],
+    );
+    assert_eq!(code, Code::Unavailable);
+    assert!(socket.sent.is_empty());
+    assert_eq!(prompts_of(&agent, "ClosePrompt").len(), 2);
+}
+
+#[test]
+fn signals_of_the_old_prompt_do_not_reach_the_new_attempt() {
+    // End to end on a fake bus: the first attempt times out while the question is open, and its
+    // signals come once more, late, in the middle of the new attempt.
+    let (dir, path, listener) = listen();
+    let server = fake_agent(listener, |peer| {
+        let word = |s: &str| Value::Str(s.to_string());
+        let ended = |id: &str, how: &str, why: &str| {
+            let body = vec![word(id), word(how), word(why), Value::U32(0)];
+            signal("Result", ":1.5", body)
+        };
+        let open = |peer: &mut Peer| {
+            let mut id = String::new();
+            for _ in 0..4 {
+                let call = peer.read();
+                if let Some(Value::Str(prompt)) = call.body.first() {
+                    id.clone_from(prompt);
+                }
+                let status = call.member.as_deref() == Some("GetPromptStatus");
+                let body = if status {
+                    vec![Value::Triples(vec![])]
+                } else {
+                    vec![]
+                };
+                peer.reply(&call, body);
+            }
+            id
+        };
+        let methods = |id: &str| {
+            let list = Value::Strs(vec!["fingerprint".into(), "pin".into()]);
+            signal("ActiveMethods", ":1.5", vec![word(id), list])
+        };
+        let first = open(peer);
+        assert_eq!(first, "PROMPT");
+        peer.send(&methods(&first));
+        peer.send(&ended(&first, "failure", "timeout"));
+        let close = peer.read();
+        assert_eq!(close.member.as_deref(), Some("ClosePrompt"));
+        peer.reply(&close, vec![]);
+        let second = open(peer);
+        assert_ne!(second, first);
+        peer.send(&ended(&first, "success", ""));
+        peer.send(&methods(&second));
+        peer.send(&signal("Closed", ":1.5", vec![word(&first)]));
+        peer.send(&ended(&second, "failure", "not-recognised"));
+        let close = peer.read();
+        assert_eq!(close.body, vec![word(&second)]);
+        peer.reply(&close, vec![]);
+    });
+    let mut agent = BusAgent::connect(&path, &FAST).unwrap();
+    // An answer that takes longer than the Agent needs to send its two signals.
+    struct Slow(Person);
+    impl Conversation for Slow {
+        fn secret(&mut self, question: &str) -> Option<Zeroizing<String>> {
+            thread::sleep(Duration::from_millis(100));
+            self.0.secret(question)
+        }
+        fn info(&mut self, text: &str) {
+            self.0.info(text);
+        }
+        fn error(&mut self, text: &str) {
+            self.0.error(text);
+        }
+    }
+    let mut person = Slow(Person {
+        answers: [Some("")].into(),
+        ..Person::default()
+    });
+    let code = run(
+        &mut agent,
+        &mut SocketPin(&dir.path().join("pin")),
+        &mut person,
+        "PROMPT",
+        1000,
+        "unlock",
+        &FAST,
+        Instant::now(),
+    );
+    assert_eq!(code, Code::Denied, "{:?}", person.0.shown);
+    server.join().unwrap();
 }
 
 #[test]
