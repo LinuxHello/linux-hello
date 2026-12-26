@@ -77,6 +77,9 @@ pub struct Limits {
     pub sensor: Duration,
     /// For a match that is already on its way after a second empty answer.
     pub settle: Duration,
+    /// An empty answer that comes sooner than this after the second question was pressed before the
+    /// question was there: nobody reads and answers that fast.
+    pub reaction: Duration,
     /// For the whole authentication, whatever the person does.
     pub total: Duration,
 }
@@ -89,6 +92,7 @@ impl Limits {
         wait: Duration::from_secs(30),
         sensor: Duration::from_secs(3),
         settle: Duration::from_secs(1),
+        reaction: Duration::from_millis(200),
         total: Duration::from_secs(120),
     };
 }
@@ -676,7 +680,15 @@ fn steps(
             if empty != 1 || pin_sent || !methods.iter().any(|m| m == "pin") {
                 return Ok(Code::Unavailable);
             }
-            match ask_pin(agent, pins, conversation, prompt, &methods, limits, end)? {
+            let asked_at = Instant::now();
+            let mut asked = ask_pin(agent, pins, conversation, prompt, &methods, limits, end)?;
+            // KDE's lock screen keeps an Enter that is pressed while no question is open and gives it to
+            // the next one. Somebody who typed the PIN during the wait would land at the password
+            // (`an_enter_pressed_before_the_second_question_does_not_answer_it`).
+            if matches!(asked, Asked::Empty) && asked_at.elapsed() < limits.reaction {
+                asked = ask_pin(agent, pins, conversation, prompt, &methods, limits, end)?;
+            }
+            match asked {
                 Asked::Sent => {
                     pin_sent = true;
                     until = soon(limits.wait);

@@ -113,6 +113,7 @@ const FAST: Limits = Limits {
     wait: Duration::from_millis(300),
     sensor: Duration::from_millis(100),
     settle: Duration::from_millis(50),
+    reaction: Duration::ZERO,
     total: Duration::from_secs(2),
 };
 
@@ -1048,6 +1049,47 @@ fn a_finger_that_matched_before_the_second_empty_enter_signs_in() {
 }
 
 #[test]
+fn an_enter_pressed_before_the_second_question_does_not_answer_it() {
+    // KDE hands an Enter pressed during the wait to the next question at once, as this person does.
+    // With no time to react in, the first empty answer to the second question is passed over, and
+    // only that one: the third question takes any answer.
+    let limits = Limits {
+        reaction: Duration::from_secs(5),
+        ..FAST
+    };
+    for (last, code) in [("2468", Code::Success), ("", Code::Unavailable)] {
+        let mut agent = Script {
+            signals: [active(&["fingerprint", "pin"]), None]
+                .into_iter()
+                .chain((!last.is_empty()).then(|| result("success", "", 0)))
+                .collect(),
+            ..Script::default()
+        };
+        let mut socket = Socket {
+            accept: true,
+            ..Socket::default()
+        };
+        let mut person = Person {
+            answers: [Some(""), Some(""), Some(last)].into(),
+            ..Person::default()
+        };
+        let now = Instant::now();
+        let got = run(
+            &mut agent,
+            &mut socket,
+            &mut person,
+            "p1",
+            1000,
+            "unlock",
+            &limits,
+            now,
+        );
+        assert_eq!(got, code, "{last:?}");
+        assert_eq!(person.asked.len(), 3, "{last:?}");
+    }
+}
+
+#[test]
 fn another_signal_does_not_lengthen_the_wait_for_the_sensor() {
     // How the PIN ended is of no use when none was sent; the sensor's time still runs out.
     let (code, person, _, _) =
@@ -1305,6 +1347,7 @@ const PATIENT: Limits = Limits {
     wait: Duration::from_secs(10),
     sensor: Duration::from_secs(3),
     settle: Duration::from_secs(1),
+    reaction: Duration::from_millis(200),
     total: Duration::from_secs(20),
 };
 
