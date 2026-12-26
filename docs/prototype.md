@@ -210,8 +210,8 @@ The question names the methods that run. While it waits for your PIN, the finger
 
 - **A finger or a face that matches** signs you in once you press Enter.
 - **A finger or a face that does not match** ends only that method. The question comes back without it, and the other methods, the PIN among them, still work. The attempt fails only when every method has failed.
-- **An empty Enter** with only the PIN left gives you the password. While the reader or the camera is still working, it waits for them; when they end without a match, or after 30 seconds, you get the password.
-- **A wrong PIN** ends the PIN for this attempt. If the reader is still working, the module says "Touch the fingerprint sensor." (or "Touch the fingerprint sensor or look at the camera." when the camera is working too) and waits for it. Without a match the attempt fails, and you are not given the password in its place.
+- **An empty Enter** with only the PIN left gives you the password. While the reader or the camera is still working, it waits 3 seconds for them and then asks again; a second empty Enter gives you the password.
+- **A wrong PIN** ends the attempt at once with "Wrong PIN.", also when the reader or the camera is still working. `sudo` and the lock screen then ask again. You are not given the password in its place.
 
 | Where | How | The question you should see |
 | :-- | :-- | :-- |

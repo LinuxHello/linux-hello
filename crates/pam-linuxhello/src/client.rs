@@ -71,8 +71,12 @@ pub struct Limits {
     pub connect: Duration,
     /// For each method call, and for the Agent's first report of the methods.
     pub call: Duration,
-    /// For the answer after the PIN was sent or an empty answer was given.
+    /// For the answer after the PIN was sent, or when a sensor or camera is all that runs.
     pub wait: Duration,
+    /// For a sensor or camera after an empty answer, before the PIN is asked for again.
+    pub sensor: Duration,
+    /// For a match that is already on its way after a second empty answer.
+    pub settle: Duration,
     /// For the whole authentication, whatever the person does.
     pub total: Duration,
 }
@@ -83,6 +87,8 @@ impl Limits {
         connect: Duration::from_millis(250),
         call: Duration::from_secs(2),
         wait: Duration::from_secs(30),
+        sensor: Duration::from_secs(3),
+        settle: Duration::from_secs(1),
         total: Duration::from_secs(120),
     };
 }
@@ -127,6 +133,9 @@ impl From<BusError> for Fault {
 pub enum Signal {
     /// The methods running now (`ActiveMethods`).
     Active(Vec<String>),
+    /// How the PIN ended (`MethodEnded`): outcome, seconds until another try. It never signs a person
+    /// in; only [`Signal::Result`] does (ADR-0014, second amendment of 2026-11-22).
+    PinEnded(String, u32),
     /// The outcome (`Result`): result, reason, seconds until another try.
     Result(String, String, u32),
     /// The prompt was closed (`Closed`).
@@ -283,6 +292,10 @@ fn read_signal(member: Option<&str>, body: &[Value], prompt: &str) -> Option<Sig
         {
             Some(Signal::Result(result.clone(), reason.clone(), *secs))
         }
+        (
+            "MethodEnded",
+            [Value::Str(id), Value::Str(method), Value::Str(outcome), Value::Str(_reason), Value::U32(secs)],
+        ) if id == prompt && method == "pin" => Some(Signal::PinEnded(outcome.clone(), *secs)),
         ("Closed", [Value::Str(id)]) if id == prompt => Some(Signal::Closed),
         _ => None,
     }
@@ -573,7 +586,51 @@ fn announcement(methods: &[String]) -> &'static str {
     }
 }
 
+/// What came of a question for the PIN.
+enum Asked {
+    /// The PIN was sent to the Agent.
+    Sent,
+    /// The person pressed Enter on an empty line.
+    Empty,
+    /// The attempt is over, with this code.
+    Over(Code),
+}
+
+/// Asks for the PIN while `methods` run and sends it to the Agent.
+fn ask_pin(
+    agent: &mut dyn Agent,
+    pins: &mut dyn PinPost,
+    conversation: &mut dyn Conversation,
+    prompt: &str,
+    methods: &[String],
+    limits: &Limits,
+    end: Instant,
+) -> Result<Asked, Fault> {
+    let Some(pin) = conversation.secret(question(methods)) else {
+        return Ok(Asked::Over(Code::Unavailable));
+    };
+    if pin.is_empty() {
+        return Ok(Asked::Empty);
+    }
+    if Instant::now() + limits.wait > end {
+        // Too little of the total is left to read the answer: a PIN sent now would be used up and
+        // counted, and the module would then answer "unavailable" and the password prompt would
+        // follow (R-16, #358).
+        return Ok(Asked::Over(Code::Unavailable));
+    }
+    agent.call("ExpectPin", &[Arg::Str(prompt)])?;
+    if !pins.send(pin.as_bytes())? {
+        return Ok(Asked::Over(Code::Unavailable));
+    }
+    Ok(Asked::Sent)
+}
+
 /// The steps between opening and closing the prompt.
+///
+/// An empty answer means "I use the sensor". The module then looks at the sensor for `limits.sensor`
+/// and asks again, because a lock screen shows its field all the time and throws away what is typed
+/// while no question is open; a second empty answer gives the password. A wrong PIN ends the attempt
+/// at once for the same reason (ADR-0023, amendment of 2026-12-26; #755).
 fn steps(
     agent: &mut dyn Agent,
     pins: &mut dyn PinPost,
@@ -590,6 +647,11 @@ fn steps(
     let mut until = soon(limits.call);
     let mut answered: Option<Vec<String>> = None;
     let mut pin_sent = false;
+    // The Agent said that the PIN was right. Another factor may still be missing, so this ends
+    // nothing; it only says that `pin` leaving the running methods is no refusal.
+    let mut pin_matched = false;
+    // How often the person pressed Enter on an empty line for the methods in `answered`.
+    let mut empty = 0;
     // The PIN was sent and the Agent then dropped it from the running methods: it was wrong. From
     // then on nothing may end in the password, not even a reader that never answers
     // (`a_wrong_pin_then_a_silent_reader_never_falls_through_to_the_password`, P-32).
@@ -607,11 +669,26 @@ fn steps(
             Err(fault) => return Err(fault),
         };
         let Some(signal) = heard else {
-            return Ok(if pin_refused {
-                refused(conversation)
-            } else {
-                Code::Unavailable
-            });
+            if pin_refused {
+                return Ok(refused(conversation));
+            }
+            let methods = answered.clone().unwrap_or_default();
+            if empty != 1 || pin_sent || !methods.iter().any(|m| m == "pin") {
+                return Ok(Code::Unavailable);
+            }
+            match ask_pin(agent, pins, conversation, prompt, &methods, limits, end)? {
+                Asked::Sent => {
+                    pin_sent = true;
+                    until = soon(limits.wait);
+                }
+                // A match may have come while the question was open, or be on its way.
+                Asked::Empty => {
+                    empty = 2;
+                    until = soon(limits.settle);
+                }
+                Asked::Over(code) => return Ok(code),
+            }
+            continue;
         };
         match signal {
             // A result before any method ran means none could (no PIN set, no finger enrolled, an
@@ -628,6 +705,12 @@ fn steps(
             Signal::Result(result, reason, seconds) => {
                 return Ok(outcome(&result, &reason, seconds, pin_sent, conversation))
             }
+            Signal::PinEnded(how, _) if pin_sent && how == "matched" => pin_matched = true,
+            Signal::PinEnded(how, seconds) if pin_sent && how == "locked-out" => {
+                return Ok(outcome("locked-out", "", seconds, true, conversation))
+            }
+            Signal::PinEnded(..) if pin_sent => return Ok(refused(conversation)),
+            Signal::PinEnded(..) => {}
             Signal::Closed | Signal::AgentLeft if pin_refused => return Ok(refused(conversation)),
             Signal::Closed => return Ok(Code::Unavailable),
             // ADR-0023: when the Agent is not there the module answers unavailable, so that the
@@ -637,7 +720,7 @@ fn steps(
                 return Ok(Code::Unavailable);
             }
             Signal::Active(methods) => {
-                if pin_sent && !methods.iter().any(|m| m == "pin") {
+                if pin_sent && !pin_matched && !methods.iter().any(|m| m == "pin") {
                     pin_refused = true;
                 }
                 if methods.is_empty() || answered.as_ref() == Some(&methods) {
@@ -651,26 +734,16 @@ fn steps(
                     // throw that PIN away; one PIN per attempt (ADR-0023, amendment of 2026-11-21)
                     // (`a_method_that_ends_while_the_pin_is_checked_does_not_ask_again`, #441).
                 } else if methods.iter().any(|m| m == "pin") {
-                    let Some(pin) = conversation.secret(question(&methods)) else {
-                        return Ok(Code::Unavailable);
-                    };
-                    if pin.is_empty() {
-                        if !other {
-                            // Only the PIN can be used and the person gave none: they want the
-                            // password.
-                            return Ok(Code::Unavailable);
+                    match ask_pin(agent, pins, conversation, prompt, &methods, limits, end)? {
+                        Asked::Sent => pin_sent = true,
+                        // Only the PIN can be used and the person gave none: they want the password.
+                        Asked::Empty if !other => return Ok(Code::Unavailable),
+                        Asked::Empty => {
+                            empty = 1;
+                            until = soon(limits.sensor);
+                            continue;
                         }
-                    } else if Instant::now() + limits.wait > end {
-                        // Too little of the total is left to read the answer: a PIN sent now would
-                        // be used up and counted, and the module would then answer "unavailable"
-                        // and the password prompt would follow (R-16, #358).
-                        return Ok(Code::Unavailable);
-                    } else {
-                        agent.call("ExpectPin", &[Arg::Str(prompt)])?;
-                        if !pins.send(pin.as_bytes())? {
-                            return Ok(Code::Unavailable);
-                        }
-                        pin_sent = true;
+                        Asked::Over(code) => return Ok(code),
                     }
                 } else if other {
                     conversation.info(announcement(&methods));

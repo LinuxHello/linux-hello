@@ -111,6 +111,8 @@ const FAST: Limits = Limits {
     connect: Duration::from_millis(200),
     call: Duration::from_millis(200),
     wait: Duration::from_millis(300),
+    sensor: Duration::from_millis(100),
+    settle: Duration::from_millis(50),
     total: Duration::from_secs(2),
 };
 
@@ -990,10 +992,128 @@ fn a_hostile_signal_cannot_switch_linux_hello_off() {
     server.join().unwrap();
 }
 
+/// The Agent's `MethodEnded` for the PIN.
+fn pin_ended(outcome: &str, seconds: u32) -> Option<Signal> {
+    Some(Signal::PinEnded(outcome.into(), seconds))
+}
+
+/// Runs an attempt with the reader and the PIN where the person gives `answers` and the Agent, after
+/// it named the methods, sends `signals`. Returns the script too: what is left in it was never read.
+fn at_the_lock_screen(
+    answers: &[&'static str],
+    signals: Vec<Option<Signal>>,
+) -> (Code, Person, Socket, Script) {
+    let mut agent = Script {
+        signals: std::iter::once(active(&["fingerprint", "pin"]))
+            .chain(signals)
+            .collect(),
+        ..Script::default()
+    };
+    let mut socket = Socket {
+        accept: true,
+        ..Socket::default()
+    };
+    let mut person = Person {
+        answers: answers.iter().map(|a| Some(*a)).collect(),
+        ..Person::default()
+    };
+    let code = go(&mut agent, &mut socket, &mut person);
+    (code, person, socket, agent)
+}
+
 #[test]
-fn a_wrong_pin_then_a_finger_that_matches_still_signs_in() {
-    let (code, _) = wrong_pin_with_the_reader_running(result("success", "", 0));
+fn an_empty_answer_asks_again_when_the_sensor_stays_silent() {
+    // #755: the module waited 30 seconds and what the person typed meanwhile was lost.
+    let (code, person, socket, _) =
+        at_the_lock_screen(&["", "2468"], vec![None, result("success", "", 0)]);
     assert_eq!(code, Code::Success);
+    assert_eq!(person.asked.len(), 2);
+    assert_eq!(person.asked[0], person.asked[1]);
+    assert_eq!(socket.sent, [b"2468".to_vec()]);
+}
+
+#[test]
+fn a_second_empty_answer_gives_the_password() {
+    let (code, person, socket, _) = at_the_lock_screen(&["", ""], vec![None, None]);
+    assert_eq!(code, Code::Unavailable);
+    assert_eq!(person.asked.len(), 2);
+    assert!(socket.sent.is_empty() && person.shown.is_empty());
+}
+
+#[test]
+fn a_finger_that_matched_before_the_second_empty_enter_signs_in() {
+    let (code, person, _, _) = at_the_lock_screen(&["", ""], vec![None, result("success", "", 0)]);
+    assert_eq!(code, Code::Success);
+    assert_eq!(person.asked.len(), 2);
+}
+
+#[test]
+fn another_signal_does_not_lengthen_the_wait_for_the_sensor() {
+    // How the PIN ended is of no use when none was sent; the sensor's time still runs out.
+    let (code, person, _, _) =
+        at_the_lock_screen(&["", ""], vec![pin_ended("failed", 0), None, None]);
+    assert_eq!(code, Code::Unavailable);
+    assert_eq!(person.asked.len(), 2);
+}
+
+#[test]
+fn a_wrong_pin_ends_the_attempt_at_once() {
+    // An outcome this module does not know is no match either.
+    for outcome in ["failed", "unavailable", "something-new"] {
+        let (code, person, _, agent) = at_the_lock_screen(
+            &["1111"],
+            vec![
+                pin_ended(outcome, 0),
+                active(&["fingerprint"]),
+                result("success", "", 0),
+            ],
+        );
+        assert_eq!(code, Code::Denied, "{outcome}");
+        assert_eq!(person.shown, ["error: Wrong PIN."]);
+        assert_eq!(agent.signals.len(), 2, "no further signal is read");
+    }
+    let (code, person, _, _) = at_the_lock_screen(&["1111"], vec![pin_ended("locked-out", 61)]);
+    assert_eq!(code, Code::Denied);
+    assert_eq!(
+        person.shown,
+        ["error: Too many wrong PINs. Linux Hello is locked for 2 more minutes."]
+    );
+}
+
+#[test]
+fn a_right_pin_with_a_second_factor_left_is_not_a_wrong_pin() {
+    let (code, person, _, _) = at_the_lock_screen(
+        &["2468"],
+        vec![
+            pin_ended("matched", 0),
+            active(&["fingerprint"]),
+            result("success", "", 0),
+        ],
+    );
+    assert_eq!(code, Code::Success);
+    assert_eq!(person.shown, ["info: Touch the fingerprint sensor."]);
+    // Only `Result` signs in: a match that is followed by nothing does not.
+    let (code, _, _, _) = at_the_lock_screen(&["2468"], vec![pin_ended("matched", 0), None]);
+    assert_eq!(code, Code::Unavailable);
+}
+
+#[test]
+fn how_the_pin_ended_is_read_only_for_this_prompt_and_in_its_shape() {
+    let word = |s: &str| Value::Str(s.into());
+    let body = |prompt: &str, method: &str| {
+        vec![
+            word(prompt),
+            word(method),
+            word("failed"),
+            word("not-recognised"),
+            Value::U32(0),
+        ]
+    };
+    let read = |body: &[Value]| read_signal(Some("MethodEnded"), body, "p1");
+    assert_eq!(read(&body("p1", "pin")), pin_ended("failed", 0));
+    assert_eq!(read(&body("p2", "pin")), None, "another prompt");
+    assert_eq!(read(&body("p1", "fingerprint")), None, "another method");
+    assert_eq!(read(&body("p1", "pin")[..4]), None, "another shape");
 }
 
 #[test]
@@ -1183,6 +1303,8 @@ const PATIENT: Limits = Limits {
     connect: Duration::from_millis(200),
     call: Duration::from_millis(200),
     wait: Duration::from_secs(10),
+    sensor: Duration::from_secs(3),
+    settle: Duration::from_secs(1),
     total: Duration::from_secs(20),
 };
 
