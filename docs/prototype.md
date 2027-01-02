@@ -92,7 +92,7 @@ The option also installs three udev rules (udev decides who may open a device fi
    sudo true
    ```
 
-   Type the PIN. Then try a wrong PIN, an empty answer, and, if you have a fingerprint enrolled with fprintd (`fprintd-enroll`), the sensor.
+   Type the PIN. Then try a wrong PIN, an empty answer, and, if you have a fingerprint enrolled with fprintd (`sudo fprintd-enroll "$USER"`), the sensor.
 
 3. See what Eggkeep says about your account:
 
@@ -144,11 +144,11 @@ The first line installs the compilers and the development files of the TSS2 libr
 
 ```sh
 sudo apt install fprintd
-fprintd-enroll
+sudo fprintd-enroll "$USER"
 fprintd-verify
 ```
 
-`fprintd-enroll` asks you to touch the reader several times; `fprintd-verify` must then say `verify-match`. If it does not, Eggkeep cannot do better: the reader or its driver is the problem.
+`fprintd-enroll` needs `sudo` once Eggkeep is installed: Eggkeep refuses it to everybody but an administrator, because otherwise somebody who knows your account password, but not your PIN, could add their own finger to your account. In daily use you add a finger in System Settings, *Eggkeep*, which asks for your PIN. `fprintd-enroll` asks you to touch the reader several times; `fprintd-verify` must then say `verify-match`. If it does not, Eggkeep cannot do better: the reader or its driver is the problem.
 
 Ubuntu's package `libpam-fprintd` may also add fprintd's own PAM module to every sign-in. Turn it off, so that what you see is Eggkeep and not fprintd asking a second time: run `sudo pam-auth-update` and clear "Fingerprint authentication".
 

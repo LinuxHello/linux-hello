@@ -146,7 +146,7 @@ Rectangle {
         leftPadding: 18 * screen.u
         rightPadding: leftPadding
         implicitHeight: 44 * screen.u
-        contentItem: Text { text: quiet.text; font: quiet.font; color: screen.colours.text; verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignHCenter }
+        contentItem: Text { text: quiet.text; textFormat: Text.PlainText; font: quiet.font; color: screen.colours.text; verticalAlignment: Text.AlignVCenter; horizontalAlignment: Text.AlignHCenter }
         background: Rectangle {
             radius: 6 * screen.u
             color: quiet.down ? "#3a465a" : quiet.hovered ? "#2c3647" : screen.colours.panel
@@ -437,6 +437,7 @@ Rectangle {
                 Text {
                     anchors.centerIn: parent
                     text: G.initial(screen.people.length ? screen.people[screen.person].name : "")
+                    textFormat: Text.PlainText
                     color: screen.colours.text; font.pixelSize: 40 * screen.u; font.bold: true
                     visible: !photo.there
                 }
@@ -486,6 +487,8 @@ Rectangle {
             // With several people the chosen button above says it.
             visible: screen.people.length <= 1
             text: screen.people.length ? screen.people[screen.person].name : "No account to sign in to"
+            // A person chooses their own full name, and everybody sees it: never markup (P-107).
+            textFormat: Text.PlainText
             color: screen.colours.text; font.pixelSize: 26 * screen.u; font.bold: true
             width: parent.width
             elide: Text.ElideRight
@@ -519,11 +522,13 @@ Rectangle {
                     }
                     Text {
                         text: way.modelData.title
+                        textFormat: Text.PlainText
                         color: way.off ? screen.colours.off : screen.colours.text; font.pixelSize: 18 * screen.u; font.bold: !way.off
                         anchors.horizontalCenter: parent.horizontalCenter
                     }
                     Text {
                         text: way.modelData.detail
+                        textFormat: Text.PlainText
                         color: way.modelData.tone === "failed" ? screen.colours.failed : way.off ? screen.colours.off : screen.colours.quiet
                         font.pixelSize: 16 * screen.u
                         width: parent.width
@@ -557,6 +562,7 @@ Rectangle {
             Accessible.name: text
             visible: text !== "" && G.asking(screen.view)
             text: G.prompt(screen.view)
+            textFormat: Text.PlainText
             color: screen.colours.text; font.pixelSize: 18 * screen.u
             width: parent.width
             wrapMode: Text.WordWrap
@@ -636,6 +642,7 @@ Rectangle {
                 id: layoutName
                 objectName: "layoutName"
                 text: G.layoutName(layout.names)
+                textFormat: Text.PlainText
                 color: screen.colours.text
                 font.pixelSize: 16 * screen.u
                 width: Math.min(implicitWidth, layout.room)
@@ -645,6 +652,7 @@ Rectangle {
                 id: layoutKeys
                 objectName: "layoutKeys"
                 text: G.layoutKeys(screen.keyboard ? screen.keyboard.options : "")
+                textFormat: Text.PlainText
                 visible: text !== ""
                 color: screen.colours.quiet
                 font.pixelSize: 16 * screen.u
@@ -705,7 +713,7 @@ Rectangle {
         anchors.bottom: parent.bottom
         anchors.margins: 24 * screen.u
         leftPadding: 16 * screen.u
-        contentItem: Text { text: desktopMenu.displayText; font: desktopMenu.font; color: screen.colours.text; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight }
+        contentItem: Text { text: desktopMenu.displayText; textFormat: Text.PlainText; font: desktopMenu.font; color: screen.colours.text; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight }
         background: Rectangle {
             radius: 6 * screen.u
             color: screen.colours.panel

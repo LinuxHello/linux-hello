@@ -51,6 +51,7 @@ Rectangle {
         id: line
         objectName: "text"
         text: card.text
+        textFormat: Text.PlainText
         color: "#fcfcfc"
         font.pixelSize: card.size
         wrapMode: Text.WordWrap

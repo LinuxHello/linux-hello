@@ -342,10 +342,11 @@ fn the_rules_for_ubuntu_24_04_allow_what_the_strict_rules_allow_to_the_account_a
     let script = format!(
         r#"
         const load = (name) => {{
-          let rule;
-          const polkit = {{ Result: {{ YES: "yes" }}, addRule: (f) => {{ rule = f; }} }};
+          const rules = [];
+          const polkit = {{ Result: {{ YES: "yes", NO: "no" }}, addRule: (f) => {{ rules.push(f); }} }};
           eval(require("fs").readFileSync({dir:?} + "/" + name, "utf8"));
-          return (action, subject) => rule(action, subject) ?? "none";
+          // The first rule with an answer decides, as in polkit.
+          return (action, subject) => rules.map((r) => r(action, subject)).find((a) => a) ?? "none";
         }};
         const agent = {{ user: "eggkeep", system_unit: "eggkeep-agent.service", no_new_privileges: true }};
         // What polkit 124 says, seen in the test VM: the unit is null, no_new_privileges is missing.
@@ -384,7 +385,8 @@ fn the_rules_for_ubuntu_24_04_allow_what_the_strict_rules_allow_to_the_account_a
                                    {{ ...on2404, system_unit: "eggkeep-ctap.service" }},
                                    newer, {{ ...newer, no_new_privileges: false }},
                                    {{ ...newer, system_unit: "eggkeep-ctap.service" }}]) {{
-              if (wide(action, subject) !== "none") fail(what + ": allowed to " + JSON.stringify(subject));
+              const refused = name.startsWith("50-") && action.id.endsWith("device.enroll") ? "no" : "none";
+              if (wide(action, subject) !== refused) fail(what + ": allowed to " + JSON.stringify(subject));
             }}
           }}
           if (allowed === 0) fail(name + ": the strict rule allowed nothing, so nothing was compared");

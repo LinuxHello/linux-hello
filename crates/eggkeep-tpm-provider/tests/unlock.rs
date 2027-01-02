@@ -463,3 +463,51 @@ fn a_bound_root_key_keeps_its_pin_history() {
         .unwrap();
     assert_eq!(again.1, macs, "the kept history key gives the same hash");
 }
+
+/// The handles of the owner's range at which an index is defined.
+fn indices(soft: &SoftTpm) -> Vec<u32> {
+    use tss_esapi::constants::CapabilityType;
+    use tss_esapi::structures::CapabilityData;
+    let (data, _) = owner(soft)
+        .execute_without_session(|c| c.get_capability(CapabilityType::Handles, FIRST, 64))
+        .unwrap();
+    let CapabilityData::Handles(handles) = data else {
+        panic!("another kind of data")
+    };
+    handles.into_inner().into_iter().map(u32::from).collect()
+}
+
+/// P-44: after this the TPM holds nothing of the user's unlock record, and asking twice is no fault.
+#[test]
+fn a_forgotten_unlock_index_is_gone_from_the_tpm() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (_, mine) = made(&mut tpm);
+    let (_, other) = made(&mut tpm);
+    assert_eq!(indices(&soft), [mine.index, other.index]);
+    assert_eq!(tpm.forget_unlock(&mine), Ok(()));
+    assert_eq!(indices(&soft), [other.index]);
+    assert_eq!(tpm.window(&other), Ok(Some(1)), "the other user's stays");
+    assert_eq!(tpm.forget_unlock(&mine), Ok(()), "gone already");
+}
+
+/// P-44: a record names an index by its number only, and another program, or another user's PIN, may
+/// have that number by now.
+#[test]
+fn an_index_that_is_not_the_users_unlock_index_is_never_removed() {
+    let Some(soft) = SoftTpm::start() else { return };
+    let mut tpm = soft.open();
+    let (_, mine) = made(&mut tpm);
+    let (_, other) = made(&mut tpm);
+    let mut wrong = mine.clone();
+    wrong.index = other.index;
+    assert!(tpm.forget_unlock(&wrong).is_err(), "another user's index");
+    // Outside the owner's range nothing is even looked at.
+    for index in [0x0100_0000, FIRST - 1, 0x01C0_0000, 0x8100_0001] {
+        wrong.index = index;
+        assert!(tpm.forget_unlock(&wrong).is_err(), "{index:#x}");
+    }
+    replace_with_open_index(&soft, mine.index);
+    assert!(tpm.forget_unlock(&mine).is_err(), "another program's index");
+    assert_eq!(indices(&soft), [mine.index, other.index]);
+}
