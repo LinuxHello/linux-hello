@@ -1369,6 +1369,79 @@ fn a_reset_deletes_the_sealed_password() {
     s.verifier.forget(1000).unwrap();
 }
 
+/// Whether the TPM still holds the unlock index of `record`.
+fn index_is_there(s: &Stack, record: &eggkeep_agent::pinrecord::PinRecord) -> bool {
+    let unlock = record.unlock.as_ref().unwrap().unlock.clone();
+    TpmClient::new(&s.socket)
+        .pin_typed_since_start(unlock)
+        .is_ok()
+}
+
+/// P-44: see `docs/security/properties.md`.
+#[test]
+fn reset_removes_the_unlock_record_from_the_tpm() {
+    let Some(s) = stack() else { return };
+    let verifier = with_agent(&s, &agent_key(&s, "agent-key.toml"), &Notes::default());
+    verifier.enrol(1000, b"1234").unwrap();
+    let before = record_1000(&s);
+    assert!(index_is_there(&s, &before));
+    verifier.forget(1000).unwrap();
+    assert!(!index_is_there(&s, &before));
+    assert!(!s.store().path(1000).exists());
+}
+
+/// P-44: otherwise a user who repeats the two fills the TPM, and nobody on the computer can set a PIN.
+#[test]
+fn repeated_reset_and_enrolment_leaves_one_index_per_user() {
+    let Some(s) = stack() else { return };
+    let verifier = with_agent(&s, &agent_key(&s, "agent-key.toml"), &Notes::default());
+    let index = || record_1000(&s).unlock.unwrap().unlock.index;
+    verifier.enrol(1000, b"1234").unwrap();
+    let first = index();
+    for _ in 0..3 {
+        verifier.forget(1000).unwrap();
+        verifier.enrol(1000, b"1234").unwrap();
+        assert_eq!(index(), first, "the lowest free number is free again");
+    }
+}
+
+/// P-44: a reset is the way out of a forgotten PIN, so a TPM that does not answer does not stop it. The
+/// index then stays.
+#[test]
+fn a_reset_succeeds_when_the_tpm_does_not_answer() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    with_agent(&s, &agent, &Notes::default())
+        .enrol(1000, b"1234")
+        .unwrap();
+    let before = record_1000(&s);
+    let nowhere = s.records.with_file_name("nobody.sock");
+    let cut_off = TpmVerifier::new(s.store(), nowhere).with_agent_key(agent);
+    cut_off.forget(1000).unwrap();
+    assert!(!s.store().path(1000).exists());
+    assert!(index_is_there(&s, &before));
+}
+
+/// P-44: the record is the only place that names the index.
+#[test]
+fn an_enrolment_whose_record_cannot_be_saved_leaves_no_index() {
+    let Some(s) = stack() else { return };
+    let agent = agent_key(&s, "agent-key.toml");
+    let verifier = with_agent(&s, &agent, &Notes::default());
+    verifier.enrol(1001, b"1234").unwrap();
+    let other = s.store().load(1001).unwrap().unwrap();
+    // The folder of the user cannot be made where a file has its name.
+    std::fs::write(s.records.join("1000"), b"in the way").unwrap();
+    assert_eq!(verifier.enrol(1000, b"1234"), Err(EnrolError::Record));
+    std::fs::remove_file(s.records.join("1000")).unwrap();
+    verifier.enrol(1000, b"1234").unwrap();
+    assert_eq!(
+        record_1000(&s).unlock.unwrap().unlock.index,
+        other.unlock.unwrap().unlock.index + 1,
+        "the number of the failed enrolment is free again"
+    );
+}
+
 #[test]
 fn the_file_of_the_sealed_password_does_not_hold_the_password() {
     let Some(s) = stack() else { return };

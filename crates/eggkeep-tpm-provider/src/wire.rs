@@ -306,6 +306,13 @@ pub enum Request {
         /// The unlock index.
         unlock: Unlock,
     },
+    /// Remove U from the TPM, when its user starts over or its record could not be kept. [`STATUS_OK`]
+    /// also when it is not there; an index that is not the one described stays, and the answer is
+    /// [`STATUS_FAILED`]. Needs no PIN and counts nothing.
+    ForgetUnlock {
+        /// The unlock index.
+        unlock: Unlock,
+    },
     /// Change the PIN of a user enrolled with an unlock index: the password of the root key and of
     /// K, from `old` to `new`. The answer is [`encode_enrolled`]'s, with the new root key and the
     /// `Unlock` holding K's new blob.
@@ -517,6 +524,8 @@ const OP_OPEN_WINDOW_BY_MATCH: u8 = 24;
 const OP_PIN_TYPED_SINCE_START: u8 = 25;
 /// The operation byte of [`Request::IsSoftware`].
 const OP_IS_SOFTWARE: u8 = 26;
+/// The operation byte of [`Request::ForgetUnlock`].
+const OP_FORGET_UNLOCK: u8 = 27;
 /// The operation byte of [`Request::SealPassword`].
 const OP_SEAL_PASSWORD: u8 = 20;
 /// The operation byte of [`Request::UnsealPassword`].
@@ -832,9 +841,9 @@ fn request_length(request: &Request) -> usize {
                 + field(&agent.private)
                 + field(&[0; AUTH_BYTES])
         }
-        Request::WindowIsOpen { unlock } | Request::PinTypedSinceStart { unlock } => {
-            unlock_length(unlock)
-        }
+        Request::WindowIsOpen { unlock }
+        | Request::PinTypedSinceStart { unlock }
+        | Request::ForgetUnlock { unlock } => unlock_length(unlock),
     }
 }
 
@@ -985,6 +994,10 @@ pub fn encode_request(request: &Request) -> Option<Zeroizing<Vec<u8>>> {
         }
         Request::PinTypedSinceStart { unlock } => {
             body.push(OP_PIN_TYPED_SINCE_START);
+            put_unlock(&mut body, unlock)?;
+        }
+        Request::ForgetUnlock { unlock } => {
+            body.push(OP_FORGET_UNLOCK);
             put_unlock(&mut body, unlock)?;
         }
         Request::WindowIsOpen { unlock } => {
@@ -1190,6 +1203,9 @@ pub fn decode_request(body: &[u8]) -> Option<Request> {
             agent_auth: reader.auth()?,
         },
         OP_PIN_TYPED_SINCE_START => Request::PinTypedSinceStart {
+            unlock: reader.unlock()?,
+        },
+        OP_FORGET_UNLOCK => Request::ForgetUnlock {
             unlock: reader.unlock()?,
         },
         OP_WINDOW_IS_OPEN => Request::WindowIsOpen {

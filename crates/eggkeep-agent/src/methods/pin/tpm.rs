@@ -228,21 +228,29 @@ impl TpmVerifier {
                 (self.client.enrol(auth).map_err(EnrolError::Tpm)?, None)
             }
         };
-        let changed_at = now_unix();
-        self.records
-            .save(
-                uid,
-                &PinRecord {
-                    params: self.params,
-                    salt,
-                    blobs,
-                    changed_at,
-                    history: Vec::new(),
-                    keyed: None,
-                    unlock,
-                },
-            )
-            .map_err(|_| EnrolError::Record)
+        let record = PinRecord {
+            params: self.params,
+            salt,
+            blobs,
+            changed_at: now_unix(),
+            history: Vec::new(),
+            keyed: None,
+            unlock,
+        };
+        self.records.save(uid, &record).map_err(|_| {
+            // Nothing names the index now (`an_enrolment_whose_record_cannot_be_saved_leaves_no_index`).
+            self.forget_index(uid, record.unlock);
+            EnrolError::Record
+        })
+    }
+
+    /// Has the TPM remove the unlock index in `unlock`, whose record is gone. A failure is logged and
+    /// nothing more: the index then takes up a place in the TPM and opens nothing by itself.
+    fn forget_index(&self, uid: u32, unlock: Option<UnlockRecord>) {
+        let Some(unlock) = unlock else { return };
+        if self.client.forget_unlock(unlock.unlock).is_err() {
+            eprintln!("eggkeep-agent: the TPM kept the unlock record of user {uid}, which nothing uses any more");
+        }
     }
 
     /// Changes the PIN of `uid` from `old` to `new` in place: the TPM changes the key's
@@ -673,8 +681,12 @@ impl PinEnrolment for TpmVerifier {
     }
 
     /// The sealed password of the passkey file goes first: when that fails, the PIN stays and a second
-    /// reset starts from the same place (`a_reset_deletes_the_sealed_password`).
+    /// reset starts from the same place (`a_reset_deletes_the_sealed_password`). The unlock index in the
+    /// TPM goes last, when no record needs it any more, and a TPM that does not do it stops no reset,
+    /// which is the way out of a forgotten PIN (`reset_removes_the_unlock_record_from_the_tpm`,
+    /// `a_reset_succeeds_when_the_tpm_does_not_answer`). A record that cannot be trusted names no index.
     fn forget(&self, uid: u32) -> Result<(), EnrolError> {
+        let index = self.records.load(uid).ok().flatten().and_then(|r| r.unlock);
         let sealed = || self.records.delete_sealed(uid);
         match &self.portable {
             // With its list, so that a renewal that was under way does not write it again.
@@ -682,7 +694,9 @@ impl PinEnrolment for TpmVerifier {
             None => sealed(),
         }
         .and_then(|()| self.records.delete(uid))
-        .map_err(|_| EnrolError::Record)
+        .map_err(|_| EnrolError::Record)?;
+        self.forget_index(uid, index);
+        Ok(())
     }
 
     fn seal_file_password(

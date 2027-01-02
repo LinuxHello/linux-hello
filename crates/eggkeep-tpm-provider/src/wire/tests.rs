@@ -280,6 +280,9 @@ fn a_request_holding_an_auth_value_is_built_without_growing_its_buffer() {
         Request::PinTypedSinceStart {
             unlock: unlock(true),
         },
+        Request::ForgetUnlock {
+            unlock: unlock(true),
+        },
         seal(None),
         seal(Some(unlock(true))),
         unseal(None),
@@ -495,6 +498,12 @@ fn the_unlock_requests_survive_the_wire() {
             unlock: unlock(with_match),
         }) {
             Request::PinTypedSinceStart { unlock: u } => assert!(u == unlock(with_match)),
+            _ => panic!("another request"),
+        }
+        match roundtrip(&Request::ForgetUnlock {
+            unlock: unlock(with_match),
+        }) {
+            Request::ForgetUnlock { unlock: u } => assert!(u == unlock(with_match)),
             _ => panic!("another request"),
         }
         match roundtrip(&Request::WindowIsOpen {

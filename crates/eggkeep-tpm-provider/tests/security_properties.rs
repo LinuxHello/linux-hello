@@ -95,7 +95,7 @@ enum Parts {
 }
 
 /// How many operations [`operation`] tells apart.
-const OPERATIONS: usize = 24;
+const OPERATIONS: usize = 25;
 
 /// The number of the operation `request` asks for, and what it may return. There is no wildcard, so
 /// a new operation does not compile until someone says here what it returns; raise [`OPERATIONS`]
@@ -126,6 +126,7 @@ fn operation(request: &Request) -> (usize, Parts) {
         Request::OpenWindowByMatch { .. } => (21, Parts::Status),
         Request::PinTypedSinceStart { .. } => (22, Parts::Status),
         Request::IsSoftware => (23, Parts::Status),
+        Request::ForgetUnlock { .. } => (24, Parts::Status),
     }
 }
 
@@ -397,10 +398,11 @@ fn no_interface_returns_private_key_material() {
 
     done(Request::ChangePin {
         root,
-        unlock,
+        unlock: unlock.clone(),
         old: auth(PIN),
         new: auth(new_pin),
     });
+    done(Request::ForgetUnlock { unlock });
     assert_eq!(asked, [true; OPERATIONS], "every operation was asked");
 }
 

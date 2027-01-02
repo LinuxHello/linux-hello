@@ -145,6 +145,33 @@ impl Tpm {
         outcome
     }
 
+    /// Removes the unlock index of `unlock` from the TPM, when its user starts over or its record could
+    /// not be kept: nothing else ever removes it, and the TPM has room for a few only
+    /// (`a_forgotten_unlock_index_is_gone_from_the_tpm`). An index that is not there is `Ok`. Needs no
+    /// PIN, as a reset has none; the keys that the index guards are not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::Failed`] for a handle outside the range the provider takes them from, and for an
+    /// index that is not the one `unlock` describes, which then stays
+    /// (`an_index_that_is_not_the_users_unlock_index_is_never_removed`); [`TpmError`] when the TPM
+    /// refuses.
+    pub fn forget_unlock(&mut self, unlock: &Unlock) -> Result<(), TpmError> {
+        if !(FIRST_INDEX..=LAST_INDEX).contains(&unlock.index) {
+            return Err(TpmError::Failed(
+                "the unlock index is outside the range of this provider".to_string(),
+            ));
+        }
+        if !self.index_is_there(unlock.index)? {
+            return Ok(());
+        }
+        let index = self.open_index(unlock.index)?;
+        let checked = self.check_index(index, unlock);
+        self.close_index(index);
+        checked?;
+        self.remove_index(unlock.index)
+    }
+
     /// The value of the unlock index of `unlock`: `None` while it has not been written since the
     /// last reboot, `Some(1)` once the PIN wrote it. Reading needs no PIN and counts nothing.
     ///
@@ -1003,6 +1030,24 @@ impl Tpm {
         }
     }
 
+    /// Whether an index is defined at `index`.
+    fn index_is_there(&mut self, index: u32) -> Result<bool, TpmError> {
+        let (data, _) = self
+            .context
+            .execute_without_session(|c| c.get_capability(CapabilityType::Handles, index, 1))
+            .map_err(classify)?;
+        let CapabilityData::Handles(handles) = data else {
+            return Err(TpmError::Failed(
+                "the TPM answered with another kind of data".to_string(),
+            ));
+        };
+        // The TPM gives the first handle from `index` on, which may be a later one.
+        Ok(handles
+            .into_inner()
+            .into_iter()
+            .any(|handle| u32::from(handle) == index))
+    }
+
     /// An ESYS handle for the index at `index`, read from the TPM. [`Tpm::close_index`] gives it
     /// back.
     pub(super) fn open_index(&mut self, index: u32) -> Result<NvIndexHandle, TpmError> {
@@ -1022,16 +1067,22 @@ impl Tpm {
     /// Removes the index at `index`, after a failed [`Tpm::make_unlock`]. An error is ignored: the
     /// make has failed already, and says so.
     fn undefine(&mut self, index: u32) {
-        if let Ok(handle) = self.open_index(index) {
-            let removed = self
-                .context
-                .execute_with_session(Some(AuthSession::Password), |c| {
-                    c.nv_undefine_space(Provision::Owner, handle)
-                });
-            if removed.is_err() {
-                self.close_index(handle);
-            }
+        let _ = self.remove_index(index);
+    }
+
+    /// Removes the index at `index`, whatever it is: the caller has made it or checked it. The owner's
+    /// password is assumed empty, as when it is defined.
+    fn remove_index(&mut self, index: u32) -> Result<(), TpmError> {
+        let handle = self.open_index(index)?;
+        let removed = self
+            .context
+            .execute_with_session(Some(AuthSession::Password), |c| {
+                c.nv_undefine_space(Provision::Owner, handle)
+            });
+        if removed.is_err() {
+            self.close_index(handle);
         }
+        removed.map_err(classify)
     }
 
     /// A policy session of `kind` (`Trial` to compute a digest, `Policy` to use one), unsalted:
