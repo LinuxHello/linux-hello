@@ -239,17 +239,18 @@ impl TpmVerifier {
         };
         self.records.save(uid, &record).map_err(|_| {
             // Nothing names the index now (`an_enrolment_whose_record_cannot_be_saved_leaves_no_index`).
-            self.forget_index(uid, record.unlock);
+            self.forget_index(record.unlock);
             EnrolError::Record
         })
     }
 
     /// Has the TPM remove the unlock index in `unlock`, whose record is gone. A failure is logged and
-    /// nothing more: the index then takes up a place in the TPM and opens nothing by itself.
-    fn forget_index(&self, uid: u32, unlock: Option<UnlockRecord>) {
+    /// nothing more: the index then takes up a place in the TPM and opens nothing by itself. The line does
+    /// not say whose it was; the audit entry of the reset does.
+    fn forget_index(&self, unlock: Option<UnlockRecord>) {
         let Some(unlock) = unlock else { return };
         if self.client.forget_unlock(unlock.unlock).is_err() {
-            eprintln!("eggkeep-agent: the TPM kept the unlock record of user {uid}, which nothing uses any more");
+            eprintln!("eggkeep-agent: the TPM kept the unlock record of a deleted PIN, which nothing uses any more");
         }
     }
 
@@ -695,7 +696,7 @@ impl PinEnrolment for TpmVerifier {
         }
         .and_then(|()| self.records.delete(uid))
         .map_err(|_| EnrolError::Record)?;
-        self.forget_index(uid, index);
+        self.forget_index(index);
         Ok(())
     }
 
