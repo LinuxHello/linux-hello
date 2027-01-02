@@ -83,6 +83,8 @@ You can also install Howdy's package yourself, before or after Eggkeep, with `su
 
 Eggkeep does the rest. It chooses the infrared camera, unless Howdy's settings already name one, and switches on its own face service. If Howdy has no face-recognition data yet, it runs Howdy's own script for them, which downloads them from the [dlib project](https://github.com/davisking/dlib-models); without a network connection, run `sudo eggkeep-face enable` later. It also takes Howdy's own entry out of the sign-in files: with it, Howdy would sign you in by itself everywhere, also where Eggkeep's rules do not allow the face, such as `sudo`. Removing Eggkeep puts that entry back.
 
+**When that entry cannot be taken out.** This happens when somebody changed the sign-in files in `/etc/pam.d` by hand. Howdy would then go on signing people in by itself, so Eggkeep keeps its own face sign-in off, and the command names the file. Take the line with `howdy` out of that file, then run `sudo eggkeep-face enable`. An update of Howdy adds its entry again, and Eggkeep takes it out again, also when you have switched the face off. To sign in with Howdy alone, without Eggkeep's rules, remove Eggkeep.
+
 **A camera that comes later.** When you connect an infrared camera after installing Howdy, run `sudo eggkeep-face enable` once, so that Howdy gets to know it. Until then the settings page says that the face needs a camera.
 
 `eggkeep-face status` shows what is there and what is missing. `sudo eggkeep-face disable` switches the face off, and it stays off until `enable`.

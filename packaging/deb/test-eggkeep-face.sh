@@ -30,7 +30,7 @@ cat > "$dir/bin/pam-auth-update" <<'SH'
 #!/bin/sh
 f="$EK_FACE_ROOT/etc/pam.d/common-auth"
 [ ! -e "$EK_FACE_ROOT/edited-by-hand" ] || exit 0
-sed -i /pam_howdy/d "$f"
+sed -i '/pam_howdy/d; /howdy\/pam\.py/d' "$f"
 [ "$1" = --disable ] || sed -i '1i auth [success=2 default=ignore] /lib/security/howdy/pam_howdy.so' "$f"
 SH
 # The state of a package is in the file dpkg/<package>; without one dpkg does not know the package.
@@ -172,9 +172,46 @@ check "without a network it says so, does not fail and does not call the face re
 rm "$EK_FACE_ROOT/offline"; "$cmd" enable > "$dir/out" 2>&1
 check "the next enable fetches them" 'grep -q "is ready" "$dir/out"'
 
+# While Howdy signs people in by itself, Eggkeep does not call the face ready (P-108, review finding D-5).
 reset; howdy; : > "$EK_FACE_ROOT/edited-by-hand"
+"$cmd" enable > "$dir/out" 2>&1; code=$?
+check "while_howdy_signs_in_by_itself_the_face_service_stays_off" '[ $code -ne 0 ] && ! on && ! grep -q "is ready" "$dir/out"'
+check "a sign-in file edited by hand is named, with what to do, and not changed" 'grep -q pam_howdy "$auth" && grep -q "etc/pam.d/common-auth" "$dir/out" && grep -q "sudo eggkeep-face enable" "$dir/out"'
+"$cmd" auto > "$dir/out" 2>&1; code=$?
+check "auto says so as well, and fails" '[ $code -ne 0 ] && ! on && grep -q "etc/pam.d/common-auth" "$dir/out"'
+sed -i /pam_howdy/d "$auth"; "$cmd" auto > "$dir/out" 2>&1
+check "once the line is gone, auto switches the face on" on
+sed -i '1i auth [success=2 default=ignore] /lib/security/howdy/pam_howdy.so' "$auth"; "$cmd" auto > "$dir/out" 2>&1
+check "a line that comes back and cannot be removed switches the face off" '! on && [ -s "$dir/out" ]'
+rm "$EK_FACE_ROOT/edited-by-hand"; "$cmd" auto > "$dir/out" 2>&1
+check "the face comes back by itself once the line can be removed" 'on && ! grep -q pam_howdy "$auth"'
+
+reset; howdy; sed -i /pam_howdy/d "$auth"; echo 'auth sufficient pam_howdy.so' > "$EK_FACE_ROOT/etc/pam.d/sudo"
+"$cmd" enable > "$dir/out" 2>&1; code=$?
+check "a line for Howdy in another sign-in file counts too, and the file is named" '[ $code -ne 0 ] && ! on && grep -q "etc/pam.d/sudo" "$dir/out"'
+"$cmd" restore > /dev/null
+check "restore does not add Howdy to the shared file when only another file had it" '! grep -q pam_howdy "$auth"'
+sed -i 's/^/# /' "$EK_FACE_ROOT/etc/pam.d/sudo"; echo 'auth sufficient pam_howdy.so' > "$EK_FACE_ROOT/etc/pam.d/sudo.pam-old"
+echo 'auth sufficient pam_howdy.so' > "$auth.before-howdy"
+"$cmd" enable > /dev/null 2>&1
+check "a comment and saved copies, which nothing reads, do not count" on
+
+reset; howdy; for n in $(seq 400); do echo 'auth sufficient pam_howdy.so' > "$EK_FACE_ROOT/etc/pam.d/service$n"; done
 "$cmd" enable > "$dir/out" 2>&1
-check "a sign-in file edited by hand is reported, not changed" 'grep -q pam_howdy "$auth" && grep -q "take the line with pam_howdy out" "$dir/out"'
+check "other files with a line for Howdy do not keep it in the shared file" '! on && ! grep -q pam_howdy "$auth"'
+
+reset; howdy; sed -i /pam_howdy/d "$auth"; sed -i '1i auth [success=2 default=ignore] pam_python.so /lib/security/howdy/pam.py' "$auth"
+check "status knows the line of Howdy 2" 'grep -q "Howdy also signs people in" <<<"$("$cmd" status)"'
+"$cmd" enable > "$dir/out" 2>&1
+check "the line of Howdy 2 is taken out as well" 'on && ! grep -q "howdy/pam.py" "$auth"'
+
+reset; howdy; rm "$config"
+"$cmd" enable > "$dir/out" 2>&1; code=$?
+check "howdys_line_is_removed_before_anything_that_can_fail" '[ $code -ne 0 ] && ! on && ! grep -q pam_howdy "$auth"'
+
+reset; howdy; "$cmd" enable > /dev/null; "$cmd" disable > /dev/null
+sed -i '1i auth [success=2 default=ignore] /lib/security/howdy/pam_howdy.so' "$auth"; "$cmd" auto > /dev/null 2>&1
+check "an update of Howdy does not sign people in by face where the face was switched off" '! on && ! grep -q pam_howdy "$auth"'
 
 # eggkeep-face install (#784)
 reset; howdy_to_install; rm "$EK_FACE_ROOT/dev/video2"; install_howdy
@@ -202,6 +239,7 @@ check "install with Howdy there downloads nothing" '[ $code -eq 0 ] && ! downloa
 reset; howdy_to_install; : > "$EK_FACE_ROOT/breaks"; install_howdy
 check "an installation of Howdy that failed is not called ready, and the log is named" '[ $code -ne 0 ] && ! on && ! grep -q "is ready" "$dir/out" && grep -q eggkeep-howdy-install.log "$dir/out"'
 "$cmd" auto > "$dir/out" 2>&1
+check "a half-installed Howdy signs nobody in either" '! grep -q pam_howdy "$auth"'
 check "a half-installed Howdy does not count as installed" '! on && [ ! -s "$dir/out" ] && grep -q "Howdy .*not finished" <<<"$("$cmd" status)"'
 "$cmd" enable > "$dir/out" 2>&1; code=$?
 check "enable says how to finish a half-installed Howdy" '[ $code -ne 0 ] && ! on && grep -q "sudo eggkeep-face install" "$dir/out"'
