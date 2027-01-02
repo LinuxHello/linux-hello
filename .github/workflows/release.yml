@@ -42,6 +42,9 @@ jobs:
         run: scripts/ci/verify-quality-gate.sh "$GITHUB_SHA" refs/heads/main
       - name: Every commit up to it is certified (ADR-0032)
         if: github.event_name == 'push'
+        env:
+          # The keys that may certify. A setting, which no pull request can change; empty means no release.
+          DCO_CERTIFIERS: ${{ vars.DCO_CERTIFIERS }}
         run: bash scripts/ci/dco-check.sh certified "$GITHUB_SHA"
 
   # The builds compile third-party code (build scripts, proc macros, cargo-cyclonedx), so they have no

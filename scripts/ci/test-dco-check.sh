@@ -47,32 +47,57 @@ expect first_push_checks_the_pushed_commit 1 bash "$check" main 0000000000000000
 expect first_push_of_a_certified_commit_passes 0 bash "$check" main 0000000000000000000000000000000000000000 "$squash"
 expect unknown_mode_is_a_usage_error 2 bash "$check" push "$base" "$squash"
 
-# certified: what a release requires. The history so far holds unsigned commits ($plain, $lead,
-# $nobody), so it is not certified until a certification tag covers them.
-expect history_with_unsigned_commits_is_not_certified 1 bash "$check" certified "$nobody"
-git tag -a dco-certified-1 -m 'certified' "$lead"
+# certified: what a release requires. A certification is a tag dco-certified-* signed by a key on the
+# maintainer's list, and nothing else. The keys are throwaway ones.
+mkdir "$work/keys"
+for who in maintainer stranger; do ssh-keygen -q -t ed25519 -N '' -C "$who" -f "$work/keys/$who"; done
+export DCO_CERTIFIERS
+# shellcheck disable=SC2089 # the quotes belong to the format of the list
+DCO_CERTIFIERS="maintainer namespaces=\"git\" $(cat "$work/keys/maintainer.pub")"
+git config gpg.format ssh
+certify() { # tag, commit, key
+  git -c user.signingkey="$work/keys/${3:-maintainer}" tag -s -m certified "$1" "$2"
+}
+without_list() { env -u DCO_CERTIFIERS bash "$check" certified "$1"; }
+empty_list() { DCO_CERTIFIERS=$1 bash "$check" certified "$2"; }
+
+expect history_without_a_tag_is_not_certified 1 bash "$check" certified "$nobody"
+git tag -a dco-certified-0 -m certified "$nobody"
+expect an_unsigned_certification_tag_certifies_nothing 1 bash "$check" certified "$nobody"
+certify dco-certified-00 "$nobody" stranger
+expect a_tag_signed_by_a_key_not_on_the_list_certifies_nothing 1 bash "$check" certified "$nobody"
+certify dco-certified-1 "$lead"
 expect a_tag_does_not_cover_commits_after_it 1 bash "$check" certified "$nobody"
-git tag -a dco-certified-2 -m 'certified' "$nobody"
-expect a_tag_covers_every_commit_it_reaches 0 bash "$check" certified "$nobody"
+certify dco-certified-2 "$nobody"
+expect a_tag_signed_by_a_listed_key_covers_every_commit_it_reaches 0 bash "$check" certified "$nobody"
+expect a_missing_list_of_keys_certifies_nothing 2 without_list "$nobody"
+expect an_empty_list_of_keys_certifies_nothing 2 empty_list $' \n' "$nobody"
+expect a_list_that_is_no_list_certifies_nothing 1 empty_list 'not a key' "$nobody"
+
 after=$(commit $'squash merge by the Lead after the tag (#4)\n\nAssisted-by: Claude Code (model)')
 expect a_lead_merge_after_the_last_tag_is_not_certified 1 bash "$check" certified "$after"
-own=$after; git reset -q --hard "$nobody"   # $after stays, off the branch
-signed_after=$(commit $'signed off after the tag (#5)\n\nSigned-off-by: Some Person <person@example.org>')
-expect a_signed_off_commit_after_the_last_tag_is_certified 0 bash "$check" certified "$signed_after"
-git tag dco-certified-light "$own"
-expect a_lightweight_tag_certifies_nothing 1 bash "$check" certified "$own"
-git tag -a other-tag -m 'not a certification' "$own"
-expect a_tag_with_another_name_certifies_nothing 1 bash "$check" certified "$own"
+git tag dco-certified-light "$after"
+expect a_lightweight_tag_certifies_nothing 1 bash "$check" certified "$after"
+certify other-tag "$after"
+expect a_tag_with_another_name_certifies_nothing 1 bash "$check" certified "$after"
+# The maintainer signs release tags too: one of them, pushed again under the name of a certification.
+git update-ref refs/tags/dco-certified-borrowed "$(git rev-parse refs/tags/other-tag)"
+expect a_signed_tag_borrowed_under_another_name_certifies_nothing 1 bash "$check" certified "$after"
+# A list in the repository counts for nothing: whoever changes the commit could change the list.
+mkdir -p scripts/ci; echo "stranger $(cat "$work/keys/stranger.pub")" > scripts/ci/dco-certifiers
+git add scripts/ci/dco-certifiers; listed=$(commit $'adds a list (#8)\n\nAssisted-by: Claude Code (model)')
+certify dco-certified-stranger "$listed" stranger
+expect a_list_in_the_repository_is_not_read 1 bash "$check" certified "$listed"
 
-# A bot signs off its own commits (Dependabot does). That certifies nothing: a person or a tag does.
+# Anybody can type a Signed-off-by line, so for a release it is no certification.
+git reset -q --hard "$nobody"
+signed_after=$(commit $'signed off after the tag (#5)\n\nSigned-off-by: Some Person <person@example.org>')
+expect a_typed_sign_off_is_not_a_certification 1 bash "$check" certified "$signed_after"
 git reset -q --hard "$nobody"
 bot_signed=$(commit $'Bump a crate (#6)\n\nSigned-off-by: dependabot[bot] <support@example.org>')
 expect a_bots_own_sign_off_is_not_a_certification 1 bash "$check" certified "$bot_signed"
-git reset -q --hard "$nobody"
-both=$(commit $'Bump a crate (#7)\n\nSigned-off-by: dependabot[bot] <support@example.org>\nSigned-off-by: Some Person <person@example.org>')
-expect a_persons_sign_off_next_to_a_bots_is_certified 0 bash "$check" certified "$both"
 expect a_bots_sign_off_still_passes_on_main 0 bash "$check" main "$nobody" "$bot_signed"
-git tag -a dco-certified-3 -m 'certified' "$bot_signed"
+certify dco-certified-3 "$bot_signed"
 expect a_tag_covers_a_bots_commit 0 bash "$check" certified "$bot_signed"
 
 echo "$pass passed, $fail failed"
