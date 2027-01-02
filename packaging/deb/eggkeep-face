@@ -20,6 +20,9 @@
 # camera yet; and Howdy's own entry in the sign-in files, which its package adds to every program that
 # signs a person in. With it there, Howdy would sign people in by itself, whatever Eggkeep's policy
 # says about the face. pam-auth-update, Ubuntu's tool for those files, takes it out and puts it back.
+# That comes before everything else, and while an entry for Howdy is left, Eggkeep's face service stays
+# off. An update of Howdy puts its entry back; "auto" takes it out again, also where the face is
+# switched off: "off" means that no face signs anyone in.
 set -euo pipefail
 
 # Tests point these at a directory of their own.
@@ -131,8 +134,41 @@ fetch_data() {
   fi
 }
 
-howdy_signs_in_itself() { grep -qs '^[^#]*pam_howdy' "$ROOT/etc/pam.d/common-auth"; }
+# Whether the sign-in file $1 has an entry for Howdy. Howdy 3 has a module of its own, pam_howdy.so; Howdy 2
+# runs its script howdy/pam.py through pam_python.so.
+has_howdys_entry() { grep -qsE '^[^#]*(pam_howdy|howdy/pam\.py)' "$1"; }
+# The sign-in files with an entry for Howdy, one a line. PAM reads the file with the name of a service, or
+# one that such a file includes; "sudo.old" beside "sudo" is a saved copy, which it does not read.
+howdys_entries() {
+  local file
+  for file in "$ROOT"/etc/pam.d/*; do
+    case "${file##*/}" in *.pam-old|*.dpkg-*|*.ucf-*|*~) continue ;; *.*) [[ ! -e ${file%.*} ]] || continue ;; esac
+    if has_howdys_entry "$file"; then echo "$file"; fi
+  done
+}
+howdy_signs_in_itself() { [[ -n $(howdys_entries) ]]; }
 service_on() { systemctl is-enabled --quiet "${SOCKETS[0]}" 2>/dev/null; }
+
+# Takes Howdy's entry out of the sign-in files. Where one is left, as after a change by hand, Eggkeep's face
+# service goes off and the command fails. "set-up" goes too, so that "auto" switches the face on again once
+# the entry is gone, and does not take this for an administrator's choice.
+stop_howdys_own_sign_in() {
+  local left
+  howdy_signs_in_itself || return 0
+  # Only the file that pam-auth-update writes is given back to Howdy when Eggkeep is removed.
+  if has_howdys_entry "$ROOT/etc/pam.d/common-auth"; then
+    mkdir -p "$STATE"
+    : > "$STATE/howdy-signed-in-itself"
+    DEBIAN_FRONTEND=noninteractive pam-auth-update --disable howdy || true
+  fi
+  left=$(howdys_entries)
+  if [[ -n $left ]]; then
+    systemctl disable --now "${SOCKETS[@]}" >/dev/null 2>&1 || true
+    rm -f "$STATE/set-up"
+    die "Howdy still signs people in by itself, whatever Eggkeep's policy says, so Eggkeep's face sign-in stays off. Take the line with \"howdy\" out of ${left//$'\n'/ and }, then run: sudo eggkeep-face enable"
+  fi
+  say "Howdy no longer signs people in by itself"
+}
 
 # Downloads the Howdy of HOWDY_VERSION and installs it. Everything that could stop it is checked first.
 install_howdy() {
@@ -157,6 +193,7 @@ install_howdy() {
     die "the download is not the file that Eggkeep was tested with. Nothing was installed."
   say "installing Howdy $HOWDY_VERSION. It builds its face-recognition library, which takes several minutes. Its output goes to $LOG"
   DEBIAN_FRONTEND=noninteractive apt-get install -y "$file" >"$LOG" 2>&1 </dev/null || true
+  stop_howdys_own_sign_in
   howdy_installed || die "Howdy could not be installed. The reason is near the end of $LOG. Then try again: sudo eggkeep-face install"
 }
 
@@ -167,6 +204,7 @@ install_face() {
 
 enable_face() {
   local settings camera
+  if howdy_files; then stop_howdys_own_sign_in; fi
   if howdy_unfinished; then die "Howdy's installation was not finished. Finish it with: sudo eggkeep-face install"; fi
   howdy_installed || die "Howdy is not installed. Install it with: sudo eggkeep-face install"
   settings=$(settings_file) || die "Howdy's settings (config.ini) are missing: install Howdy again"
@@ -181,15 +219,6 @@ enable_face() {
   fi
   if data_missing "$settings"; then fetch_data "$settings"; fi
   mkdir -p "$STATE"
-  if howdy_signs_in_itself; then
-    : > "$STATE/howdy-signed-in-itself"
-    DEBIAN_FRONTEND=noninteractive pam-auth-update --disable howdy || true
-    if howdy_signs_in_itself; then
-      say "Howdy still signs people in by itself, whatever Eggkeep's policy says: take the line with pam_howdy out of /etc/pam.d/common-auth" >&2
-    else
-      say "only Eggkeep asks for the face now"
-    fi
-  fi
   rm -f "$STATE/off"
   : > "$STATE/set-up"
   systemctl enable --now "${SOCKETS[@]}" >/dev/null 2>&1 || die "the face service did not start: systemctl status ${SOCKETS[0]}"
@@ -216,6 +245,7 @@ restore_howdy() {
 }
 
 auto_face() {
+  if howdy_files; then stop_howdys_own_sign_in; fi
   howdy_installed || return 0
   [[ ! -f $STATE/off ]] || return 0
   # Set up before and switched off since with systemctl: that was an administrator too.
