@@ -21,3 +21,13 @@ polkit.addRule(function(action, subject) {
         return polkit.Result.YES;
     }
 });
+
+// Nobody else enrols or deletes a finger through fprintd. Its own answer would be the account password,
+// and the Agent takes a match of any finger that fprintd knows, so whoever knows that password and not
+// the PIN could add a finger that then counts as the owner's (P-43; ADR-0027: a finger only after the
+// PIN). polkit takes the first answer, so the rule above still lets the Agent enrol. Root is never asked.
+polkit.addRule(function(action, subject) {
+    if (action.id == "net.reactivated.fprint.device.enroll") {
+        return polkit.Result.NO;
+    }
+});

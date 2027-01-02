@@ -587,6 +587,10 @@ impl Server {
                 .tpm
                 .window(&unlock)
                 .map(|value| (status_of(value.is_some()), None::<Blobs>, Vec::new())),
+            Request::ForgetUnlock { unlock } => self
+                .tpm
+                .forget_unlock(&unlock)
+                .map(|()| (STATUS_OK, None::<Blobs>, Vec::new())),
             Request::WindowIsOpen { unlock } => self
                 .tpm
                 .window(&unlock)

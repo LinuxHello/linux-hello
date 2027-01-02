@@ -73,6 +73,20 @@ TestCase {
         compare(findChild(screen, "question").Accessible.name, "New password:");
     }
 
+    // P-107: any user may choose their own full name, and everybody sees it before signing in.
+    function test_a_persons_name_is_never_read_as_markup() {
+        var name = "<b>x</b><img src='/var/tmp/x.png' width='900' height='600'>";
+        var alone = screenIn(0);
+        alone.greetd.peopleJson = JSON.stringify([{ account: "mallory", name: name }]);
+        compare(findChild(alone, "name").text, name);
+        compare(findChild(alone, "name").textFormat, Text.PlainText);
+        var several = screenIn(0);
+        several.greetd.peopleJson = JSON.stringify([{ account: "mallory", name: name }, { account: "anna", name: "Anna" }]);
+        var button = findChild(several, "person-mallory");
+        compare(button.contentItem.text, name);
+        compare(button.contentItem.textFormat, Text.PlainText);
+    }
+
     function test_each_new_message_is_announced_once() {
         var screen = listenedTo(0);
         screen.greetd.state = States.STATES[3];

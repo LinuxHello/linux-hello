@@ -596,11 +596,14 @@ fn the_polkit_rule_allows_the_agent_exactly_three_fingerprint_actions() {
         [
             "net.reactivated.fprint.device.verify",
             "net.reactivated.fprint.device.setusername",
+            "net.reactivated.fprint.device.enroll",
+            // The second rule, which refuses it to everybody else.
             "net.reactivated.fprint.device.enroll"
         ],
         "verify, setusername and enroll, nothing more"
     );
     assert_eq!(code.matches("polkit.Result.YES").count(), 1);
+    assert_eq!(code.matches("polkit.Result.NO;").count(), 1);
     assert!(
         !code.contains("polkit.Result.AUTH"),
         "no other result is given"
@@ -609,15 +612,17 @@ fn the_polkit_rule_allows_the_agent_exactly_three_fingerprint_actions() {
 
 /// R-30, #372: the polkit rule answers yes only to the Agent's own service. A process that runs as
 /// the Agent's user in another unit (a helper such as Howdy's, #272), outside any system unit, or
-/// able to gain privileges gets no answer from the rule, and polkit's default (no) applies. The rule
-/// is run by node against a stand-in for polkit's objects; without node the test is skipped.
+/// able to gain privileges gets no answer from the rule, and polkit's default (no) applies; for enrolling
+/// the second rule says no itself. The rules are run by node against a stand-in for polkit's objects; without node the test is skipped.
 #[test]
 fn the_polkit_rule_answers_only_the_agents_own_service() {
     let rule = Path::new(SECURITY).join("polkit/50-eggkeep-agent.rules");
     let script = format!(
         r#"
-        let rule;
-        const polkit = {{ Result: {{ YES: "yes" }}, addRule: (f) => {{ rule = f; }} }};
+        const rules = [];
+        const polkit = {{ Result: {{ YES: "yes", NO: "no" }}, addRule: (f) => {{ rules.push(f); }} }};
+        // The first rule with an answer decides, as in polkit.
+        const rule = (action, subject) => rules.map((r) => r(action, subject)).find((a) => a);
         eval(require("fs").readFileSync({path:?}, "utf8"));
         const agent = {{ user: "eggkeep", system_unit: "eggkeep-agent.service", no_new_privileges: true }};
         const cases = [
@@ -631,7 +636,8 @@ fn the_polkit_rule_answers_only_the_agents_own_service() {
         for (const action of ["net.reactivated.fprint.device.verify",
                               "net.reactivated.fprint.device.setusername",
                               "net.reactivated.fprint.device.enroll"]) {{
-          for (const [subject, want] of cases) {{
+          for (const [subject, answer] of cases) {{
+            const want = answer === "none" && action.endsWith(".enroll") ? "no" : answer;
             const got = rule({{ id: action }}, subject) ?? "none";
             if (got !== want) {{
               console.log(action + " " + JSON.stringify(subject) + ": " + got + ", not " + want);
@@ -650,6 +656,88 @@ fn the_polkit_rule_answers_only_the_agents_own_service() {
         return;
     };
     assert!(ok, "{output}");
+}
+
+/// What the rule file `file` answers, run by node against a stand-in for polkit's objects that asks the
+/// rules in their order and takes the first answer, as polkit does. `cases` is JavaScript: a list of
+/// `[action, subject, answer]`. Without node the test that calls this is skipped.
+fn rules_answer(file: &str, cases: &str) {
+    let path = Path::new(SECURITY).join(file);
+    let script = format!(
+        r#"
+        const rules = [];
+        const polkit = {{ Result: {{ YES: "yes", NO: "no" }}, addRule: (f) => {{ rules.push(f); }} }};
+        eval(require("fs").readFileSync({path:?}, "utf8"));
+        const ask = (action, subject) => {{
+          for (const rule of rules) {{
+            const answer = rule({{ id: action }}, subject);
+            if (answer) return answer;
+          }}
+          return "none";
+        }};
+        const fprint = "net.reactivated.fprint.device.";
+        const agent = {{ user: "eggkeep", system_unit: "eggkeep-agent.service", no_new_privileges: true }};
+        // What polkit 124 of Ubuntu 24.04 says of the Agent: the unit is null, no_new_privileges is missing.
+        const on2404 = {{ user: "eggkeep", system_unit: null }};
+        for (const [action, subject, want] of {cases}) {{
+          const got = ask(action, subject);
+          if (got !== want) {{
+            console.log(action + " " + JSON.stringify(subject) + ": " + got + ", not " + want);
+            process.exitCode = 1;
+          }}
+        }}
+        "#,
+        path = path.to_str().expect("a path")
+    );
+    let Some((ok, output)) = run_tool("node", &["-e", &script]) else {
+        return;
+    };
+    assert!(ok, "{file}: {output}");
+}
+
+/// Both files of fingerprint rules: the strict one and the one of Ubuntu 24.04.
+const FINGER_RULES: [&str; 2] = [
+    "polkit/50-eggkeep-agent.rules",
+    "polkit/ubuntu-24.04/50-eggkeep-agent.rules",
+];
+
+/// P-43: fprintd's own answer for enrolling and deleting is the account password (`auth_self_keep`), so a
+/// person who knows that password and not the PIN could add a finger, which then counts as the owner's.
+#[test]
+fn nobody_but_the_agents_service_may_enrol_a_finger_with_fprintd() {
+    for file in FINGER_RULES {
+        rules_answer(
+            file,
+            r#"[
+              [fprint + "enroll", { user: "anna", system_unit: null }, "no"],
+              [fprint + "enroll", { user: "anna", system_unit: "user@1000.service", no_new_privileges: true }, "no"],
+              [fprint + "enroll", { user: "eggkeep-ctap", system_unit: "eggkeep-ctap.service", no_new_privileges: true }, "no"],
+              [fprint + "enroll", { ...agent, system_unit: "eggkeep-face@1000.service" }, "no"],
+            ]"#,
+        );
+    }
+}
+
+/// The refusal above is for enrolling alone: the Agent keeps its three actions, and what fprintd and
+/// every other service ask about anybody else stays as it was.
+#[test]
+fn the_agents_service_may_still_enrol_and_verify() {
+    for (file, subject) in FINGER_RULES.iter().zip(["agent", "on2404"]) {
+        rules_answer(
+            file,
+            &format!(
+                r#"[
+                  [fprint + "verify", {subject}, "yes"],
+                  [fprint + "setusername", {subject}, "yes"],
+                  [fprint + "enroll", {subject}, "yes"],
+                  [fprint + "verify", {{ user: "anna" }}, "none"],
+                  [fprint + "setusername", {{ user: "anna" }}, "none"],
+                  ["org.freedesktop.login1.reboot", {{ user: "anna" }}, "none"],
+                  ["org.freedesktop.login1.reboot", {subject}, "none"],
+                ]"#
+            ),
+        );
+    }
 }
 
 #[test]

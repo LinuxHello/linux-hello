@@ -41,6 +41,7 @@ Rectangle {
         Text {
             objectName: "title"
             text: tile.title
+            textFormat: Text.PlainText
             color: "#fcfcfc"
             font.pixelSize: 12
             font.bold: true
@@ -48,6 +49,7 @@ Rectangle {
         Text {
             objectName: "detail"
             text: tile.detail
+            textFormat: Text.PlainText
             color: tile.tone === "idle" || tile.tone === "disabled" ? "#a1a9b1" : tile.accent
             font.pixelSize: 11
             lineHeight: 0.9

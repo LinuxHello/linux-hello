@@ -347,6 +347,20 @@ impl TpmClient {
         self.yes_or_no(&Request::PinTypedSinceStart { unlock })
     }
 
+    /// Removes the unlock index of `unlock` from the TPM. `Ok(())` also when it is not there.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when it may still be there: the provider cannot be reached, or the index at that
+    /// place is not the one `unlock` describes.
+    pub fn forget_unlock(&self, unlock: Unlock) -> Result<(), ClientError> {
+        match self.call(&Request::ForgetUnlock { unlock })?.status {
+            STATUS_OK => Ok(()),
+            STATUS_LOCKED => Err(ClientError::Locked),
+            _ => Err(ClientError::Failed),
+        }
+    }
+
     /// Whether the unlock window of `unlock` is open now, so that a fingerprint or face match would
     /// open the root key. It opens no key.
     ///

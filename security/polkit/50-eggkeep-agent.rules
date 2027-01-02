@@ -5,7 +5,8 @@
 // this rule fprintd would refuse it. The rule allows exactly three actions: claiming a reader for
 // another account and scanning, for signing in, and enrolling, which fprintd also checks for
 // deleting a finger. The Agent enrols and deletes only for the person who asks it on the bus, and
-// enrols only after that person's PIN (ADR-0027). Nothing else is allowed.
+// enrols only after that person's PIN (ADR-0027). Nothing else is allowed, and the second rule refuses
+// enrolling and deleting to everybody else.
 //
 // The rule answers only the Agent's own service: a process of user eggkeep that runs in the
 // system unit eggkeep-agent.service, which cannot gain privileges (NoNewPrivileges=yes). Only
@@ -24,5 +25,15 @@ polkit.addRule(function(action, subject) {
          action.id == "net.reactivated.fprint.device.setusername" ||
          action.id == "net.reactivated.fprint.device.enroll")) {
         return polkit.Result.YES;
+    }
+});
+
+// Nobody else enrols or deletes a finger through fprintd. Its own answer would be the account password,
+// and the Agent takes a match of any finger that fprintd knows, so whoever knows that password and not
+// the PIN could add a finger that then counts as the owner's (P-43; ADR-0027: a finger only after the
+// PIN). polkit takes the first answer, so the rule above still lets the Agent enrol. Root is never asked.
+polkit.addRule(function(action, subject) {
+    if (action.id == "net.reactivated.fprint.device.enroll") {
+        return polkit.Result.NO;
     }
 });

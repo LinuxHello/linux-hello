@@ -21,7 +21,7 @@ use eggkeep_agent::pinlock::store::PinLockFile;
 use eggkeep_agent::pinrecord::PinRecordStore;
 use eggkeep_agent::policy::user_store::UserPolicyStore;
 use eggkeep_agent::state::Config;
-use eggkeep_tpm_provider::client::TpmClient;
+use eggkeep_tpm_provider::client::{ClientError, TpmClient};
 use eggkeep_tpm_provider::server::Server;
 use eggkeep_tpm_provider::testing::SoftTpm;
 use zbus::connection::Builder;
@@ -329,16 +329,15 @@ fn account_password_never_unlocks_a_key() {
     verifier.enrol(my_uid(), PIN).unwrap();
     let copy = store().load(my_uid()).unwrap().unwrap();
     let unlock = copy.unlock.expect("an unlock index").unlock;
-    let match_opens = || {
-        client
-            .open_by_match(
-                copy.blobs.clone(),
-                unlock.clone(),
-                agent.blobs.clone(),
-                agent.password(),
-            )
-            .unwrap()
+    let by_match = || {
+        client.open_by_match(
+            copy.blobs.clone(),
+            unlock.clone(),
+            agent.blobs.clone(),
+            agent.password(),
+        )
     };
+    let match_opens = || by_match().unwrap();
     // The session locks: the Agent closes the window. The PIN opens it, so what follows can fail.
     let lock = || {
         client
@@ -368,5 +367,9 @@ fn account_password_never_unlocks_a_key() {
         assert_eq!(reset(&bus).await.0, "success");
     });
     assert!(!verifier.has_pin(my_uid()), "the reset deleted the record");
-    assert!(!match_opens(), "the reset opened the window");
+    assert_eq!(
+        by_match(),
+        Err(ClientError::Failed),
+        "the reset took the unlock record out of the TPM, so a match opens nothing with a copy"
+    );
 }
